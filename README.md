@@ -16,8 +16,9 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/alex32125/cardbox/releases/download/v0.1/cardbox_v0.1.fwsc"><img alt="Download cardbox_v0.1.fwsc" src="https://img.shields.io/badge/%E2%AC%87%20DOWNLOAD-cardbox__v0.1.fwsc-e2262e?style=for-the-badge"></a>
-  <a href="https://github.com/alex32125/cardbox/releases/tag/v0.1"><img alt="Release notes for v0.1" src="https://img.shields.io/badge/release%20notes-v0.1%20beta-125c3e?style=for-the-badge"></a>
+  <a href="https://github.com/alex32125/cardbox/releases/download/v0.1/cardbox_v0.1.fwsc"><img alt="Download the firmware, v0.1 beta" src="https://img.shields.io/badge/download%20firmware-v0.1%20beta-e2262e?style=for-the-badge"></a>
+  <a href="https://github.com/alex32125/cardbox/releases/tag/v0.1"><img alt="Release notes for v0.1" src="https://img.shields.io/badge/release%20notes-v0.1-125c3e?style=for-the-badge"></a><br>
+  <sub>⬇️ <a href="https://github.com/alex32125/cardbox/releases/download/v0.1/cardbox_v0.1.fwsc"><code>cardbox_v0.1.fwsc</code></a> · 596 KB · early beta</sub>
 </p>
 
 > [!WARNING]
