@@ -4,3 +4,4 @@ __pycache__/
 *.fwsc
 !vendor/m-vave/FM-1_015.fwsc
 graphify-out/
+dist/

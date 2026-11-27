@@ -53,6 +53,8 @@ SDK_SHA256 = {
 PRODUCT = "FM-1_900"                # package identity: the installers check it; keep it (see the fm1-platform skill)
 VERSION = None                      # APP_VERSION for release builds (default: firmware/app/app.c)
 NAME = "firmware"                   # the output files' stem (build/firmware.bin, .fwsc)
+PKG_NAME = "cardbx"                 # the package to install, under the instrument's name (build/cardbx.fwsc, the
+                                    # same bytes as firmware.fwsc, which the tests and the tools look for)
 
 
 def toolchain():
@@ -99,7 +101,8 @@ def generate():
     cmds = [[tools / "gen_aa_font.py", GEN / "ui_fonts.h", "--preset", "inter-tight"],
             [tools / "gen_aa_keycaps.py", GEN / "ui_keycaps.h"],
             [tools / "gen_ui_palettes.py", GEN / "ui_palettes.h"],
-            [tools / "gen_presets.py", GEN / "dbx_presets.h"]]
+            [tools / "gen_presets.py", GEN / "dbx_presets.h"],
+            [tools / "gen_heist_art.py", GEN / "heist_art.h"]]
     procs = [subprocess.Popen([sys.executable, *map(str, c)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                               text=True) for c in cmds]
     failed = []
@@ -362,6 +365,8 @@ def main():
     print(f"app      {OUT / (NAME + '.bin')}  {len(img)} B")
     print(f"loader   {LDR / 'ota.bin'}  {len(ota)} B")
     print(f"package  {OUT / name}  {len(pkg)} B, identity {PRODUCT}")
+    (OUT / name.replace(NAME, PKG_NAME, 1)).write_bytes(pkg)
+    print(f"package  {OUT / name.replace(NAME, PKG_NAME, 1)}  (the same, to install)")
     if a.release:                   # what a release carries: the package, the app and every licence they need
         rel = OUT / f"release-{a.release}"
         shutil.rmtree(rel, ignore_errors=True)

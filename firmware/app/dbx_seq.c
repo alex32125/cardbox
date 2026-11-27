@@ -68,6 +68,8 @@ static struct {
     volatile uint8_t playing;
     volatile uint32_t pos;       /* the next tick */
     volatile uint32_t clock_out; /* MIDI clocks sent (for the tests and a future display) */
+    volatile uint32_t count;     /* the count-in: ticks left before the take (0: none) */
+    volatile uint32_t ext_dt;    /* the clock in: samples between clocks, averaged (0: none yet) */
     /* the ISR's own */
     uint32_t acc, prev_keys;
     uint32_t cur_bar;
@@ -80,11 +82,15 @@ static struct {
     uint8_t midi_vel[128];       /* its note-on velocity, for the take */
     uint32_t midi_start[128];
     uint32_t live_tick[NLANES + NDRUM];   /* the last live hit per drum (0..7) and per synth lane (8..11) */
-    uint8_t seq_note[NSYN];      /* the note the arrangement plays per synth lane, 0xFF: none */
-    uint32_t seq_off[NSYN];
+    uint8_t seq_note[NSYN][NPOLY];   /* the notes the arrangement plays per synth lane (MONO: [0]), 0xFF: none */
+    uint32_t seq_off[NSYN][NPOLY];
+    /* count-in and the clock in */
+    uint32_t ext;                /* ticks owed by MIDI clocks in (4 a clock), taken by transport_block */
+    uint32_t samples, f8_at;     /* samples since boot; the last clock's */
+    uint32_t count_beat;         /* the count-in: ticks to its next click */
 } sq;
 
-static int recording(void) { return sq.rec && sq.playing; }
+static int recording(void) { return sq.rec && sq.playing && !sq.count; }
 
 static __attribute__((noinline)) void rec_push(uint32_t lane, uint32_t key, uint32_t vel, uint32_t abs, uint32_t len)
 {
@@ -375,9 +381,48 @@ static void keys_block(void)
 
 /* Notes play the selected lane, except on the drum lane's channel (ch 10 by default, as a DAW's drum track or most
  * pad controllers send): those always play the drums, whatever lane is selected. */
-static __attribute__((noinline)) void midi_in_one(uint32_t pkt)
+/* MIDI clock in (Global: MIDI CLOCK USB or TRS): 24 clocks a quarter drive the transport (4 ticks each), START plays
+ * from the top, CONTINUE from where it stopped, STOP stops, SONG POSITION (in 16ths) moves it while stopped. The
+ * time between clocks, averaged, gives the tempo the main loop shows and the delay follows (ext_dt) */
+static __attribute__((noinline)) void clock_in(uint32_t st, uint32_t d1, uint32_t d2)
+{
+    switch (st) {
+    case 0xF8u:
+        if (sq.playing)
+            sq.ext += TPQ / 24u;
+        {                                        /* (the first clock has no interval: f8_at 0) */
+            uint32_t dt = sq.samples - sq.f8_at;
+            if (sq.f8_at && dt > 0u && dt < FS / 2u)
+                sq.ext_dt = sq.ext_dt ? (sq.ext_dt * 7u + dt + 4u) / 8u : dt;
+            sq.f8_at = sq.samples ? sq.samples : 1u;
+        }
+        break;
+    case 0xFAu:
+        sq.start_tick = 0;
+        sq.ext = 0;
+        sq.play_req = 1;
+        break;
+    case 0xFBu:
+        sq.start_tick = sq.pos;
+        sq.ext = 0;
+        sq.play_req = 1;
+        break;
+    case 0xFCu:
+        sq.stop_req = 1;
+        break;
+    default:                                     /* F2: the song position, in 16ths */
+        if (!sq.playing) {
+            uint32_t p = (d1 | d2 << 7) * (TPQ / 4u);
+            sq.pos = sq.start_tick = p < MAXBARS * TPB ? p : 0u;
+        }
+        break;
+    }
+}
+
+static __attribute__((noinline)) void midi_in_one(uint32_t pkt, uint32_t src)
 {
     uint32_t st = (pkt >> 8) & 0xF0u, ch = (pkt >> 8) & 15u, d1 = (pkt >> 16) & 0x7Fu, d2 = (pkt >> 24) & 0x7Fu, i;
+    uint32_t b1 = (pkt >> 8) & 0xFFu;
     if (pkt == MIDI_LOST) {                      /* note-offs may be gone: release every MIDI note */
         for (i = 0; i < 128u; i++)
             if (sq.midi_on[i]) {
@@ -385,6 +430,11 @@ static __attribute__((noinline)) void midi_in_one(uint32_t pkt)
                     lane_off(sq.midi_on[i] - 2u, i);
                 sq.midi_on[i] = 0;
             }
+        return;
+    }
+    if (b1 == 0xF8u || b1 == 0xFAu || b1 == 0xFBu || b1 == 0xFCu || b1 == 0xF2u) {
+        if (set.clock != CLK_INT && src == set.clock)   /* (CLK_USB 1, CLK_TRS 2: midi_in_take's sources) */
+            clock_in(b1, d1, d2);
         return;
     }
     if (st == 0x90u && d2) {
@@ -409,20 +459,21 @@ static __attribute__((noinline)) void midi_in_one(uint32_t pkt)
                 live_off(lane, d1, sq.midi_vel[d1], sq.midi_start[d1]);
         }
     }
-    /* clock in (F8 FA FB FC): SOON (SPEC.md milestone 6) */
 }
 
 /* ------------------------------------------------------------ playback --- */
 static __attribute__((noinline)) void seq_release(void)   /* the arrangement's synth notes off (stop, loop wrap) */
 {
     uint32_t s;
+    uint32_t k;
     for (s = 0; s < NSYN; s++)
-        if (sq.seq_note[s] != 0xFFu) {
-            lane_off(s, sq.seq_note[s]);
-            if (!arp_live(s))
-                midi_note(s + 1u, sq.seq_note[s], 0);
-            sq.seq_note[s] = 0xFFu;
-        }
+        for (k = 0; k < NPOLY; k++)
+            if (sq.seq_note[s][k] != 0xFFu) {
+                lane_off(s, sq.seq_note[s][k]);
+                if (!arp_live(s))
+                    midi_note(s + 1u, sq.seq_note[s][k], 0);
+                sq.seq_note[s][k] = 0xFFu;
+            }
 }
 
 static __attribute__((noinline)) void seq_resolve(uint32_t bar)   /* the placement under the playhead, per lane */
@@ -448,19 +499,32 @@ static __attribute__((noinline)) void seq_event(uint32_t lane, const ev_t *e, ui
         midi_note(L_DRUMS, DRUM_GM[e->key], e->vel);
         midi_note(L_DRUMS, DRUM_GM[e->key], 0);
     } else {
-        uint32_t s = lane - 1u;
+        uint32_t s = lane - 1u, k = 0, slot = 0;
         if (recording() && sq.lane == lane && t - sq.live_tick[NDRUM + s] < q)
             return;
-        if (sq.seq_note[s] != 0xFFu) {
-            lane_off(s, sq.seq_note[s]);
+        if (snd.syn[s][SP_MODE]) {               /* POLY: a slot per note (the same note's, a free one, else the
+                                                  * one ending first); MONO: one */
+            for (slot = NPOLY, k = 0; k < NPOLY; k++)
+                if (sq.seq_note[s][k] == e->key)
+                    slot = k;
+            for (k = 0; slot == NPOLY && k < NPOLY; k++)
+                if (sq.seq_note[s][k] == 0xFFu)
+                    slot = k;
+            if (slot == NPOLY)
+                for (slot = 0, k = 1; k < NPOLY; k++)
+                    if (sq.seq_off[s][k] < sq.seq_off[s][slot])
+                        slot = k;
+        }
+        if (sq.seq_note[s][slot] != 0xFFu) {
+            lane_off(s, sq.seq_note[s][slot]);
             if (!arp_live(s))
-                midi_note(lane, sq.seq_note[s], 0);
+                midi_note(lane, sq.seq_note[s][slot], 0);
         }
         lane_on(s, e->key, e->vel);
         if (!arp_live(s))
             midi_note(lane, e->key, e->vel);
-        sq.seq_note[s] = e->key;
-        sq.seq_off[s] = t + (e->len ? e->len : 1u);
+        sq.seq_note[s][slot] = e->key;
+        sq.seq_off[s][slot] = t + (e->len ? e->len : 1u);
     }
 }
 
@@ -474,12 +538,13 @@ static __attribute__((noinline)) void seq_tick(uint32_t t)
         sq.clock_out++;
     }
     for (s = 0; s < NSYN; s++)
-        if (sq.seq_note[s] != 0xFFu && t >= sq.seq_off[s]) {
-            lane_off(s, sq.seq_note[s]);
-            if (!arp_live(s))
-                midi_note(s + 1u, sq.seq_note[s], 0);
-            sq.seq_note[s] = 0xFFu;
-        }
+        for (i = 0; i < NPOLY; i++)
+            if (sq.seq_note[s][i] != 0xFFu && t >= sq.seq_off[s][i]) {
+                lane_off(s, sq.seq_note[s][i]);
+                if (!arp_live(s))
+                    midi_note(s + 1u, sq.seq_note[s][i], 0);
+                sq.seq_note[s][i] = 0xFFu;
+            }
     if (bar != sq.cur_bar || sq.gen != arr_gen)
         seq_resolve(bar);
     for (l = 0; l < NLANES; l++) {
@@ -510,6 +575,7 @@ static void transport_block(uint32_t n)
 {
     if (sq.stop_req) {
         sq.stop_req = 0;
+        sq.count = 0;
         if (sq.playing) {
             sq.playing = 0;
             seq_release();
@@ -525,16 +591,38 @@ static void transport_block(uint32_t n)
         sq.pos = sq.start_tick;
         sq.acc = CLK_THR;                        /* the first tick in this block */
         sq.gen = (uint8_t)(arr_gen + 1u);        /* look the placements up */
+        sq.count = sq.rec && set.countin ? TPB : 0u;   /* REC + PLAY with COUNT-IN: a bar of clicks first */
+        sq.count_beat = 0;
         sq.playing = 1;
-        if (set.clock == CLK_INT)
+        if (set.clock == CLK_INT && !sq.count)
             midi_out(0xFAu, 0, 0);
     }
     if (!sq.playing)
         return;
-    sq.acc += (uint32_t)set.bpm * TPQ * n;
-    while (sq.acc >= CLK_THR) {
+    if (set.clock == CLK_INT)
+        sq.acc += (uint32_t)set.bpm * TPQ * n;
+    for (;;) {
         uint32_t t = sq.pos;
-        sq.acc -= CLK_THR;
+        if (set.clock == CLK_INT) {              /* the own clock: samples counted against the tempo */
+            if (sq.acc < CLK_THR)
+                break;
+            sq.acc -= CLK_THR;
+        } else {                                 /* following: the ticks the clocks in brought */
+            if (!sq.ext)
+                break;
+            sq.ext--;
+        }
+        if (sq.count) {                          /* the count-in: clicks on the beats, the song waits (a countdown
+                                                  * to the next beat: no divide in the ISR) */
+            if (!sq.count_beat) {
+                click_trig(sq.count == TPB);
+                sq.count_beat = TPQ;
+            }
+            sq.count_beat--;
+            if (!--sq.count && set.clock == CLK_INT)
+                midi_out(0xFAu, 0, 0);
+            continue;
+        }
         seq_tick(t);
         {
             uint32_t s;
@@ -557,17 +645,17 @@ static void transport_block(uint32_t n)
 /* ------------------------------------------------------------ the hooks --- */
 static void app_audio(int32_t *out, uint32_t n)
 {
-    uint32_t pkt, l, solo = 0, mask = 0;
+    uint32_t pkt, l, solo = 0, mask = 0, src = 0;
     if (sq.silence_req) {                        /* app_audio_stop: silence, every note forgotten, transport off */
         uint32_t s;
         sq.silence_req = 0;
         sq.playing = 0;
+        sq.count = 0;
         while (midi_in_take(&pkt, 0))
             ;
         memset(sq.key_on, 0, sizeof sq.key_on);
         memset(sq.midi_on, 0, sizeof sq.midi_on);
-        for (s = 0; s < NSYN; s++)
-            sq.seq_note[s] = 0xFFu;
+        memset(sq.seq_note, 0xFF, sizeof sq.seq_note);
         sq.prev_keys = fm1_in.notes;             /* keys held now do not start a note */
         memset(arp, 0, sizeof arp);
         for (s = 0; s < NSYN; s++)
@@ -576,8 +664,9 @@ static void app_audio(int32_t *out, uint32_t n)
     }
     if (sq.was_rec && (!sq.rec || sq.stop_req || sq.play_req))
         rec_flush();                             /* the take ends this block: held notes into it first */
-    while (midi_in_take(&pkt, 0))
-        midi_in_one(pkt);
+    sq.samples += n;
+    while (midi_in_take(&pkt, &src))
+        midi_in_one(pkt, src);
     keys_block();
     arp_block(n);
     for (l = 0; l < NLANES; l++)
@@ -597,8 +686,9 @@ static void seq_init(void)                       /* app_init, before the audio s
 {
     uint32_t s;
     memset(&sq, 0, sizeof sq);
-    for (s = 0; s < NSYN; s++)
-        sq.seq_note[s] = 0xFFu;
+    memset(sq.seq_note, 0xFF, sizeof sq.seq_note);
+    for (s = 0; s < NVOICE; s++)
+        sv[s].lane = (uint8_t)(s < NSYN ? s : 0u);   /* each lane's own voice */
     memset(arp, 0, sizeof arp);
     for (s = 0; s < NSYN; s++)
         arp[s].cur = 0xFFu;

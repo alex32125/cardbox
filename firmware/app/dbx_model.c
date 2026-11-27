@@ -24,10 +24,13 @@
 
 static const char *const LANE_NAME[NLANES] = {"DRUMS", "SYN 1", "SYN 2", "SYN 3", "SYN 4"};
 static const char *const LANE_SHORT[NLANES] = {"DRM", "S1", "S2", "S3", "S4"};
-/* the lane colours: clean saturated hues on the graphite theme (dbx_ui.c), dark text on them:
- * red, blue, lime, amber, violet (lime, not green, so SYN 2 stays apart from the teal accent) */
-static const uint16_t LANE_COL[NLANES] = {RGB(239, 68, 68), RGB(77, 148, 255), RGB(132, 204, 22), RGB(245, 166, 35),
-                                          RGB(167, 110, 250)};
+/* the lanes are suits (the heist look, dbx_ui.c): the joker plays drums, spades, hearts, diamonds and clubs the synths,
+ * a four-colour deck so no two share a colour. LANE_COL is each suit's bright tone on the dark table (dark text on it),
+ * SUIT_INK its tone printed on a card's off-white face */
+static const uint16_t LANE_COL[NLANES] = {RGB(212, 175, 90), RGB(237, 230, 214), RGB(224, 36, 46), RGB(76, 141, 255),
+                                          RGB(47, 179, 107)};
+static const uint16_t SUIT_INK[NLANES] = {RGB(184, 137, 46), RGB(11, 11, 13), RGB(200, 30, 39), RGB(31, 95, 209),
+                                          RGB(23, 128, 74)};
 static const char *const DRUM_NAME[NDRUM] = {"KICK", "SNARE", "CLAP", "CL HAT", "OP HAT", "LO TOM", "HI TOM", "RIM"};
 static const char *const DRUM_SHORT[NDRUM] = {"BD", "SD", "CP", "CH", "OH", "LT", "HT", "RM"};
 static const uint8_t DRUM_GM[NDRUM] = {36, 38, 39, 42, 46, 45, 50, 37};   /* MIDI in and out: the GM drum map */
@@ -258,6 +261,8 @@ typedef struct {
     uint8_t lfx[NLANES][4];                     /* per lane: delay send, drive, crush, lo-fi */
     uint8_t root, scale, smode, _r1;            /* scale lock: root 0..11 (C..B), SC_*, SM_* */
     uint8_t arp[NLANES][8];                     /* per lane (synths): ARP_* (dbx_seq.c) */
+    uint8_t rev[4];                             /* the reverb: size, damp, width, _ (FXPAR[9..11]) */
+    uint8_t rsend[NLANES];                      /* per lane: reverb send */
 } set_t;
 
 /* the FX and Scale views' parameters, in the order of their pages (dbx_ui.c) */
@@ -265,9 +270,12 @@ enum { DT_16, DT_8, DT_8D, DT_4, DT_4D, DT_2, NDT };
 static const char *const DT_NAME[NDT] = {"1/16", "1/8", "1/8 DOT", "1/4", "1/4 DOT", "1/2"};
 static const uint8_t DT_SIXTEENTHS[NDT] = {1, 2, 3, 4, 6, 8};
 enum { K_SYNC = K_CHOKE + 1, K_NOTE, K_SCALE, K_SMODE, K_AMODE, K_ARATE, K_AOCT };
-static const pdef_t FXPAR[8] = {
+/* page 1 DELAY (all lanes), page 2 LANE FX (this lane), page 3 REVERB (its send this lane's, the room all lanes') */
+#define NFXPAGE 3u
+static const pdef_t FXPAR[12] = {
     {"TIME", NDT - 1, DT_8D, K_SYNC}, {"FEEDBACK", 127, 55, K_NUM}, {"TONE", 127, 80, K_NUM}, {"WIDTH", 127, 100, K_NUM},
     {"DELAY SEND", 127, 0, K_NUM}, {"DRIVE", 127, 0, K_NUM}, {"CRUSH", 127, 0, K_NUM}, {"LO-FI", 127, 0, K_NUM},
+    {"SEND", 127, 0, K_NUM}, {"SIZE", 127, 70, K_NUM}, {"DAMP", 127, 60, K_NUM}, {"WIDTH", 127, 110, K_NUM},
 };
 enum { SC_CHROM, SC_MAJOR, SC_MINOR, SC_DORIAN, SC_PENTA, SC_PENTAM, SC_BLUES, SC_HARM, NSC };
 static const char *const SC_NAME[NSC] = {"OFF", "MAJOR", "MINOR", "DORIAN", "PENTA", "PENTA MIN", "BLUES",
@@ -311,9 +319,12 @@ static void set_defaults(void)
         set.lfx[l][1] = FXPAR[5].def;
         set.lfx[l][2] = FXPAR[6].def;
         set.lfx[l][3] = FXPAR[7].def;
+        set.rsend[l] = FXPAR[8].def;
     }
     for (l = 0; l < 4u; l++)
         set.dly[l] = FXPAR[l].def;
+    for (l = 0; l < 3u; l++)
+        set.rev[l] = FXPAR[9u + l].def;
     for (l = 0; l < NLANES * NARP; l++)
         set.arp[l / NARP][l % NARP] = ARPPAR[l % NARP].def;
     set.root = 0;
@@ -357,7 +368,11 @@ static void set_check(void)                     /* every loaded value in range (
         set.solo[l] = set.solo[l] != 0;
         for (i = 0; i < 4u; i++)
             set.lfx[l][i] = clamp_u8(set.lfx[l][i], 0, FXPAR[4u + i].max, FXPAR[4u + i].def);
+        set.rsend[l] = clamp_u8(set.rsend[l], 0, FXPAR[8].max, FXPAR[8].def);
     }
+    for (i = 0; i < 3u; i++)
+        set.rev[i] = clamp_u8(set.rev[i], 0, FXPAR[9u + i].max, FXPAR[9u + i].def);
+    set.rev[3] = 0;
     for (i = 0; i < 4u; i++)
         set.dly[i] = clamp_u8(set.dly[i], 0, FXPAR[i].max, FXPAR[i].def);
     set.root = clamp_u8(set.root, 0, 11, 0);
@@ -674,10 +689,33 @@ static int model_save(void)                      /* everything that changed; 0 =
     return err ? -1 : 0;
 }
 
+/* --------------------------------------------------------- a new song --- */
+/* HOME+EDIT twice: every clip and placement gone, the loop back to bars 1..4, the cursor home. The sounds, the
+ * mixer, the tempo and Global's settings stay. Nothing is stored until SAVE (the whole project is marked to be), so a
+ * song cleared by mistake is still in flash until then. The clips are emptied first: a block may be reading them */
+static void song_clear(void)
+{
+    uint32_t c, l, i;
+    for (c = 0; c < NCLIPS; c++)
+        clips[c].n = 0;
+    RING_PUBLISH();
+    for (l = 0; l < NLANES; l++)
+        for (i = 0; i < NPLACE; i++)
+            arr.pl[l][i].clip = 0;
+    for (c = 0; c < NCLIPS; c++)
+        clips[c].used = 0;
+    arr_gen++;
+    model_gen++;
+    set.loop_a = 0;
+    set.loop_b = 4;
+    set.cursor = 0;
+    dirty = ~0u >> 13;                           /* all of it, for SAVE */
+}
+
 /* ------------------------------------------------------------- the demo --- */
 /* the built-in demo song (HOME+ARP twice): 8 bars at 112 BPM, a loop over all of it. Drums: a one-bar beat; SYN 1:
  * an FM BASS line; SYN 2: a SUPERSAW lead through the arp (UP+DOWN, two octaves) from bar 5; SYN 3: PAD chords (A
- * minor, F); SYN 4: an E.PIANO tune on bars 3..6. It replaces the song in memory (the MIDI and Global setup kept);
+ * minor, F); SYN 4: an E.PIANO tune on bars 3..6; reverb on all but the bass. It replaces the song in memory (the MIDI and Global setup kept);
  * SAVE keeps it. */
 static void demo_song(void)
 {
@@ -739,6 +777,10 @@ static void demo_song(void)
     for (i = 0; i < 10u; i++)
         clip_add((uint32_t)c, MEL[i][0] * T16, MEL[i][1], 70u + (i * 13u) % 50u, MEL[i][2] * T16);
     pl_new(4, (uint32_t)c, 2, 4);
+    set.rsend[L_DRUMS] = 12;                     /* a room round it all: a touch on the drums, more on the */
+    set.rsend[2] = 40;                           /* lead, the pad and the piano, the bass dry */
+    set.rsend[3] = 55;
+    set.rsend[4] = 50;
     arr_gen++;
     model_gen++;
     dirty = ~0u >> 13;                           /* all of it, for SAVE */

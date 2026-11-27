@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 430" width="1200" height="430" font-family="'Inter Tight','Inter','Segoe UI',Helvetica,Arial,sans-serif">
+  <rect width="1200" height="430" rx="24" fill="#0c0d10"/>
+  <!-- the FM-1 -->
+  <rect x="48" y="60" width="330" height="310" rx="22" fill="#125c3e"/>
+  <text x="213" y="104" fill="#f6eede" font-size="30" font-weight="800" text-anchor="middle" letter-spacing="3">CARDBOX</text>
+  <text x="213" y="130" fill="#cfe7da" font-size="15" font-weight="600" text-anchor="middle">on the M-VAVE FM-1</text>
+  <g font-size="17" font-weight="700">
+    <rect x="76" y="152" width="274" height="36" rx="8" fill="#0b3a27"/><text x="92" y="176" fill="#e8ba4a">★  DRUMS</text>
+    <rect x="76" y="194" width="274" height="36" rx="8" fill="#0b3a27"/><text x="92" y="218" fill="#f6eede">♠  SYN 1</text>
+    <rect x="76" y="236" width="274" height="36" rx="8" fill="#0b3a27"/><text x="92" y="260" fill="#ff6b70">♥  SYN 2</text>
+    <rect x="76" y="278" width="274" height="36" rx="8" fill="#0b3a27"/><text x="92" y="302" fill="#79a9ff">♦  SYN 3</text>
+    <rect x="76" y="320" width="274" height="36" rx="8" fill="#0b3a27"/><text x="92" y="344" fill="#4ade80">♣  SYN 4</text>
+  </g>
+  <g font-size="15" font-weight="700" fill="#8a8f98" text-anchor="end">
+    <text x="340" y="176">ch 10</text><text x="340" y="218">ch 1</text><text x="340" y="260">ch 2</text><text x="340" y="302">ch 3</text><text x="340" y="344">ch 4</text>
+  </g>
+
+  <!-- the cable -->
+  <g stroke-linecap="round" fill="none">
+    <path d="M392 170 C 520 170, 560 140, 690 140" stroke="#e8ba4a" stroke-width="4"/>
+    <path d="M680 130 l12 10 l-12 10" stroke="#e8ba4a" stroke-width="4"/>
+    <path d="M392 250 C 520 250, 560 215, 690 215" stroke="#f6eede" stroke-width="4"/>
+    <path d="M680 205 l12 10 l-12 10" stroke="#f6eede" stroke-width="4"/>
+    <path d="M690 300 C 560 300, 520 330, 392 330" stroke="#3b82f6" stroke-width="4"/>
+    <path d="M404 320 l-12 10 l12 10" stroke="#3b82f6" stroke-width="4"/>
+  </g>
+  <g font-size="15" font-weight="700" text-anchor="middle">
+    <rect x="452" y="96" width="176" height="30" rx="15" fill="#2a2415"/><text x="540" y="116" fill="#e8ba4a">clock · start · stop</text>
+    <rect x="452" y="226" width="176" height="30" rx="15" fill="#25231f"/><text x="540" y="246" fill="#f6eede">notes, a channel a lane</text>
+    <rect x="452" y="340" width="176" height="30" rx="15" fill="#15213a"/><text x="540" y="360" fill="#79a9ff">or follow its clock</text>
+  </g>
+  <text x="540" y="74" fill="#8a8f98" font-size="14" font-weight="700" text-anchor="middle" letter-spacing="2">USB-MIDI (+ TRS IN)</text>
+
+  <!-- the DAW -->
+  <rect x="706" y="60" width="446" height="310" rx="22" fill="#1b1d23"/>
+  <text x="730" y="100" fill="#f6eede" font-size="22" font-weight="800">Your DAW</text>
+  <text x="730" y="124" fill="#8a8f98" font-size="14" font-weight="600">Ableton · FL Studio · Logic · REAPER · Bitwig</text>
+  <g>
+    <rect x="730" y="146" width="398" height="34" rx="6" fill="#262932"/><rect x="730" y="146" width="210" height="34" rx="6" fill="#6b5a24"/>
+    <rect x="730" y="188" width="398" height="34" rx="6" fill="#262932"/><rect x="730" y="188" width="300" height="34" rx="6" fill="#5a5d58"/>
+    <rect x="730" y="230" width="398" height="34" rx="6" fill="#262932"/><rect x="850" y="230" width="180" height="34" rx="6" fill="#7a1a1f"/>
+    <rect x="730" y="272" width="398" height="34" rx="6" fill="#262932"/><rect x="730" y="272" width="398" height="34" rx="6" fill="#1e3f73"/>
+    <rect x="730" y="314" width="398" height="34" rx="6" fill="#262932"/><rect x="940" y="314" width="150" height="34" rx="6" fill="#14532d"/>
+  </g>
+  <text x="929" y="402" fill="#8a8f98" font-size="14" font-weight="600" text-anchor="middle">each lane records onto its own MIDI track, in time</text>
+</svg>

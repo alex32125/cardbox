@@ -21,14 +21,28 @@ every lane can also send its notes out over USB-MIDI.
   one 4 KB flash record).
 - **Placement:** a clip on a lane at a start bar with a length in bars. A clip can be placed several times (linked:
   editing one edits all); "make unique" copies it.
-- **The opening (3.4 s, any key skips it):** the name over five empty tracks; the lanes rise in them one by one as
-  rounded bars in their colours (easing out, like a level meter settling); then "CLIP GROOVEBOX" and the version.
-- **The look (modern graphite):** flat and dark: a near-black background, rounded surfaces with no borders (a
-  hairline where two must part), soft white type, teal for values and what is on. The five lanes have clean
-  saturated hues (drums red, SYN 1 blue, SYN 2 lime, SYN 3 amber, SYN 4 violet) and show as a round dot of their
-  colour. The cursor is yellow, the playhead and REC coral. Values are sliders (a thin track, a fill, a round thumb);
-  no pixel art.
-- **Arrangement (a timeline):** each lane is a flat band with thin lines at the bars (brighter every four, the beats
+- **The opening (3.4 s, any key skips it):** a heist in six shots: a card dealt face down; turned over, the
+  jack of spades, a spy in a fedora; a hard cut to him aiming the pistol at you; the muzzle flash; the card bursting
+  into red in three steps; CARDBOX on red with the shot through its corner, "CLIP GROOVEBOX", the five suits and the
+  version. The pictures are drawn at build time (`tools/gen_heist_art.py`).
+- **The look (the heist deck, Design canvas "Cardbox Heist UI"):** a high-stakes card table lit for a robbery. Ink
+  black, poker felt green, off-white "bone" type and card faces, one gunshot red (REC, the playhead, warnings, the
+  opening) and gold for the cursor and what is on. Titles and values in Bebas Neue, labels in Inter Tight. The lanes
+  are suits of a four-colour deck: the joker (gold) plays drums, spades (bone), hearts (red), diamonds (blue) and
+  clubs (green) SYN 1..4; each lane shows as its suit, its card in the Arrangement. No boxes: the Sound, FX, Scale
+  and ARP views put their four values on poker chips on a felt rail, in the order of KNOB 1..4 (the rim arc is the
+  amount, from the top for a bipolar value; the value in the centre; the knob being turned rings gold for a second);
+  their pages are a hand of cards (backs up, the one shown face up and raised). The mixer's levels are stacks of
+  chips. A value shown for a moment (a preset, a length) is a card dealt onto the table; a question that wants a
+  second press runs across the screen as red tape; a notice is a rubber stamp, red for good news.
+- **The bar:** the lane's suit and name, the title (the view's, or the page's where pages are cards), the position,
+  the battery and the transport. For a second after a turn it shows MASTER (a speaker and ten chips) or the zoom in
+  place of the title.
+- **Battery:** the battery's reading (ADC channel 3) in 0..3 bars by the stock firmware's thresholds, red at one
+  bar. The FM-1 has no charger line: while a USB host powers it (and charges the battery) the icon turns gold with
+  a bolt and fills in turn. Global's last line is the battery check: the bars, USB POWER or ON BATTERY, and a rough
+  percentage (it reads high while charging).
+- **Arrangement (a timeline):** each lane is a band of felt with thin lines at the bars (brighter every four, the beats
   when zoomed in); clips are rounded blocks in a dimmed lane colour with a solid strip of it along the top and their
   notes sketched in light dashes; the lane chips show a line icon (four pads for the drums, or the synth's waveform)
   and the lane number; the cursor is a set of thin yellow corners on its bar. On the ruler, a coral marker is the
@@ -62,7 +76,7 @@ every lane can also send its notes out over USB-MIDI.
 
 ## Sound
 
-- **Output:** stereo, 44.1 kHz, integer/fixed-point DSP (no doubles). No audio input on the FM-1. No effects in v1.
+- **Output:** stereo, 44.1 kHz, integer/fixed-point DSP (no doubles). No audio input on the FM-1.
 - **Drums lane (8 voices, one per drum, retriggered):** analog-style synthesized kick, snare, clap, closed hat, open
   hat, low tom, high tom, rim. Four pages per drum: DRUM (TUNE, DECAY, TONE, LEVEL), SHAPE (SNAP/NOISE, DRIVE, PAN,
   VELO), SWEEP (pitch SWEEP amount and SWP TIME, NOISE COL, CHOKE group OFF/A/B/C: a hit fades the others in its
@@ -90,6 +104,13 @@ every lane can also send its notes out over USB-MIDI.
     AMP ENV, FILT ENV, MOD ENV, LFO, LFO 2, OUTPUT. SELECT skips the pages the engine does not use; ENV steps
     through the three envelopes, LFO between the two LFOs. Choosing an engine sets its own parameters to defaults.
 - **Mixer:** level and pan per lane, mute, solo; drum levels inside the Drums lane.
+- **FX (the FX view, three pages):** DELAY (all lanes: TIME synced 1/16..1/2, FEEDBACK, TONE, WIDTH), LANE FX
+  (the selected lane: DELAY SEND, DRIVE, CRUSH, LO-FI), REVERB (SEND for the selected lane; SIZE, DAMP, WIDTH for
+  all). Each lane runs through its drive, crush and lo-fi, then sends to the shared delay and reverb. The reverb is
+  a four-line feedback delay network (38..63 ms lines, Hadamard mix) after two all-pass diffusers a side: SIZE is
+  the loop gain (about 0.6 .. 7 s to -60 dB), DAMP a low-pass in each line's loop, WIDTH mono .. full stereo. Its
+  buffers are 16-bit in the pool (23 KB); the tail decays to exact zeros, and it rests when silent and unsent.
+  Defaults: every send 0, SIZE 70, DAMP 60, WIDTH 110. How to use it: [GUIDE.md](GUIDE.md).
 - **MASTER pot:** the output level, squared for an audio taper (half way ~ -12 dB, fully down silent); read every
   frame, smoothed, and ramped across each audio block so turning it never clicks. Not stored: the pot is the level.
   For a second after it turns, in any view, the bar shows a speaker and a teal gauge of the knob's position in
@@ -106,7 +127,8 @@ every lane can also send its notes out over USB-MIDI.
 
 - Tempo 40..240 BPM, swing 50..75 % on 1/16, 4/4 only.
 - The clock counts samples in the audio ISR (sample-accurate); 96 ticks per quarter note.
-- Recording: REC + PLAY (optional 1-bar count-in, metronome). Hits are quantized as set and written into the clip at
+- Recording: REC + PLAY (optional 1-bar count-in, metronome; HOME+LFO turns the metronome on or off anywhere; REC
+  tapped twice undoes the last take). Hits are quantized as set and written into the clip at
   that position on the selected lane; if there is no clip there, one is made (length rounded up to whole bars, max 8;
   longer takes continue in a new clip). A take is as long as the recording, rests included: its clip follows the
   playhead to the bar where recording ends (a STOP within the first beat of a bar does not add that bar), so a take
@@ -114,6 +136,9 @@ every lane can also send its notes out over USB-MIDI.
   overdubs each pass, and the take covers the loop. Synth note lengths come from key release; a note held over bar
   lines keeps its length, and notes still held at STOP (or REC off) are written up to that point.
 - MIDI clock: internal (sends clock, start, stop, song position over USB) or follows USB or TRS clock in.
+- **New song (HOME+EDIT, twice within 3 s; the first press asks, as red tape):** every clip and placement goes, the
+  loop returns to bars 1..4 and the cursor to bar 1; the sounds, mixer, tempo and Global's settings stay. Nothing is
+  stored until SAVE, so a song cleared by mistake is still in flash until then (power off without saving).
 - **Demo song (HOME+ARP, twice within 3 s; the first press asks):** replaces the song in memory with a built-in
   one, 8 bars at 112 BPM looped: a drum beat, an FM BASS line (SYN 1), an arpeggiated SUPERSAW lead from bar 5
   (SYN 2, UP+DOWN over two octaves), PAD chords (SYN 3), an E.PIANO tune on bars 3..6 (SYN 4). The MIDI channels,
@@ -129,7 +154,9 @@ every lane can also send its notes out over USB-MIDI.
 ## What is stored (flash store: 36 records of 4 KB)
 
 One project:
-- settings (tempo, swing, quantize, metronome, clock source, MIDI channels, mixer): 1 record
+- settings (tempo, swing, quantize, metronome, clock source, MIDI channels, mixer, FX, scale, arp, reverb): 1
+  record; the reverb's fields (`rev`, `rsend`) are appended at its end, so an older, shorter record loads with
+  the reverb at its defaults (every send 0)
 - sounds (drum kit + 4 synth instruments): 1 record, version 2 (16 bytes a drum, 64 a synth: room to grow); a
   version 1 record (8 and 32) is converted on load, the new parameters at their defaults
 - arrangement (placements: up to 64 per lane, loop range): 1 record
@@ -161,10 +188,28 @@ lane; the project saved in 19 flash records and checked on load.
 
 Also built: split and glue, the FX (a tempo-synced ping-pong delay in the pool, 2 x 32768 samples; per-lane send,
 drive, crush, lo-fi), scale lock (SNAP and FOLD), the note cards (the piano roll one zoom step out), the soft zoom,
-the five synth engines and the deeper sound pages, the opening, the arpeggiator, the modern graphite look.
+the five synth engines and the deeper sound pages, the opening, the arpeggiator, the heist look, the battery gauge.
 
-SOON (shown as such on the device): POLY mode and the shared 8-voice pool, undo of the last take, count-in, MIDI clock
-in.
+Finished (2026-11-27), each covered by tests/app_test.c:
+- **POLY and the shared voices:** eight synth voices: each lane has its own (MONO plays only it, with its note stack,
+  glide and legato) and four are shared. A POLY lane plays each note on a voice of its own (its own first, then a
+  free shared one), up to four at once; a fifth note takes the lane's oldest, and with nothing free the oldest
+  releasing, then sounding, voice of those it may use (so two POLY lanes share the four). A clip's chords play whole.
+  Each PLUCK voice has its own string (2048 samples each, eight in the pool).
+- **Undo of the last take (REC tapped twice):** each pass of recording copies the arrangement when it starts and each
+  clip before the take first changes it; undo puts them back exactly (a clip the take made is free again). It works
+  while nothing else was edited since the take and the take touched at most 8 clips; otherwise it says why.
+- **Count-in (Global: COUNT-IN 1 BAR):** REC + PLAY clicks a bar first (the first beat accented) while the song waits;
+  the bar shows the beats to go in red; nothing is recorded until the song runs.
+- **MIDI clock in (Global: MIDI CLOCK USB or TRS):** 24 clocks a quarter move the song (4 ticks each); START plays from
+  the top, CONTINUE from where it stopped, STOP stops, SONG POSITION moves it while stopped. Only the chosen source is
+  followed. The time between clocks, averaged, sets the tempo (Global shows EXT and it; the delay follows it).
+- **The metronome from anywhere:** HOME+LFO turns it on and off (a stamp says CLICK ON / CLICK OFF), as well as
+  Global's METRONOME row.
+- **Reverb (FX view, page 3 REVERB):** a send per lane and a shared room (SIZE, DAMP, WIDTH), stored with the
+  settings; the demo song sends drums, lead, pad and piano to it. Tests: the page and its knobs, a kick that rings
+  on after its own sound, the tail ending in exact silence, the values across a power cycle, an older settings
+  record loading with the reverb at its defaults, the FX help card's layout.
 
 ## Open questions
 
@@ -175,7 +220,7 @@ in.
 
 ## Out of scope for v1
 
-Reverb and chorus, a session/launch view, song chains other than the
+Chorus, a session/launch view, song chains other than the
 arrangement, samples, multiple projects, time signatures other than 4/4, Bluetooth/WiFi.
 
 ## Milestones

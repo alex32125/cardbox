@@ -3,11 +3,12 @@
 /* Cardbox's main loop side: the views (Arrangement, Clip, Sound, FX, Scale, Mixer, and Global while GLO is held),
  * the panel's controls, the takes written into clips, the LEDs. docs/SPEC.md has the controls table this follows.
  *
- * The look is modern and flat: a near-black graphite night, rounded surfaces with no borders (a hairline where two
- * must part), soft white type, teal for values and what is on, yellow for the cursor, coral for the playhead and
- * recording, and the five lanes in clean saturated hues (dbx_model.c LANE_COL). Motion is quiet: steps that pop when
- * written, cards that flip, the zoom gliding, good news lighting the dialog's accent bar. The 15 px face for every
- * label, 28 px for the values that matter.
+ * The look is the heist deck (Design canvas "Cardbox Heist UI"): a high-stakes card table lit for a robbery. Ink
+ * black, poker felt, off-white "bone" type and card faces, one gunshot red (REC, the playhead, warnings, the opening)
+ * and gold for the cursor and what is on. The lanes are suits (dbx_model.c LANE_COL). No boxes: a value sits on a
+ * poker chip on the felt rail (in the order of KNOB 1..4), a page is a card in a hand, a value shown for a moment
+ * is a dealt card, good news a rubber stamp, a question red tape. Titles and values in Bebas Neue (AF_V T H W),
+ * labels in Inter Tight (AF_S M). The suits and the opening's pictures are drawn at build time (heist_art.h).
  *
  * Drawing is lazy (platform.md): the screen is cut into areas, each with a signature of everything it shows; a frame
  * draws only the areas whose signature changed, all of them after app_redraw or a change of view. Animations are
@@ -18,6 +19,7 @@
 enum { V_ARR, V_CLIP, V_SOUND, V_MIX, V_FX, V_SCL, V_ARP, NV };
 static const char *const VIEW_NAME[NV] = {"ARRANGE", "CLIP", "SOUND", "MIXER", "FX", "SCALE", "ARP"};
 enum { A_HEAD, A_B0, A_B1, A_B2, A_B3, A_POP, NA };
+#include "heist_art.h"               /* the suits, the opening's pictures (tools/gen_heist_art.py) */
 #define HEAD_H 26u
 #define BODY_Y 28u
 #define GRID_X 42                /* the Clip view's timeline: x 42 .. 234 */
@@ -34,29 +36,36 @@ enum { A_HEAD, A_B0, A_B1, A_B2, A_B3, A_POP, NA };
 
 /* the theme: modern graphite (flat dark surfaces, soft white type, one teal accent, the lanes in clean saturated
  * hues); the ux tokens are set from it in ui_theme. The names are the roles' (TEAL: the brand colour) */
-#define C_NIGHT RGB(15, 16, 20)          /* the background */
-#define C_BAR RGB(15, 16, 20)            /* the title bar (a hairline under it sets it apart) */
-#define C_CARD RGB(29, 31, 38)           /* surfaces */
-#define C_CARD_HI RGB(44, 47, 57)        /* a selected surface, slider tracks */
-#define C_BORDER RGB(40, 43, 52)         /* hairlines, surface edges */
-#define C_TEXT RGB(226, 229, 236)
-#define C_TEXT_HI RGB(248, 249, 252)
-#define C_MUTED RGB(146, 152, 166)
-#define C_DIM RGB(86, 91, 104)
-#define C_TEAL RGB(45, 212, 191)         /* values, on, the brand colour */
-#define C_TEAL_LT RGB(153, 246, 228)
-#define C_TEAL_DK RGB(17, 120, 110)
-#define C_CORAL RGB(255, 77, 94)         /* the playhead, REC */
-#define C_YELLOW RGB(255, 210, 63)       /* the cursor */
+#define C_NIGHT RGB(11, 11, 13)          /* the background: ink */
+#define C_BAR RGB(11, 11, 13)            /* the title bar (a hairline under it sets it apart) */
+#define C_CARD RGB(28, 27, 30)           /* surfaces */
+#define C_CARD_HI RGB(46, 44, 46)        /* a selected surface, tracks */
+#define C_BORDER RGB(42, 42, 46)         /* hairlines, surface edges */
+#define C_TEXT RGB(237, 230, 214)          /* bone */
+#define C_TEXT_HI RGB(248, 244, 234)
+#define C_MUTED RGB(150, 145, 136)         /* smoke */
+#define C_DIM RGB(92, 90, 86)
+#define C_TEAL RGB(212, 175, 90)         /* gold: values, what is on (the name is the old role's) */
+#define C_TEAL_LT RGB(236, 210, 146)
+#define C_TEAL_DK RGB(122, 98, 46)
+#define C_CORAL RGB(224, 36, 46)         /* the shot red: the playhead, REC, warnings */
+#define C_YELLOW RGB(240, 198, 84)       /* the cursor, the knob being turned */
 #define C_WHITE RGB(255, 255, 255)
-#define C_INK RGB(12, 13, 16)            /* dark text on the bright colours */
+#define C_INK RGB(11, 11, 13)            /* dark text on the bright colours and on card faces */
 /* the grid: 2 px for bars and beats (a 1 px dark line vanishes when the screen is shown scaled down, as the
  * emulator does), and a line between rows */
-#define C_GRID_BAR RGB(84, 89, 102)      /* a bar line (every 4th bar in the Arrangement) */
-#define C_GRID_BEAT RGB(52, 55, 66)      /* a beat (a bar in the Arrangement) */
-#define C_GRID_SUB RGB(36, 38, 46)       /* a grid step (a beat in the zoomed Arrangement) */
-#define C_GRID_ROW RGB(30, 32, 39)       /* between rows */
-#define C_BAND RGB(21, 22, 27)           /* every other beat in the Clip view, the lanes' bands */
+#define C_GRID_BAR RGB(64, 100, 82)      /* a bar line (every 4th bar in the Arrangement) */
+#define C_GRID_BEAT RGB(38, 72, 57)      /* a beat (a bar in the Arrangement) */
+#define C_GRID_SUB RGB(27, 58, 45)       /* a grid step (a beat in the zoomed Arrangement) */
+#define C_GRID_ROW RGB(22, 50, 38)       /* between rows */
+#define C_BAND RGB(15, 42, 31)
+#define C_FELT RGB(15, 42, 31)           /* the rail and the mixer's table */
+#define C_FELT_HI RGB(30, 64, 50)        /* a chip's empty track, a lit felt */
+#define C_RAIL_TOP RGB(64, 54, 32)       /* the rail's brass edge */
+#define C_DEEP RGB(90, 18, 22)           /* a card's back */
+#define C_BACK_EDGE RGB(138, 58, 62)     /* its border, its lattice */
+#define C_RED C_CORAL
+#define C_GOLD C_TEAL           /* the felt: every other beat in the Clip view, the lanes' bands */
 
 static struct {
     uint8_t apage;               /* the ARP view's page */
@@ -67,6 +76,8 @@ static struct {
     uint8_t entry_pending;       /* a note was written: the cursor moves on when every key is up */
     uint8_t del_armed;           /* HOME+SAVE pressed once: a second time deletes the clip */
     uint8_t demo_armed;          /* HOME+ARP pressed once: a second time loads the demo song */
+    uint8_t new_armed;           /* HOME+EDIT pressed once: a second time clears the song */
+    uint32_t new_t;
     uint32_t demo_t;
     uint8_t pop_shown;           /* the dialog box is on the screen */
     uint8_t anim_key;            /* the step that pops: its key, its tick, since when */
@@ -81,7 +92,11 @@ static struct {
     int16_t take_pl[NLANES];     /* the placement the current take made on each lane (extended as it goes on) */
     uint8_t rec_was;             /* recording at the last frame (a new pass starts new takes) */
     uint32_t zoom_t;             /* the zoom's last turn (the gauge shows for a second) */
-    uint32_t splash_t0, splash_f; /* the opening: since when, the frame drawn last */
+    uint32_t splash_t0, splash_f; /* the opening: since when, the shot drawn last */
+    uint8_t pop_good;            /* the message is good news (a red stamp) */
+    uint8_t pop_kind;            /* the kind on screen: 0 a dealt card, 1 tape, 2 a stamp (each its own place) */
+    uint8_t kf;                  /* the knob turned last (its chip rings gold for a second), since kf_t */
+    uint32_t kf_t;
     uint32_t del_t, save_t, glo_t, home_t, rec_tap_t, pop_until, spark_t0, anim_t0, last_buttons, last_notes;
     uint32_t sig[NA];
     uint32_t combo_used;         /* HOME held: a combination used, so its release does nothing more */
@@ -93,6 +108,7 @@ static uint32_t hsh(uint32_t h, uint32_t v) { return (h ^ v) * 16777619u; }
 
 static void popup(const char *title, const char *val)   /* a value (or, val 0, a message) in the dialog box */
 {
+    ui.pop_good = 0;
     str_cpy(ui.pop_t, title, sizeof ui.pop_t);
     str_cpy(ui.pop_v, val ? val : "", sizeof ui.pop_v);
     ui.pop_until = fm1_ms + (val ? 1000u : 1600u);
@@ -102,6 +118,7 @@ static void sparkle(const char *s)               /* good news: a message, its ac
 {
     toast(s);
     ui.spark_t0 = fm1_ms ? fm1_ms : 1u;
+    ui.pop_good = 1;
 }
 
 static uint32_t str_hash(const char *s)
@@ -306,13 +323,147 @@ static void slider(int32_t x, int32_t y, int32_t w, uint32_t v, uint32_t max, in
     cv_rrect(px - 5, y - 3, 10, 10, 5, C_TEXT_HI, under);
 }
 
-/* a card's face and the lanes' marks: a flat raised surface, the lane colour as a round dot (no suits) */
-#define C_PAPER RGB(40, 43, 53)          /* a note card's face */
-static uint16_t suit_col(uint32_t l) { return ux_mix(LANE_COL[l % NLANES], C_WHITE, 25); }
-static void suit(uint32_t l, int32_t x, int32_t y, int32_t px, uint16_t c)   /* a dot, 6 px x px */
+/* a card's face and the lanes' marks: bone faces, and each lane's suit (heist_art.h SUIT10/14/20: joker, spade,
+ * heart, diamond, club) drawn as an anti-aliased mask in c over `under` */
+#define C_PAPER RGB(237, 230, 214)       /* a card's face */
+static void suit_at(uint32_t l, int32_t x, int32_t y, uint32_t px, uint16_t c, uint16_t under)
 {
-    (void)l;
-    cv_rrect(x, y, 6 * px, 6 * px, 3 * px > 8 ? 8 : 3 * px, c, C_PAPER);
+    const uint8_t *mk = px >= 20u ? SUIT20[l % 5u] : px >= 14u ? SUIT14[l % 5u] : SUIT10[l % 5u];
+    uint32_t sz = px >= 20u ? 20u : px >= 14u ? 14u : 10u;
+    cv_alpha(x, y, sz, sz, mk, ramp(c, under));
+}
+
+static int fits_in(const aafont_t *f, const char *s, int32_t w)   /* every glyph there and narrow enough */
+{
+    const char *c;
+    for (c = s; *c; c++)
+        if (glyph_at(f, (uint8_t)*c) < 0)
+            return 0;
+    return text_w(f, s) <= w;
+}
+
+/* the chips' arcs: a quarter sine in Q12, angles in 1/256 of a turn (0 = 3 o'clock, clockwise on the screen) */
+static const int16_t SINQ[65] = {0, 101, 201, 301, 401, 501, 601, 700, 799, 897, 995, 1092, 1189, 1285, 1380, 1474,
+    1567, 1660, 1751, 1842, 1931, 2019, 2106, 2191, 2276, 2359, 2440, 2520, 2598, 2675, 2751, 2824, 2896, 2967, 3035,
+    3102, 3166, 3229, 3290, 3349, 3406, 3461, 3513, 3564, 3612, 3659, 3703, 3745, 3784, 3822, 3857, 3889, 3920, 3948,
+    3973, 3996, 4017, 4036, 4052, 4065, 4076, 4085, 4091, 4095, 4096};
+static int32_t isin(uint32_t a)
+{
+    a &= 255u;
+    return a < 64u ? SINQ[a] : a < 128u ? SINQ[128u - a] : a < 192u ? -SINQ[a - 128u] : -SINQ[256u - a];
+}
+static int32_t icos(uint32_t a) { return isin(a + 64u); }
+static int32_t rot_x(int32_t r, uint32_t a) { return (r * icos(a) + (icos(a) >= 0 ? 2048 : -2048)) / 4096; }
+static int32_t rot_y(int32_t r, uint32_t a) { return (r * isin(a) + (isin(a) >= 0 ? 2048 : -2048)) / 4096; }
+
+static void arc(int32_t cx, int32_t cy, int32_t r, uint32_t a0, uint32_t n, uint16_t c)   /* 3 px thick */
+{
+    uint32_t k;
+    for (k = 0; k <= n; k++)
+        cv_rect(cx + rot_x(r, a0 + k) - 1, cy + rot_y(r, a0 + k) - 1, 3, 3, c);
+}
+
+/* A poker chip for a knob (the Sound / FX / Scale / ARP rail): its rim arc the amount over 270 degrees (from the top
+ * for a bipolar value), the body in the lane's suit colour with six edge spots, the value in its centre (a word too
+ * wide sits on a plaque across the chip), the name under it; the knob being turned rings gold. 56 x 80 px */
+static void chip(int32_t cx, int32_t cy, uint32_t v, uint32_t max, int bip, const char *txt, const char *label, int focus)
+{
+    uint16_t body = LANE_COL[set.lane], spot = set.lane <= 1u ? C_INK : C_TEXT_HI, under = C_FELT;
+    uint32_t k, mx = max ? max : 1u, n;
+    char lb[16];
+    v = v > mx ? mx : v;
+    arc(cx, cy, 26, 96u, 192u, C_FELT_HI);
+    if (bip) {
+        uint32_t h = mx / 2u ? mx / 2u : 1u;
+        n = (v > h ? v - h : h - v) * 96u / h;
+        if (n)
+            arc(cx, cy, 26, v > h ? 192u : 192u - n, n, C_GOLD);
+    } else if ((n = v * 192u / mx) != 0u)
+        arc(cx, cy, 26, 96u, n, C_GOLD);
+    if (focus) {
+        cv_rrect(cx - 23, cy - 23, 46, 46, 23, C_YELLOW, under);
+        under = C_YELLOW;
+    }
+    cv_rrect(cx - 21, cy - 21, 42, 42, 21, body, under);
+    for (k = 0; k < 6u; k++) {
+        uint32_t a = 21u + k * 43u;
+        cv_rrect(cx + rot_x(18, a) - 2, cy + rot_y(18, a) - 2, 5, 5, 2, spot, body);
+    }
+    cv_rrect(cx - 15, cy - 15, 30, 30, 15, C_NIGHT, body);
+    if (fits_in(&AF_V, txt, 28))
+        cv_text_in(cx - 15, cy - 15 + CAP_IN(V, 30), 30, &AF_V, txt, C_TEXT_HI, C_NIGHT);
+    else if (fits_in(&AF_S, txt, 28))
+        cv_text_in(cx - 15, cy - 15 + CAP_IN(S, 30), 30, &AF_S, txt, C_TEXT_HI, C_NIGHT);
+    else {                                       /* a word: on a plaque across the chip */
+        int32_t w = text_w(&AF_S, txt);
+        w = w > 52 ? 52 : w;
+        cv_rrect(cx - w / 2 - 3, cy - 8, w + 6, 16, 4, C_NIGHT, body);
+        cv_text_fit(cx - w / 2, cy - 8 + CAP_IN(S, 16), &AF_S, txt, C_TEXT_HI, C_NIGHT, w);
+    }
+    text_fit(lb, sizeof lb, label, &AF_S, 58);
+    cv_text_in(cx - 30, cy + 29, 60, &AF_S, lb, focus ? C_YELLOW : C_MUTED, C_FELT);
+}
+
+/* a card's back: deep red, a lighter edge, a small diamond in the middle */
+static void back_diamond(int32_t cx, int32_t cy, uint16_t c)
+{
+    int32_t k;
+    for (k = -3; k <= 3; k++)
+        cv_rect(cx - (3 - (k < 0 ? -k : k)), cy + k, 2 * (3 - (k < 0 ? -k : k)) + 1, 1, c);
+}
+
+/* ---------------------------------------------------------- the battery --- */
+/* The battery's divider on ADC channel 3, averaged slowly (a sample every 100 ms, 1/16 of the way each), in 0..3 bars
+ * by the stock firmware's thresholds (as felucca-bsp's plat_battery: 531 / 561 / 591, a bar moves 4 past one). The
+ * FM-1 has no charger line: a USB host means power (and the battery charging), shown as a gold bolt. The percentage
+ * is a rough guide from the same scale (a reading taken while charging reads high). */
+static int32_t batt_raw, batt_bars = -1;
+static uint32_t batt_t;
+static int usb_power(void) { return usb.config && !usb.suspended; }
+static void batt_poll(void)
+{
+    static const int16_t AT[3] = {531, 561, 591};
+    int32_t b;
+    if (batt_raw && fm1_ms - batt_t < 100u)
+        return;
+    batt_t = fm1_ms;
+    b = fm1_adc_read(FM1_ADC_BATT);
+    if (b <= 0)
+        return;
+    batt_raw = batt_raw ? batt_raw + (b - batt_raw) / 16 : b;
+    if (batt_bars < 0)
+        batt_bars = (batt_raw >= AT[0]) + (batt_raw >= AT[1]) + (batt_raw >= AT[2]);
+    while (batt_bars < 3 && batt_raw >= AT[batt_bars] + 4)
+        batt_bars++;
+    while (batt_bars > 0 && batt_raw < AT[batt_bars - 1] - 4)
+        batt_bars--;
+}
+static int32_t batt_pct(void)                    /* ~0..100, -1 not read yet */
+{
+    int32_t p = (batt_raw - 516) * 100 / (606 - 516);
+    return batt_raw ? (p < 0 ? 0 : p > 100 ? 100 : p) : -1;
+}
+static uint32_t charge_phase(void) { return usb_power() ? fm1_ms / 500u % 4u : 0u; }
+static uint32_t batt_sig(void) { return hsh(hsh(hsh((uint32_t)(batt_bars + 1), (uint32_t)(batt_pct() + 1)), usb_power()), charge_phase()); }
+
+/* the battery: 22 x 11 (body, nub, three bars); gold and filling while USB powers it, red when one bar is left */
+static void draw_battery(int32_t x, int32_t y, uint16_t under)
+{
+    int usb = usb_power();
+    uint32_t k, n = usb ? charge_phase() : batt_bars > 0 ? (uint32_t)batt_bars : 0u;
+    uint16_t c = usb ? C_GOLD : batt_bars >= 0 && batt_bars <= 1 ? C_RED : C_TEXT;
+    cv_rrect(x, y, 19, 11, 3, c, under);
+    cv_rrect(x + 2, y + 2, 15, 7, 2, under, c);
+    cv_rect(x + 19, y + 3, 2, 5, c);
+    for (k = 0; k < 3u; k++)
+        if (k < n || (!usb && batt_bars < 0 && 0))
+            cv_rect(x + 3 + (int32_t)k * 5, y + 3, 4, 5, c);
+}
+static void draw_bolt(int32_t x, int32_t y, uint16_t c)   /* 7 x 15 */
+{
+    cv_line_t(x + 5, y, x + 1, y + 7, c, 2);
+    cv_line_t(x + 1, y + 7, x + 6, y + 7, c, 2);
+    cv_line_t(x + 6, y + 7, x + 2, y + 14, c, 2);
 }
 
 /* -------------------------------------------------------------- header --- */
@@ -345,13 +496,26 @@ static uint32_t gauge_level(uint32_t *n)         /* the level (0: zoomed in the 
     return ui.cspan;
 }
 
+static const char *page_title(void);
+
+static const char *head_title(void)              /* the bar's title: the view's, or the page's where pages are cards */
+{
+    if (ui.help)
+        return "HELP";
+    if (ui.global)
+        return "GLOBAL";
+    if (ui.view == V_SOUND || ui.view == V_FX || ui.view == V_SCL || ui.view == V_ARP)
+        return page_title();
+    return VIEW_NAME[ui.view];
+}
+
 static uint32_t head_sig(void)
 {
     uint32_t p = pos_now();
     uint32_t h = hsh(hsh(hsh(hsh(H0, ui.view), ui.global), set.lane), ui.help);
-    h = hsh(h, p / TPQ);
+    h = hsh(hsh(hsh(hsh(h, p / TPQ), str_hash(head_title())), batt_sig()), (sq.count + TPQ - 1u) / TPQ);
     if (master_on())
-        h = hsh(hsh(h, 77u), (uint32_t)master_shown * 50u / 4096u);   /* its fill, a pixel a step */
+        h = hsh(hsh(h, 77u), (uint32_t)master_shown * 10u / 4096u);   /* its chips */
     else if (gauge_on()) {
         uint32_t n;
         h = hsh(h, gauge_level(&n) + 1u);
@@ -359,49 +523,57 @@ static uint32_t head_sig(void)
     return hsh(hsh(h, sq.rec), sq.playing);
 }
 
-static void draw_head(void)                      /* the bar: view, lane, position, transport */
+static void draw_head(void)                      /* the bar: the lane's suit, the title, position, battery, transport */
 {
     char b[16];
     uint32_t p = pos_now();
-    int32_t lw = text_w(&AF_M, LANE_SHORT[set.lane]) + 22;
+    const char *t = head_title();
     cv_begin(240, HEAD_H, C_BAR);
     cv_rect(0, HEAD_H - 1, 240, 1, C_BORDER);    /* a hairline, not a rule */
-    cv_text(6, CAP_IN(M, 24), &AF_M, ui.help ? "HELP" : ui.global ? "GLOBAL" : VIEW_NAME[ui.view], C_TEXT_HI);
-    cv_rrect(84, 3, lw, 18, 8, C_CARD, C_BAR);   /* the lane: a dot and its name in a soft chip */
-    cv_rrect(91, 9, 6, 6, 3, LANE_COL[set.lane], C_CARD);
-    cv_text_on(101, CAP_IN(M, 24), &AF_M, LANE_SHORT[set.lane], C_TEXT, C_CARD);
-    if (master_on()) {                           /* MASTER: a speaker, a track filled to the knob's position */
-        int32_t x = 168 + master_shown * 50 / 4096;
-        cv_rect(156, 10, 3, 5, C_TEXT);          /* the speaker: a box and a flared cone, 7 x 11 */
-        cv_line_t(159, 10, 163, 6, C_TEXT, 1);
-        cv_line_t(159, 14, 163, 18, C_TEXT, 1);
-        cv_rect(163, 6, 1, 13, C_TEXT);
-        cv_rrect(168, 9, 54, 6, 3, C_CARD_HI, C_BAR);
-        if (x > 170)
-            cv_rrect(168, 9, x - 168 + 4, 6, 3, C_TEAL, C_CARD_HI);
-    } else if (gauge_on()) {                     /* the zoom: a track, a teal marker (left: in) */
+    suit_at(set.lane, 5, 5, 14, LANE_COL[set.lane], C_BAR);
+    cv_text(23, CAP_IN(M, 25), &AF_M, LANE_SHORT[set.lane], C_TEXT);
+    if (master_on()) {                           /* MASTER: a speaker and ten chips, gold up to the knob */
+        uint32_t k, on = (uint32_t)master_shown * 10u / 4096u;
+        cv_rect(72, 10, 3, 5, C_TEXT);
+        cv_line_t(75, 10, 79, 6, C_TEXT, 1);
+        cv_line_t(75, 14, 79, 18, C_TEXT, 1);
+        cv_rect(79, 6, 1, 13, C_TEXT);
+        for (k = 0; k < 10u; k++)
+            cv_rrect(84 + (int32_t)k * 7, 9, 6, 6, 3, k < on ? C_GOLD : C_CARD_HI, C_BAR);
+    } else if (gauge_on()) {                     /* the zoom: a track, a gold marker (left: in) */
         uint32_t n, z = gauge_level(&n);
-        int32_t x = 168 + (int32_t)z * 46 / (int32_t)(n - 1u);
-        cv_rrect(168, 9, 54, 6, 3, C_CARD_HI, C_BAR);
-        if (x > 170)
-            cv_rrect(168, 9, x - 168 + 4, 6, 3, C_TEAL_DK, C_CARD_HI);
+        int32_t x = 74 + (int32_t)z * 68 / (int32_t)(n - 1u);
+        cv_rrect(74, 10, 76, 5, 2, C_CARD_HI, C_BAR);
+        if (x > 76)
+            cv_rrect(74, 10, x - 74 + 4, 5, 2, C_TEAL_DK, C_CARD_HI);
         if (n == NZC + 1u)                       /* the note cards' notch */
-            cv_rect(170, 17, 3, 2, LANE_COL[set.lane]);
-        pill(x, 6, 8, 12, C_TEAL, C_BAR);
+            cv_rect(76, 17, 3, 2, LANE_COL[set.lane]);
+        pill(x, 7, 8, 11, C_GOLD, C_BAR);
+    } else if (fits_in(&AF_T, t, 92))
+        cv_text_in(64, CAP_IN(T, 25), 92, &AF_T, t, C_TEXT_HI, C_BAR);
+    else
+        cv_text_in(64, CAP_IN(M, 25), 92, &AF_M, t, C_TEXT_HI, C_BAR);
+    if (sq.count) {                              /* the count-in: the beats to go, in red */
+        b[0] = '-';
+        fmt_int(b + 1, (int32_t)((sq.count + TPQ - 1u) / TPQ));
+        cv_text_r(189, CAP_IN(M, 25), &AF_M, b, C_RED, C_BAR);
     } else {
         fmt_int(b, (int32_t)(p / TPB + 1u));
         cat(b, ".", sizeof b);
         fmt_int(b + str_len(b), (int32_t)(p % TPB / TPQ + 1u));
-        cv_text_r(222, CAP_IN(M, 24), &AF_M, b, C_TEXT_HI, C_BAR);
+        cv_text_r(189, CAP_IN(M, 25), &AF_M, b, C_TEXT_HI, C_BAR);
     }
-    if (sq.rec)                                  /* the transport: a red dot, a teal triangle, a grey square */
-        pill(227, 7, 10, 10, C_CORAL, C_BAR);
+    if (usb_power())
+        draw_bolt(191, 5, C_GOLD);
+    draw_battery(200, 7, C_BAR);
+    if (sq.rec)                                  /* the transport: a red dot, a gold triangle, a grey square */
+        pill(227, 7, 10, 10, C_RED, C_BAR);
     else if (sq.playing) {
         uint32_t r;
         for (r = 0; r < 10u; r++)
-            cv_rect(228, 7 + (int32_t)r, (int32_t)(r < 5u ? r + 1u : 10u - r), 1, C_TEAL);
+            cv_rect(229, 7 + (int32_t)r, (int32_t)(r < 5u ? r + 1u : 10u - r), 1, C_GOLD);
     } else
-        cv_rect(228, 8, 8, 8, C_DIM);
+        cv_rect(229, 8, 8, 8, C_DIM);
     cv_blit(0, 0);
 }
 
@@ -564,16 +736,17 @@ static void draw_lanes(uint32_t l0, uint32_t l1, uint32_t y0)
         uint16_t col = muted ? ux_mix(C_NIGHT, LANE_COL[l], 30) : LANE_COL[l];
         uint16_t road = sel ? ux_mix(C_BAND, LANE_COL[l], 8) : C_BAND;
         char d[4];
-        /* the chip: the lane's icon and number */
-        if (sel)
-            pill(2, y + 4, 40, LANE_H - 8, LANE_COL[l], C_NIGHT);
-        else
-            pill(2, y + 4, 40, LANE_H - 8, C_CARD, C_NIGHT);
-        lane_icon(l, 6, y + 13, sel ? C_INK : muted ? C_DIM : LANE_COL[l], sel ? LANE_COL[l] : C_CARD);
-        if (l) {
-            d[0] = (char)('0' + l);
-            d[1] = 0;
-            cv_text(26, y + CAP_IN(M, LANE_H), &AF_M, d, sel ? C_INK : muted ? C_DIM : C_TEXT);
+        {                                        /* the lane's card: its suit and number; gold-edged when selected */
+            uint16_t face = muted ? ux_mix(C_NIGHT, C_PAPER, 40) : C_PAPER, ink = muted ? ux_mix(face, SUIT_INK[l], 50) : SUIT_INK[l];
+            if (sel)
+                cv_rrect(9, y + 2, 26, LANE_H - 4, 5, C_YELLOW, C_NIGHT);
+            cv_rrect(11, y + 4, 22, LANE_H - 8, 4, face, sel ? C_YELLOW : C_NIGHT);
+            suit_at(l, 15, y + 7, 14, ink, face);
+            if (l) {
+                d[0] = (char)('0' + l);
+                d[1] = 0;
+                cv_text_in(11, y + 22, 22, &AF_S, d, C_INK, face);
+            }
         }
         /* the band, thin lines at the bars (and the beats when zoomed in) */
         pill(ARR_X - 2, y + 4, ARR_W + 2, LANE_H - 8, road, C_NIGHT);
@@ -989,19 +1162,19 @@ static uint32_t card_mid(void)                   /* the middle card's step: the 
 }
 
 /* a rest: an empty slot (a quiet surface with a hairline edge) and a short dash in the middle */
-static void card_back(int32_t x, int32_t y, int32_t w, int32_t h)
+static void card_back(int32_t x, int32_t y, int32_t w, int32_t h)   /* a rest: a card face down */
 {
-    cv_rrect(x, y, w, h, 6, C_BORDER, C_NIGHT);
-    cv_rrect(x + 1, y + 1, w - 2, h - 2, 5, C_BAND, C_BORDER);
+    cv_rrect(x, y, w, h, 6, C_BACK_EDGE, C_NIGHT);
+    cv_rrect(x + 2, y + 2, w - 4, h - 4, 5, C_DEEP, C_BACK_EDGE);
     if (w >= 14)
-        cv_rect(x + w / 2 - 4, y + h / 2 - 1, 8, 2, C_DIM);
+        back_diamond(x + w / 2, y + h / 2, C_BACK_EDGE);
 }
 
 static void draw_cards(void)
 {
     int c = cur_clip(), pt = play_tick();
     uint32_t g = grid_t(), mid = card_mid(), ct = clip_ticks(c), i, k;
-    uint16_t lc = LANE_COL[set.lane], sc = suit_col(set.lane);
+    uint16_t lc = set.lane == 1u ? C_MUTED : LANE_COL[set.lane], sc = SUIT_INK[set.lane];
     cv_begin(240, 124, C_NIGHT);
     for (i = 0; i < NCARD; i++) {
         int32_t st = (int32_t)mid + ((int32_t)i - 2) * (int32_t)g, x = CARD_X[i], w = CARD_W[i], y, j, cy, flip = 0;
@@ -1077,19 +1250,19 @@ static void draw_cards(void)
         }
         face = nn ? C_PAPER : ux_mix(C_NIGHT, C_PAPER, 55);   /* a note only held through: a faded card */
         {
-            uint16_t edge = cursor ? C_YELLOW : here ? C_CORAL : ux_mix(face, C_WHITE, 8);
+            uint16_t edge = cursor ? C_YELLOW : here ? C_CORAL : ux_mix(face, C_INK, 18);
             cv_rrect(x, y, w, cy, 6, edge, C_NIGHT);
             cv_rrect(x + 2, y + 2, w - 4, cy - 4, 5, face, edge);
         }
         note_name(b, nn ? keys[0] : tailkey);    /* the index: the top note and the lane's suit */
-        suit(set.lane, x + 5, y + 9, 1, nn ? sc : ux_mix(face, sc, 50));
-        cv_text(x + 13, y + 7, &AF_S, b, nn ? sc : ux_mix(face, sc, 50));
+        cv_text(x + 5, y + 6, &AF_S, b, nn ? sc : ux_mix(face, sc, 50));
+        suit_at(set.lane, x + 5, y + 20, 10, nn ? sc : ux_mix(face, sc, 50), face);
         if (nn) {
-            int32_t ny = y + 31;
+            int32_t ny = y + 33;
             shown = i == 2u ? 2u : 3u;           /* the middle card: one large, one more */
             shown = nn < shown ? nn : shown;
             for (k = 0; k < shown; k++) {        /* the notes, louder ones brighter */
-                uint16_t col = ux_mix(face, C_TEXT_HI, 40 + vels[k] * 60 / 127);
+                uint16_t col = ux_mix(face, C_INK, 45 + vels[k] * 55 / 127);
                 note_name(b, keys[k]);
                 if (i == 2u && k == 0u && fits_large(b, w - 8)) {
                     cv_text_in(x + 2, ny, w - 4, &AF_L, b, col, face);
@@ -1105,10 +1278,10 @@ static void draw_cards(void)
             if (nn > shown) {
                 b[0] = '+';
                 fmt_int(b + 1, (int32_t)(nn - shown));
-                cv_text_r(x + w - 6, y + 7, &AF_S, b, C_MUTED, face);   /* more: how many, top right */
+                cv_text_r(x + w - 6, y + 6, &AF_S, b, ux_mix(face, C_INK, 55), face);   /* more: how many, top right */
             }
-            cv_rrect(x + 6, y + cy - 16, w - 12, 3, 1, ux_mix(face, C_WHITE, 10), face);   /* the velocity */
-            cv_rect(x + 6, y + cy - 16, (w - 12) * (int32_t)vmax / 127, 3, C_TEXT);
+            cv_rrect(x + 6, y + cy - 16, w - 12, 3, 1, ux_mix(face, C_INK, 15), face);   /* the velocity */
+            cv_rect(x + 6, y + cy - 16, (w - 12) * (int32_t)vmax / 127, 3, sc);
         }
         {                                        /* the length: a lane-coloured ribbon, on while it sounds */
             int32_t a = nn ? x + 6 : x, z = cont ? x + w + 3 : x + w - 6;
@@ -1223,7 +1396,9 @@ static uint32_t spage_count(uint32_t upto)       /* shown pages before upto */
 
 static uint32_t npages(void)
 {
-    if (ui.view == V_FX || ui.view == V_ARP)
+    if (ui.view == V_FX)
+        return NFXPAGE;
+    if (ui.view == V_ARP)
         return 2u;
     if (ui.view == V_SCL)
         return 1u;
@@ -1232,7 +1407,7 @@ static uint32_t npages(void)
 static uint32_t page_now(void)
 {
     if (ui.view == V_FX)
-        return ui.fpage % 2u;
+        return ui.fpage % NFXPAGE;
     if (ui.view == V_ARP)
         return ui.apage % 2u;
     if (ui.view == V_SCL)
@@ -1245,7 +1420,8 @@ static uint8_t *param_ptr(uint32_t i, const pdef_t **d)   /* the page's i-th par
     uint32_t p = page_now() * 4u + i;
     if (ui.view == V_FX) {
         *d = &FXPAR[p];
-        return p < 4u ? &set.dly[p] : &set.lfx[set.lane][p - 4u];
+        return p < 4u ? &set.dly[p] : p < 8u ? &set.lfx[set.lane][p - 4u] : p == 8u ? &set.rsend[set.lane]
+                                                                                    : &set.rev[p - 9u];
     }
     if (ui.view == V_ARP) {                      /* a synth lane's arp */
         if (p >= NARP || set.lane == L_DRUMS)
@@ -1280,7 +1456,7 @@ static uint8_t *param_ptr(uint32_t i, const pdef_t **d)   /* the page's i-th par
 static const char *page_title(void)
 {
     if (ui.view == V_FX)
-        return page_now() ? "LANE FX" : "DELAY";
+        return page_now() == 2u ? "REVERB" : page_now() ? "LANE FX" : "DELAY";
     if (ui.view == V_SCL)
         return "SCALE LOCK";
     if (ui.view == V_ARP)
@@ -1291,7 +1467,7 @@ static const char *page_title(void)
 static const char *page_note(void)               /* the info row's right side */
 {
     if (ui.view == V_FX)
-        return page_now() ? LANE_NAME[set.lane] : "ALL LANES";
+        return page_now() ? LANE_NAME[set.lane] : "ALL LANES";   /* (the reverb's send is this lane's) */
     if (ui.view == V_ARP)
         return LANE_NAME[set.lane];
     if (ui.view == V_SCL)
@@ -1317,19 +1493,100 @@ static uint32_t sound_sig(uint32_t part)
     return hsh(h, snd.preset[set.lane]);
 }
 
-static void draw_sound_info(void)
+/* the pages: a hand of cards, backs up, the one shown face up and raised in gold (its title's first letter) */
+static void draw_hand(void)
 {
-    char b[16];
-    cv_begin(240, 28, C_NIGHT);
-    cv_text(6, CAP_IN(M, 28), &AF_M, page_title(), C_TEXT_HI);
-    if (npages() > 1u) {
-        fmt_int(b, (int32_t)(set.lane != L_DRUMS && ui.view == V_SOUND ? spage_count(page_now()) : page_now()) + 1);
-        cat(b, "/", sizeof b);
-        fmt_int(b + str_len(b), (int32_t)npages());
-        cv_text(104, CAP_IN(M, 28), &AF_M, b, C_DIM);
+    uint32_t n = npages(), cur, i;
+    int32_t step, x0, x;
+    const char *t = page_title();
+    char b[2];
+    n = n ? n : 1u;
+    cur = (set.lane != L_DRUMS && ui.view == V_SOUND ? spage_count(page_now()) : page_now()) % n;
+    step = n > 10u ? 12 : 14;
+    x0 = 120 - ((int32_t)(n - 1u) * step + 14) / 2;
+    b[0] = t[0];
+    b[1] = 0;
+    cv_begin(240, 34, C_NIGHT);
+    for (i = 0; i < n; i++) {
+        if (i == cur)
+            continue;
+        x = x0 + (int32_t)i * step;
+        cv_rrect(x, 12, 14, 19, 3, C_BACK_EDGE, C_NIGHT);
+        cv_rrect(x + 1, 13, 12, 17, 2, C_DEEP, C_BACK_EDGE);
     }
-    cv_text_r(234, CAP_IN(M, 28), &AF_M, page_note(), C_TEAL, C_NIGHT);
+    x = x0 + (int32_t)cur * step - 2;
+    cv_rrect(x, 2, 18, 27, 3, C_YELLOW, C_NIGHT);
+    cv_rrect(x + 2, 4, 14, 23, 2, C_PAPER, C_YELLOW);
+    cv_text_in(x + 2, 4 + CAP_IN(S, 23), 14, &AF_S, b, C_INK, C_PAPER);
     cv_blit(0, BODY_Y);
+}
+
+static void draw_keyboard(int32_t x, int32_t y);
+static void draw_arp_preview(int32_t x);
+static void draw_arp_held(int32_t x);
+
+/* the case: what this page is about, its name large (the preset, the drum, the lanes the FX go to); the Scale view's
+ * keyboard; the arp's pattern and held notes */
+static void draw_case(void)
+{
+    char b[40];
+    cv_begin(240, 86, C_NIGHT);
+    if (ui.view == V_ARP) {
+        pill(2, 0, 117, 86, C_CARD, C_NIGHT);
+        draw_arp_preview(2);
+        pill(121, 0, 117, 86, C_CARD, C_NIGHT);
+        draw_arp_held(121);
+    } else if (ui.view == V_SCL) {
+        cv_text_in(0, 4, 240, &AF_S, page_note(), C_MUTED, C_NIGHT);
+        pill(62, 20, 116, 64, C_CARD, C_NIGHT);
+        draw_keyboard(68, 25);
+    } else {
+        const char *big = page_note();
+        if (ui.view == V_SOUND && set.lane != L_DRUMS) {
+            uint32_t pr = snd.preset[set.lane] % NSPRESET;
+            str_cpy(b, "PRESET ", sizeof b);
+            fmt_int(b + str_len(b), (int32_t)pr + 1);
+            cat(b, " / ", sizeof b);
+            fmt_int(b + str_len(b), (int32_t)NSPRESET);
+            cat(b, "  ", sizeof b);
+            cat(b, ENG_NAME[snd.syn[set.lane - 1u][SP_ENGINE] % NENG], sizeof b);
+        } else if (ui.view == V_SOUND) {
+            str_cpy(b, "KIT ", sizeof b);
+            cat(b, KIT_NAME[snd.preset[L_DRUMS] % NKIT], sizeof b);
+        } else
+            str_cpy(b, page_title(), sizeof b);
+        cv_text_in(0, 6, 240, &AF_S, b, C_MUTED, C_NIGHT);
+        if (fits_in(&AF_H, big, 228))
+            cv_text_in(0, 24, 240, &AF_H, big, C_TEXT_HI, C_NIGHT);
+        else if (fits_in(&AF_T, big, 228))
+            cv_text_in(0, 36, 240, &AF_T, big, C_TEXT_HI, C_NIGHT);
+        else
+            cv_text_in(0, 40, 240, &AF_M, big, C_TEXT_HI, C_NIGHT);
+    }
+    cv_blit(0, BODY_Y + 34u);
+}
+
+static uint32_t kfocus(void) { return ui.kf_t && fm1_ms - ui.kf_t < GAUGE_MS ? ui.kf : 4u; }   /* 4: none */
+
+/* the rail: four chips on the felt, in the order of KNOB 1..4 */
+static void draw_rail(void)
+{
+    uint32_t i, fk = kfocus();
+    cv_begin(240, 92, C_FELT);
+    cv_rect(0, 0, 240, 2, C_RAIL_TOP);
+    for (i = 0; i < 4u; i++) {
+        const pdef_t *d;
+        uint8_t *v = param_ptr(i, &d);
+        int32_t cx = 30 + (int32_t)i * 60;
+        char b[16];
+        if (!v) {                                /* an empty place on the rail */
+            arc(cx, 38, 26, 96u, 192u, C_FELT_HI);
+            continue;
+        }
+        param_text(b, d, *v);
+        chip(cx, 38, *v, d->max, d->kind == K_BIP, b, d->name, fk == i);
+    }
+    cv_blit(0, BODY_Y + 120u);
 }
 
 static void draw_keyboard(int32_t x, int32_t y)  /* one octave: the scale's notes teal, its root yellow */
@@ -1424,37 +1681,6 @@ static void draw_arp_held(int32_t x)
     }
 }
 
-static void draw_sound_cells(uint32_t i0, uint32_t y0)
-{
-    uint32_t i;
-    cv_begin(240, 90, C_NIGHT);
-    for (i = i0; i < i0 + 2u; i++) {
-        int32_t x = (int32_t)(i - i0) * 119 + 2;
-        const pdef_t *d;
-        uint8_t *v = param_ptr(i, &d);
-        char b[16];
-        pill(x, 2, 117, 86, C_CARD, C_NIGHT);
-        if (!v) {
-            if (ui.view == V_SCL)
-                draw_keyboard(x + 6, 18);
-            else if (ui.view == V_ARP && i == 2u)
-                draw_arp_preview(x);
-            else if (ui.view == V_ARP && i == 3u)
-                draw_arp_held(x);
-            continue;
-        }
-        cv_text(x + 9, 7, &AF_M, d->name, C_MUTED);
-        param_text(b, d, *v);
-        if (fits_large(b, 103))
-            cv_text_in(x, 28, 117, &AF_L, b, C_TEXT_HI, C_CARD);
-        else
-            cv_text_in(x, 34, 117, &AF_M, b, C_TEXT_HI, C_CARD);
-        /* a slider: from the left, or from the middle for a bipolar value */
-        slider(x + 12, 72, 93, *v, d->max, d->kind == K_BIP, C_TEAL, C_CARD);
-    }
-    cv_blit(0, y0);
-}
-
 /* ---------------------------------------------------------------- mixer --- */
 static uint32_t mix_sig(uint32_t part)
 {
@@ -1488,42 +1714,60 @@ static void meter(int32_t x, int32_t y, uint32_t n, int32_t bw, uint32_t v, uint
         cv_rect(cx, y + h - f, 6, f, col);
 }
 
-static void draw_mix_lanes(void)
+/* a stack of chips: n of them, w wide, from the bottom row y up, with spots (the mixer's levels) */
+static void chip_stack(int32_t x, int32_t y, int32_t w, uint32_t n, uint16_t c, uint16_t spot, uint16_t under)
+{
+    uint32_t k;
+    for (k = 0; k < n; k++) {
+        int32_t yy = y - (int32_t)k * 5;
+        cv_rrect(x, yy, w, 4, 2, c, under);
+        if (w >= 20) {
+            cv_rect(x + 4, yy + 1, 3, 2, spot);
+            cv_rect(x + w / 2 - 1, yy + 1, 3, 2, spot);
+            cv_rect(x + w - 7, yy + 1, 3, 2, spot);
+        }
+    }
+}
+
+static void draw_mix_lanes(void)                 /* each lane: its suit, its level as a stack of its chips, pan, M S */
 {
     uint32_t l;
     char b[8];
-    cv_begin(240, 124, C_NIGHT);
+    cv_begin(240, 124, C_FELT);
     for (l = 0; l < NLANES; l++) {
-        int32_t x = 2 + (int32_t)l * 47;
+        int32_t x = 1 + (int32_t)l * 48;
         int sel = ui.msel == l;
-        uint16_t f = sel ? C_CARD_HI : C_CARD;
-        card(x, 2, 45, 120, f, sel ? C_YELLOW : f, C_NIGHT, sel ? 2 : 1);
-        pill(x + 6, 7, 33, 4, LANE_COL[l], f);
-        cv_text_in(x, 13, 45, &AF_M, LANE_SHORT[l], C_TEXT, f);
-        meter(x + 15, 34, 7, 15, set.lvl[l], LANE_COL[l], f);
+        uint16_t bg = sel ? C_FELT_HI : C_FELT, col = set.mute[l] ? ux_mix(bg, LANE_COL[l], 35) : LANE_COL[l];
+        if (sel) {
+            cv_rrect(x, 1, 46, 122, 6, C_YELLOW, C_FELT);
+            cv_rrect(x + 2, 3, 42, 118, 5, bg, C_YELLOW);
+        }
+        suit_at(l, x + 16, 5, 14, LANE_COL[l], bg);
+        chip_stack(x + 8, 62, 30, (set.lvl[l] * 8u + 63u) / 127u, col, l <= 1u ? C_INK : C_TEXT_HI, bg);
+        fmt_int(b, set.lvl[l]);
+        cv_text_in(x, 67, 46, &AF_V, b, C_TEXT, bg);
         pan_text(b, set.pan[l]);
-        cv_text_in(x, 84, 45, &AF_M, b, C_MUTED, f);
-        pill(x + 4, 102, 18, 16, set.mute[l] ? C_CORAL : C_CARD_HI, f);
-        cv_text_in(x + 4, 102 + CAP_IN(M, 16), 18, &AF_M, "M", set.mute[l] ? C_WHITE : C_MUTED,
-                   set.mute[l] ? C_CORAL : C_CARD_HI);
-        pill(x + 23, 102, 18, 16, set.solo[l] ? C_YELLOW : C_CARD_HI, f);
-        cv_text_in(x + 23, 102 + CAP_IN(M, 16), 18, &AF_M, "S", set.solo[l] ? C_INK : C_MUTED,
-                   set.solo[l] ? C_YELLOW : C_CARD_HI);
+        cv_text_in(x, 89, 46, &AF_S, b, C_MUTED, bg);
+        pill(x + 6, 104, 15, 15, set.mute[l] ? C_RED : C_FELT_HI, bg);
+        cv_text_in(x + 6, 104 + CAP_IN(S, 15), 15, &AF_S, "M", set.mute[l] ? C_INK : C_MUTED, set.mute[l] ? C_RED : C_FELT_HI);
+        pill(x + 25, 104, 15, 15, set.solo[l] ? C_GOLD : C_FELT_HI, bg);
+        cv_text_in(x + 25, 104 + CAP_IN(S, 15), 15, &AF_S, "S", set.solo[l] ? C_INK : C_MUTED, set.solo[l] ? C_GOLD : C_FELT_HI);
     }
     cv_blit(0, BODY_Y);
 }
 
-static void draw_mix_drums(void)
+static void draw_mix_drums(void)                 /* the kit: eight short gold stacks */
 {
     uint32_t d;
     cv_begin(240, 84, C_NIGHT);
     for (d = 0; d < NDRUM; d++) {
         int32_t x = 2 + (int32_t)d * 29;
         int sel = ui.msel == NLANES + d;
-        uint16_t f = sel ? C_CARD_HI : C_CARD;
-        card(x, 2, 28, 80, f, sel ? C_YELLOW : f, C_NIGHT, sel ? 2 : 1);
-        cv_text_in(x, 5, 28, &AF_M, DRUM_SHORT[d], C_TEXT, f);
-        meter(x + 8, 28, 7, 12, snd.drum[d][DP_LEVEL], LANE_COL[L_DRUMS], f);
+        if (sel)
+            cv_rrect(x, 2, 28, 80, 5, C_YELLOW, C_NIGHT);
+        cv_rrect(x + (sel ? 2 : 0), sel ? 4 : 2, sel ? 24 : 28, sel ? 76 : 80, 4, C_FELT, sel ? C_YELLOW : C_NIGHT);
+        chip_stack(x + 4, 54, 20, (snd.drum[d][DP_LEVEL] * 6u + 63u) / 127u, C_GOLD, C_INK, C_FELT);
+        cv_text_in(x, 62, 28, &AF_S, DRUM_SHORT[d], sel ? C_YELLOW : C_MUTED, C_FELT);
     }
     cv_blit(0, BODY_Y + 126u);
 }
@@ -1535,12 +1779,22 @@ static const char *const GROW_NAME[NGROWS] = {"TEMPO", "SWING", "QUANTIZE", "MET
 static void grow_text(char *b, uint32_t r)
 {
     switch (r) {
-    case 0: fmt_int(b, set.bpm); cat(b, " BPM", 16); break;
+    case 0:
+        if (set.clock != CLK_INT)
+            str_cpy(b, "EXT ", 16);
+        else
+            b[0] = 0;
+        if (set.clock != CLK_INT && !sq.ext_dt)
+            cat(b, "--", 16);
+        else
+            fmt_int(b + str_len(b), set.bpm);
+        cat(b, " BPM", 16);
+        break;
     case 1: fmt_int(b, set.swing); cat(b, " %", 16); break;
     case 2: str_cpy(b, QUANT_NAME[set.quant], 16); break;
     case 3: str_cpy(b, set.metro ? "ON" : "OFF", 16); break;
-    case 4: str_cpy(b, set.countin ? "SOON" : "OFF", 16); break;
-    case 5: str_cpy(b, set.clock == CLK_INT ? "INTERNAL" : "SOON", 16); break;
+    case 4: str_cpy(b, set.countin ? "1 BAR" : "OFF", 16); break;
+    case 5: str_cpy(b, set.clock == CLK_INT ? "INTERNAL" : set.clock == CLK_USB ? "USB" : "TRS", 16); break;
     case 6: str_cpy(b, set.notes_out ? "ON" : "OFF", 16); break;
     default: fmt_int(b, set.key_vel); break;
     }
@@ -1557,24 +1811,49 @@ static uint32_t global_sig(uint32_t part)
     return h;
 }
 
-static void draw_global_rows(uint32_t r0, uint32_t y0)
+static void draw_global_rows(uint32_t r0, uint32_t y0)   /* the case file: four rows, the one you are on in gold */
 {
     uint32_t r;
     char b[16];
-    cv_begin(240, 104, C_NIGHT);
+    cv_begin(240, 92, C_NIGHT);
     for (r = r0; r < r0 + 4u; r++) {
-        int32_t y = (int32_t)(r - r0) * 26;
+        int32_t y = (int32_t)(r - r0) * 23;
         int sel = r == ui.gsel;
-        uint16_t bg = sel ? C_CARD_HI : C_NIGHT;
+        uint16_t bg = sel ? RGB(30, 26, 16) : C_NIGHT;
         if (sel) {
-            pill(2, y + 1, 236, 24, C_CARD_HI, C_NIGHT);
-            pill(5, y + 5, 3, 16, C_YELLOW, C_CARD_HI);
+            cv_rect(0, y, 240, 23, bg);
+            cv_rect(0, y, 3, 23, C_YELLOW);
         }
-        cv_text(14, y + CAP_IN(M, 26), &AF_M, GROW_NAME[r], sel ? C_TEXT_HI : C_MUTED);
+        cv_text(12, y + CAP_IN(S, 23), &AF_S, GROW_NAME[r], sel ? C_YELLOW : C_MUTED);
         grow_text(b, r);
-        cv_text_r(230, y + CAP_IN(M, 26), &AF_M, b, sel ? C_YELLOW : C_TEAL, bg);
+        if (fits_in(&AF_V, b, 150))
+            cv_text_r(232, y + CAP_IN(V, 23), &AF_V, b, C_TEXT_HI, bg);
+        else
+            cv_text_r(232, y + CAP_IN(M, 23), &AF_M, b, C_TEXT_HI, bg);
     }
     cv_blit(0, y0);
+}
+
+static void draw_batt_row(void)                  /* the battery check: its level, and whether USB powers the unit */
+{
+    char b[16];
+    int32_t p = batt_pct();
+    cv_begin(240, 28, C_NIGHT);
+    cv_rect(0, 0, 240, 1, C_BORDER);
+    cv_text(12, CAP_IN(S, 28), &AF_S, "BATTERY", C_MUTED);
+    draw_battery(76, 9, C_NIGHT);
+    if (usb_power())
+        draw_bolt(100, 7, C_GOLD);
+    cv_text(112, CAP_IN(S, 28), &AF_S, usb_power() ? "USB POWER" : "ON BATTERY", usb_power() ? C_GOLD : C_MUTED);
+    if (p < 0)
+        str_cpy(b, "--", sizeof b);
+    else {
+        str_cpy(b, "~", sizeof b);
+        fmt_int(b + 1, p);
+        cat(b, " %", sizeof b);
+    }
+    cv_text_r(232, CAP_IN(M, 28), &AF_M, b, batt_bars >= 0 && batt_bars <= 1 && !usb_power() ? C_RED : C_TEXT_HI, C_NIGHT);
+    cv_blit(0, 212);
 }
 
 /* ----------------------------------------------------------------- help --- */
@@ -1585,13 +1864,13 @@ typedef struct {
 static const help_t HELP_ARR[] = {
     {"SELECT / ALGO", "BAR / LANE"}, {"PRESETS", "ZOOM"}, {"KNOB 1/2", "LENGTH / MOVE"},
     {"KNOB 3/4", "LOOP START/END"}, {"HOME+SEQ/PLAY", "COPY / PASTE"}, {"HOME+REC", "MAKE UNIQUE"},
-    {"HOME+OCT-", "SPLIT HERE"}, {"HOME+OCT+", "GLUE NEXT"}, {"HOME+SAVE x2", "DELETE CLIP"},
+    {"HOME+OCT- / +", "SPLIT / GLUE"}, {"HOME+SAVE x2", "DELETE CLIP"}, {"HOME+EDIT x2", "NEW SONG"},
     {"HOME+ARP x2", "DEMO SONG"},
 };
 static const help_t HELP_CLIP[] = {
     {"KEYS", "WRITE AT CURSOR"}, {"SAME KEY", "REMOVE IT"}, {"SELECT", "MOVE CURSOR"}, {"ALGO", "GRID"},
     {"PRESETS", "CARDS / ZOOM"}, {"KNOB 1/2", "NOTE / VELO"}, {"KNOB 3", "STEP LENGTH"}, {"KNOB 4", "CLIP LENGTH"},
-    {"HOME+SAVE x2", "DELETE CLIP"},
+    {"HOME+SAVE x2", "DELETE CLIP"}, {"HOME+LFO", "METRONOME"},
 };
 static const help_t HELP_SOUND[] = {
     {"SELECT", "PAGE"}, {"ALGO", "DRUM"}, {"PRESETS", "SOUND / KIT"}, {"KNOBS", "EDIT VALUES"},
@@ -1599,11 +1878,12 @@ static const help_t HELP_SOUND[] = {
 };
 static const help_t HELP_MIX[] = {
     {"SELECT", "PICK STRIP"}, {"KNOB 1", "LEVEL"}, {"KNOB 2", "PAN"}, {"KNOB 3", "MUTE ON/OFF"},
-    {"KNOB 4", "SOLO ON/OFF"}, {"GLO", "BACK"},
+    {"KNOB 4", "SOLO ON/OFF"}, {"HOME+LFO", "METRONOME"}, {"REC x2", "UNDO LAST TAKE"}, {"GLO", "BACK"},
 };
 static const help_t HELP_FX[] = {
-    {"SELECT", "DELAY / LANE FX"}, {"ALGO", "LANE"}, {"KNOBS", "EDIT VALUES"}, {"DELAY", "TIME FEEDBACK"},
-    {"", "TONE WIDTH"}, {"LANE FX", "SEND DRIVE"}, {"", "CRUSH LO-FI"}, {"FX", "BACK"},
+    {"SELECT", "DELAY/LANE/REVERB"}, {"ALGO", "LANE"}, {"KNOBS", "EDIT VALUES"}, {"DELAY", "TIME FEEDBACK"},
+    {"", "TONE WIDTH"}, {"LANE FX", "SEND DRIVE"}, {"", "CRUSH LO-FI"}, {"REVERB", "SEND SIZE"},
+    {"", "DAMP WIDTH"}, {"FX", "BACK"},
 };
 static const help_t HELP_ARP[] = {
     {"KNOB 1", "ARP ON / OFF"}, {"KNOB 2", "MODE"}, {"KNOB 3", "RATE"}, {"KNOB 4", "OCTAVES"},
@@ -1648,52 +1928,104 @@ static uint32_t spark_phase(void)
 {
     return ui.spark_t0 && fm1_ms - ui.spark_t0 < SPARK_MS ? (fm1_ms - ui.spark_t0) / 100u + 1u : 0u;
 }
-static uint32_t pop_sig(void) { return hsh(hsh(str_hash(ui.pop_t), str_hash(ui.pop_v)), spark_phase()); }
+static uint32_t pop_sig(void) { return hsh(hsh(str_hash(ui.pop_t), str_hash(ui.pop_v)), ui.pop_good); }
 
-static void draw_pop(void)                       /* a sheet at the bottom: a title and a big value, or a message on
-                                                  * up to two lines; good news lights its accent bar teal */
+static int pop_tape(void)                        /* a question that wants a second press ("SAVE AGAIN") */
 {
-    uint32_t sp = spark_phase();
-    const int32_t X = 22, W = 204;
-    cv_begin(240, POP_H, C_NIGHT);
-    cv_rrect(4, 0, 232, (int32_t)POP_H, 8, C_BORDER, C_NIGHT);
-    cv_rrect(5, 1, 230, (int32_t)POP_H - 2, 7, C_CARD, C_BORDER);
-    cv_rrect(11, 14, 4, (int32_t)POP_H - 28, 2, sp ? C_TEAL : ui.pop_v[0] ? C_YELLOW : C_MUTED, C_CARD);
-    if (ui.pop_v[0]) {
-        cv_text_fit(X, 12, &AF_M, ui.pop_t, C_MUTED, C_CARD, W);
-        if (fits_large(ui.pop_v, W))
-            cv_text(X, 38, &AF_L, ui.pop_v, C_TEXT_HI);
-        else
-            cv_text_fit(X, 46, &AF_M, ui.pop_v, C_TEXT_HI, C_CARD, W);
-    } else {                                     /* a message: split at the space nearest the middle if long */
-        char a[40], b[40];
-        uint32_t n = str_len(ui.pop_t), i, cut = 0, best = 99;
-        if (text_w(&AF_M, ui.pop_t) <= W) {
-            cv_text(X, CAP_IN(M, (int32_t)POP_H), &AF_M, ui.pop_t, C_TEXT_HI);
-        } else {
-            for (i = 1; i < n; i++)
-                if (ui.pop_t[i] == ' ' && (i > n / 2u ? i - n / 2u : n / 2u - i) < best) {
-                    best = i > n / 2u ? i - n / 2u : n / 2u - i;
-                    cut = i;
-                }
-            str_cpy(a, ui.pop_t, cut + 1u);
-            str_cpy(b, ui.pop_t + cut + 1u, sizeof b);
-            cv_text_fit(X, 20, &AF_M, a, C_TEXT_HI, C_CARD, W);
-            cv_text_fit(X, 48, &AF_M, b, C_TEXT_HI, C_CARD, W);
-        }
+    const char *p = ui.pop_v, *q = "AGAIN";
+    for (; *p; p++) {
+        uint32_t k = 0;
+        while (q[k] && p[k] == q[k])
+            k++;
+        if (!q[k])
+            return 1;
     }
-    cv_blit(0, POP_Y);
+    return 0;
+}
+
+static uint8_t pop_kind(void) { return ui.pop_v[0] ? (pop_tape() ? 1u : 0u) : 2u; }
+
+static void two_lines(const char *s, int32_t y0, int32_t w, uint16_t fg, uint16_t bg)   /* M, split near the middle */
+{
+    char a[40], b[40];
+    uint32_t n = str_len(s), i, cut = 0, best = 99;
+    for (i = 1; i < n; i++)
+        if (s[i] == ' ' && (i > n / 2u ? i - n / 2u : n / 2u - i) < best) {
+            best = i > n / 2u ? i - n / 2u : n / 2u - i;
+            cut = i;
+        }
+    if (!cut) {
+        cv_text_fit((240 - w) / 2, y0 + 12, &AF_M, s, fg, bg, w);
+        return;
+    }
+    str_cpy(a, s, cut + 1u);
+    str_cpy(b, s + cut + 1u, sizeof b);
+    cv_text_fit((240 - w) / 2, y0, &AF_M, a, fg, bg, w);
+    cv_text_fit((240 - w) / 2, y0 + 22, &AF_M, b, fg, bg, w);
+}
+
+/* A message, by what it is: a value shown for a moment is a card dealt onto the table (its value large, its name
+ * under it, the lane's suit in the corners); a question wanting a second press runs across the screen as red tape;
+ * a notice is a rubber stamp, red for good news (SAVED), bone otherwise. Drawn over the view, which is drawn whole
+ * again when it goes */
+static void draw_pop(void)
+{
+    if (ui.pop_v[0] && !pop_tape()) {
+        const int32_t W = 112, H = 150;
+        char t[40];
+        cv_begin((uint32_t)W, (uint32_t)H, C_NIGHT);
+        cv_rrect(0, 0, W, H, 8, ux_mix(C_PAPER, C_INK, 30), C_NIGHT);
+        cv_rrect(1, 1, W - 2, H - 2, 7, C_PAPER, ux_mix(C_PAPER, C_INK, 30));
+        suit_at(set.lane, 7, 7, 14, SUIT_INK[set.lane], C_PAPER);
+        suit_at(set.lane, W - 21, H - 21, 14, SUIT_INK[set.lane], C_PAPER);
+        if (fits_in(&AF_H, ui.pop_v, W - 12))
+            cv_text_in(0, 38, W, &AF_H, ui.pop_v, C_INK, C_PAPER);
+        else if (fits_in(&AF_T, ui.pop_v, W - 12))
+            cv_text_in(0, 52, W, &AF_T, ui.pop_v, C_INK, C_PAPER);
+        else {
+            text_fit(t, sizeof t, ui.pop_v, &AF_M, W - 12);
+            cv_text_in(0, 58, W, &AF_M, t, C_INK, C_PAPER);
+        }
+        text_fit(t, sizeof t, ui.pop_t, &AF_S, W - 16);
+        cv_text_in(0, 104, W, &AF_S, t, ux_mix(C_PAPER, C_INK, 65), C_PAPER);
+        cv_blit(64, 46);
+    } else if (ui.pop_v[0]) {
+        cv_begin(240, 60, C_RED);
+        cv_rect(0, 0, 240, 3, C_INK);
+        cv_rect(0, 57, 240, 3, C_INK);
+        if (fits_in(&AF_T, ui.pop_t, 228))
+            cv_text_in(0, 7, 240, &AF_T, ui.pop_t, C_INK, C_RED);
+        else
+            cv_text_in(0, 10, 240, &AF_M, ui.pop_t, C_INK, C_RED);
+        cv_text_in(0, 38, 240, &AF_S, ui.pop_v, C_INK, C_RED);
+        cv_blit(0, 90);
+    } else {
+        uint16_t ink = ui.pop_good ? C_RED : C_TEXT;
+        cv_begin(216, 76, C_NIGHT);
+        cv_rrect(0, 0, 216, 76, 6, ink, C_NIGHT);
+        cv_rrect(3, 3, 210, 70, 4, C_NIGHT, ink);
+        cv_rrect(5, 5, 206, 66, 3, ink, C_NIGHT);
+        cv_rrect(6, 6, 204, 64, 3, C_NIGHT, ink);
+        if (fits_in(&AF_H, ui.pop_t, 196))
+            cv_text_in(0, 10, 216, &AF_H, ui.pop_t, ink, C_NIGHT);
+        else if (fits_in(&AF_T, ui.pop_t, 196))
+            cv_text_in(0, 22, 216, &AF_T, ui.pop_t, ink, C_NIGHT);
+        else {
+            char a[40];
+            text_fit(a, sizeof a, ui.pop_t, &AF_M, 400);
+            two_lines(a, 14, 196, ink, C_NIGHT);
+        }
+        cv_blit(12, 82);
+    }
 }
 
 /* --------------------------------------------------------------- splash --- */
-/* The opening: the name over five empty tracks, then the lanes rise one by one in them as rounded bars in their
- * colours (a level meter settling, each easing out), then the subtitle and the version. ~3.4 s, redrawn ~30 times a second in two strips;
- * any key or button skips it. */
+/* The opening, a heist in six shots (Design canvas "Cardbox Heist UI", Opening): a card dealt face down; turned over,
+ * the jack of spades, a spy; a hard cut to him aiming the pistol at you; the muzzle flash; the red burst in three
+ * steps; then CARDBOX on red with the shot through its corner, and the five suits. 3.4 s, any key skips it. The
+ * pictures are drawn at build time (tools/gen_heist_art.py, 16-colour runs); each shot is drawn once, in two strips
+ * of 120 rows (~75 ms for the screen), the deal and the flip in steps of 60 ms. */
 #define SPLASH_MS 3400u
-#define SPL_T0 350u              /* the first bar starts */
-#define SPL_EVERY 220u
-#define SPL_RISE 420u
-#define SPL_BASE 172             /* the bars' foot */
 static int32_t spl_y0;           /* the strip being drawn: rows spl_y0 .. +119 */
 
 static void srect(int32_t x, int32_t y, int32_t w, int32_t h, uint16_t c)   /* a rect, clipped to the strip */
@@ -1715,38 +2047,90 @@ static void srect(int32_t x, int32_t y, int32_t w, int32_t h, uint16_t c)   /* a
         cv_rect(x, y, w, h, c);
 }
 
-static void sbar(int32_t x, int32_t y, int32_t w, int32_t h, uint16_t c)   /* a bar with its top corners rounded */
+static void img_strip(const himg_t *im, int32_t x, int32_t y)   /* a picture at (x, y): the strip's rows of it */
 {
-    int32_t r;
-    if (h <= 0)
-        return;
-    for (r = 0; r < 4 && r < h; r++) {          /* the rounding: 3, 2, 1, 1 px in */
-        int32_t in = r == 0 ? 3 : r == 1 ? 2 : 1;
-        srect(x + in, y + r, w - 2 * in, 1, c);
+    uint32_t i, p = 0, w = im->w;
+    int32_t top = spl_y0 - y, bot = top + 120;
+    for (i = 0; i < im->n; i++) {
+        uint32_t b = im->rle[i], run = (b & 15u) + 1u;
+        uint16_t c = im->pal[b >> 4];
+        while (run) {
+            uint32_t row = p / w, col = p % w, k = w - col < run ? w - col : run;
+            if ((int32_t)row >= bot)
+                return;
+            if ((int32_t)row >= top)
+                srect(x + (int32_t)col, y + (int32_t)row, (int32_t)k, 1, c);
+            p += k;
+            run -= k;
+        }
     }
-    srect(x, y + 4, w, h - 4, c);
+}
+
+static void sback(int32_t x, int32_t y, int32_t w, int32_t h)   /* the card's back, in the strip */
+{
+    int32_t yy, xx;
+    if (w < 4)
+        return;
+    cv_rrect(x, y - spl_y0, w, h, 8, C_BACK_EDGE, C_NIGHT);
+    cv_rrect(x + 3, y + 3 - spl_y0, w - 6, h - 6, 6, C_DEEP, C_BACK_EDGE);
+    for (yy = y + 12; yy < y + h - 10; yy += 10)
+        for (xx = x + 10 + ((yy - y) / 10 & 1) * 5; xx < x + w - 10; xx += 10)
+            srect(xx, yy, 2, 2, C_BACK_EDGE);
+    if (w >= 60) {
+        cv_rrect(x + w / 2 - 18, y + h / 2 - 18 - spl_y0, 36, 36, 18, C_PAPER, C_DEEP);
+        cv_text_in(x + w / 2 - 18, y + h / 2 - 18 - spl_y0 + CAP_IN(T, 36), 36, &AF_T, "CB", C_DEEP, C_PAPER);
+    }
+}
+
+static uint32_t splash_shot(uint32_t t)          /* a number for each distinct picture of the opening */
+{
+    if (t < 480u)
+        return t / 60u;                          /* 0 .. 7 the deal */
+    if (t < 1080u)
+        return 8u + (t - 480u) / 60u;            /* 8 .. 17 the turn */
+    if (t < 1600u)
+        return 20u;                              /* the close-up */
+    if (t < 1760u)
+        return 21u;                              /* bang */
+    if (t < 2300u)
+        return 22u + ((t - 1760u) / 150u > 2u ? 2u : (t - 1760u) / 150u);   /* the burst */
+    return t < 2700u ? 30u : 31u;                /* the title, then the subtitle */
 }
 
 static void splash_strip(int32_t y0, uint32_t t)
 {
-    static const uint8_t TALL[5] = {62, 88, 48, 74, 56};
-    int32_t j;
+    uint32_t s = splash_shot(t);
     spl_y0 = y0;
-    cv_begin(240, 120, C_NIGHT);
-    srect(28, SPL_BASE + 2, 184, 1, C_BORDER);   /* the floor */
-    for (j = 0; j < 5; j++) {
-        uint32_t ts = t > SPL_T0 + (uint32_t)j * SPL_EVERY ? t - SPL_T0 - (uint32_t)j * SPL_EVERY : 0u;
-        int32_t u = ts >= SPL_RISE ? 100 : (int32_t)(ts * 100u / SPL_RISE), e = 100 - (100 - u) * (100 - u) / 100;
-        int32_t h = TALL[j] * e / 100, x = 34 + j * 36;
-        sbar(x, SPL_BASE - TALL[j], 28, TALL[j], C_CARD);   /* its track, there from the start */
-        if (ts)
-            sbar(x, SPL_BASE - h, 28, h, LANE_COL[j]);
-    }
-    if (y0 == 0)
-        cv_text_in(0, 46, 240, &AF_L, APP_NAME, C_TEXT_HI, C_NIGHT);
-    else if (t >= SPL_T0 + 4u * SPL_EVERY + SPL_RISE) {
-        cv_text_in(0, 186 - 120, 240, &AF_M, "CLIP GROOVEBOX", C_MUTED, C_NIGHT);
-        cv_text_in(0, 208 - 120, 240, &AF_S, APP_VERSION, C_DIM, C_NIGHT);
+    cv_begin(240, 120, s >= 30u ? C_RED : C_NIGHT);
+    if (s < 8u) {                                /* dealt from the right, slowing down */
+        int32_t u = (int32_t)(t * 100u / 480u), e = 100 - (100 - u) * (100 - u) / 100;
+        sback(240 - (240 - 55) * e / 100, 29, 130, 182);
+    } else if (s < 12u) {                        /* turning: the back narrows */
+        int32_t w = 130 * (int32_t)(12u - s) / 4;
+        sback(120 - w / 2, 29, w, 182);
+    } else if (s < 20u)
+        img_strip(&IMG_SPYCARD, 55, 29);
+    else if (s == 20u)
+        img_strip(&IMG_SPYZOOM, 0, 0);
+    else if (s == 21u)
+        img_strip(&IMG_FLASH, 0, 0);
+    else if (s < 30u)
+        img_strip(IMG_BURST[s - 22u], 0, 0);
+    else {                                       /* the title: the word, a bullet hole, the suits */
+        uint32_t l;
+        int32_t w = text_w(&AF_W, APP_NAME), x = 120 - w / 2;
+        cv_text_in(0, 46 - y0, 240, &AF_W, APP_NAME, C_TEXT_HI, C_RED);
+        cv_line_t(x + w + 4, 40 - y0, x + w - 6, 52 - y0, C_INK, 1);
+        cv_line_t(x + w + 4, 40 - y0, x + w + 16, 46 - y0, C_INK, 1);
+        cv_line_t(x + w + 4, 40 - y0, x + w + 10, 30 - y0, C_INK, 1);
+        cv_rrect(x + w - 2, 34 - y0, 13, 13, 6, C_DEEP, C_RED);
+        cv_rrect(x + w + 1, 37 - y0, 7, 7, 3, C_INK, C_DEEP);
+        if (s == 31u) {
+            cv_text_in(0, 148 - y0, 240, &AF_M, "CLIP GROOVEBOX", C_INK, C_RED);
+            for (l = 0; l < NLANES; l++)
+                suit_at(l, 120 - 59 + (int32_t)l * 24, 176 - y0, 14, C_INK, C_RED);
+            cv_text_in(0, 202 - y0, 240, &AF_S, APP_VERSION, C_DEEP, C_RED);
+        }
     }
     cv_blit(0, (uint32_t)y0);
 }
@@ -1786,11 +2170,8 @@ static void d_grid_b(void)
     else
         draw_roll_rows(4, BODY_Y + 34u + 4u * ROLL_H);
 }
-static void d_sound_info(void) { draw_sound_info(); }
-static void d_cells_a(void) { draw_sound_cells(0, BODY_Y + 30u); }
-static void d_cells_b(void) { draw_sound_cells(2, BODY_Y + 120u); }
-static void d_global_a(void) { draw_global_rows(0, BODY_Y + 2u); }
-static void d_global_b(void) { draw_global_rows(4, BODY_Y + 106u); }
+static void d_global_a(void) { draw_global_rows(0, BODY_Y); }
+static void d_global_b(void) { draw_global_rows(4, BODY_Y + 92u); }
 static void d_help_a(void) { draw_help_part(0, BODY_Y + 2u); }
 static void d_help_b(void) { draw_help_part(1, BODY_Y + 108u); }
 
@@ -1805,6 +2186,7 @@ static void draw_body(int full)
     if (ui.global) {
         area(A_B0, global_sig(0), full, d_global_a);
         area(A_B1, global_sig(1), full, d_global_b);
+        area(A_B2, batt_sig(), full, draw_batt_row);
         return;
     }
     switch (ui.view) {
@@ -1828,9 +2210,9 @@ static void draw_body(int full)
     case V_FX:
     case V_SCL:
     case V_ARP:
-        area(A_B0, sound_sig(0), full, d_sound_info);
-        area(A_B1, sound_sig(1), full, d_cells_a);
-        area(A_B2, sound_sig(2) ^ (ui.view == V_SCL ? hsh(set.root + 1u, set.scale) : 0u), full, d_cells_b);
+        area(A_B0, sound_sig(0), full, draw_hand);
+        area(A_B1, sound_sig(1) ^ (ui.view == V_SCL ? hsh(set.root + 1u, set.scale) : 0u), full, draw_case);
+        area(A_B2, hsh(sound_sig(2), kfocus()), full, draw_rail);
         break;
     default:
         area(A_B0, mix_sig(0), full, draw_mix_lanes);
@@ -1855,6 +2237,8 @@ static void draw_frame(int full)
         ui.pop_shown = 0;
         full = 1;
     }
+    if (pop && ui.pop_shown && pop_kind() != ui.pop_kind)   /* another kind of message, elsewhere: the view first */
+        full = 1;
     if (full)
         lcd_fill(0, HEAD_H, 240, 240 - HEAD_H, C_NIGHT);
     area(A_HEAD, head_sig(), full, draw_head);
@@ -1866,10 +2250,86 @@ static void draw_frame(int full)
     if (pop) {
         area(A_POP, pop_sig(), 1, draw_pop);
         ui.pop_shown = 1;
+        ui.pop_kind = pop_kind();
     }
 }
 
 /* ------------------------------------------------------------- takes --- */
+/* Undo of the last take (REC tapped twice): when a pass of recording starts, the arrangement is copied; each clip
+ * the take changes is copied before its first change (or noted as free when the take made it). Undo puts them back
+ * exactly, as long as nothing else was edited since (model_gen as the take left it) and the take touched at most
+ * UNDO_CLIPS clips. */
+#define UNDO_CLIPS 8u
+static clip_t undo_clip[UNDO_CLIPS] __attribute__((section(".pool")));
+static struct {
+    arr_t arr;
+    uint8_t idx[UNDO_CLIPS], fresh[UNDO_CLIPS], n, ok, over;
+    uint32_t gen;                /* model_gen after the take's last change */
+} undo;
+
+static void undo_begin(void)
+{
+    memcpy(&undo.arr, &arr, sizeof arr);
+    undo.n = 0;
+    undo.over = 0;
+    undo.ok = 1;
+    undo.gen = model_gen;
+}
+static void undo_touch(uint32_t c, int fresh)    /* clip c is about to change (fresh: the take just made it) */
+{
+    uint32_t i;
+    if (!undo.ok)
+        return;
+    for (i = 0; i < undo.n; i++)
+        if (undo.idx[i] == c)
+            return;
+    if (undo.n >= UNDO_CLIPS) {
+        undo.over = 1;
+        return;
+    }
+    undo.idx[undo.n] = (uint8_t)c;
+    undo.fresh[undo.n] = (uint8_t)fresh;
+    if (!fresh)
+        memcpy(&undo_clip[undo.n], &clips[c], sizeof(clip_t));
+    undo.n++;
+}
+static void undo_take(void)
+{
+    uint32_t i;
+    if (!undo.ok || undo.gen != model_gen) {
+        toast(undo.ok ? "EDITED SINCE: NO UNDO" : "NOTHING TO UNDO");
+        return;
+    }
+    if (undo.over) {
+        toast("TAKE TOO BIG TO UNDO");
+        return;
+    }
+    for (i = 0; i < undo.n; i++) {               /* the clips first emptied (a block may be reading them), then back */
+        uint32_t c = undo.idx[i];
+        clips[c].n = 0;
+        RING_PUBLISH();
+        if (undo.fresh[i])
+            clips[c].used = 0;
+        else {
+            uint8_t n = undo_clip[i].n;
+            undo_clip[i].n = 0;
+            memcpy(&clips[c], &undo_clip[i], sizeof(clip_t));
+            RING_PUBLISH();
+            clips[c].n = n;
+        }
+        dirty |= DIRTY_CLIP(c);
+    }
+    memcpy(&arr, &undo.arr, sizeof arr);
+    arr_gen++;
+    model_gen++;
+    dirty |= DIRTY_ARR;
+    undo.ok = 0;
+    for (i = 0; i < NLANES; i++)
+        ui.take_pl[i] = -1;
+    ui.rec_was = 0;                              /* still recording: a new take from here */
+    sparkle("TAKE UNDONE");
+}
+
 /* A take is as long as the recording, not only as its notes: its clip grows bar by bar to cover `bar` (rests,
  * a note held over the bar line), while the placement shows the whole clip, stays within 8 bars and the lane is free
  * there. 1: the take covers bar. (It used to grow only when a note landed in the very next bar, so a take ending in
@@ -1883,11 +2343,13 @@ static int take_grow(uint32_t lane, uint32_t bar)
     tp = &arr.pl[lane][t];
     while (tp->clip && (uint32_t)tp->start + tp->len <= bar && clips[tp->clip - 1u].bars == tp->len &&
            tp->len < MAXCLIPBARS && pl_free_range(lane, tp->start, tp->len + 1u, t)) {
+        undo_touch(tp->clip - 1u, 0);
         clips[tp->clip - 1u].bars++;
         tp->len++;
         arr_gen++;
         model_gen++;
         dirty |= DIRTY_ARR | DIRTY_CLIP(tp->clip - 1u);
+        undo.gen = model_gen;
     }
     return tp->clip && bar >= tp->start && bar < (uint32_t)tp->start + tp->len;
 }
@@ -1898,9 +2360,11 @@ static void take_follow(void)
 {
     uint32_t l, pos = sq.pos;
     int rec = sq.rec && sq.playing;
-    if (rec && !ui.rec_was)
+    if (rec && !ui.rec_was) {
         for (l = 0; l < NLANES; l++)
             ui.take_pl[l] = -1;
+        undo_begin();
+    }
     ui.rec_was = (uint8_t)rec;
     if (!rec || pos < TPQ || (loop_on() && pos < (uint32_t)set.loop_a * TPB + TPQ))
         return;
@@ -1936,6 +2400,7 @@ static void rec_drain(void)                      /* what the ISR recorded, quant
                     toast("ALL 64 CLIPS USED");
                     continue;
                 }
+                undo_touch((uint32_t)nc, 1);
                 pi = pl_new(r.lane, (uint32_t)nc, bar, 1);
                 if (pi < 0) {
                     clips[nc].used = 0;
@@ -1950,9 +2415,11 @@ static void rec_drain(void)                      /* what the ISR recorded, quant
         c = arr.pl[r.lane][pi].clip - 1u;
         lt = ((bar - arr.pl[r.lane][pi].start) % clips[c].bars) * TPB + abs % TPB;
         maxlen = (uint32_t)clips[c].bars * TPB;
+        undo_touch(c, 0);
         if (clip_add(c, lt, r.key, r.vel ? r.vel : 100u,
                      r.lane == L_DRUMS ? 0u : r.len < 1u ? 1u : r.len > maxlen ? maxlen : r.len) < 0)
             toast("CLIP FULL");
+        undo.gen = model_gen;
     }
 }
 
@@ -2376,7 +2843,7 @@ static void encoders(void)
     case V_ARP:
         if (sel) {
             if (ui.view == V_FX)
-                ui.fpage = (uint8_t)clampi(ui.fpage + sel, 0, 1);
+                ui.fpage = (uint8_t)clampi(ui.fpage + sel, 0, NFXPAGE - 1);
             else if (ui.view == V_ARP)
                 ui.apage = (uint8_t)clampi(ui.apage + sel, 0, 1);
             else if (set.lane == L_DRUMS)
@@ -2404,8 +2871,11 @@ static void encoders(void)
             dirty |= DIRTY_SND;
         }
         for (k = 0; k < 4u; k++)
-            if (kd[k])
+            if (kd[k]) {
                 enc_sound(k, kd[k]);
+                ui.kf = (uint8_t)k;
+                ui.kf_t = fm1_ms ? fm1_ms : 1u;
+            }
         break;
     default:
         if (sel)
@@ -2421,6 +2891,15 @@ static void combo(uint32_t b)                    /* HOME held + b */
 {
     int p = cur_pl();
     ui.combo_used = 1;
+    if (b == B_LFO) {                            /* the metronome, from any view */
+        set.metro = !set.metro;
+        dirty |= DIRTY_SET;
+        if (set.metro)
+            sparkle("CLICK ON");
+        else
+            toast("CLICK OFF");
+        return;
+    }
     if (b == B_OCTDN) {
         clip_split_here();
     } else if (b == B_OCTUP) {
@@ -2461,6 +2940,24 @@ static void combo(uint32_t b)                    /* HOME held + b */
         model_gen++;
         dirty |= DIRTY_ARR;
         toast("MADE UNIQUE");
+    } else if (b == B_EDIT) {                    /* a new, empty song (asked first; the sounds stay) */
+        uint32_t l;
+        if (!ui.new_armed || fm1_ms - ui.new_t >= 3000u) {
+            ui.new_armed = 1;
+            ui.new_t = fm1_ms;
+            popup("NEW SONG?", "HOME+EDIT AGAIN");
+            ui.pop_until = fm1_ms + 3000u;
+            return;
+        }
+        ui.new_armed = 0;
+        sq.stop_req = 1;
+        song_clear();
+        ui.a0t = 0;
+        ui.copy_clip = -1;
+        for (l = 0; l < NLANES; l++)
+            ui.take_pl[l] = -1;
+        set_view(V_ARR);
+        sparkle("SONG CLEARED");
     } else if (b == B_ARP) {                     /* the demo song, in place of this one (asked first) */
         if (!ui.demo_armed || fm1_ms - ui.demo_t >= 3000u) {
             ui.demo_armed = 1;
@@ -2542,7 +3039,7 @@ static void buttons(void)
             continue;
         if (panel_held(B_HOME) &&
             (b == B_SEQ || b == B_PLAY || b == B_REC || b == B_SAVE || b == B_OCTDN || b == B_OCTUP ||
-             b == B_ARP)) {
+             b == B_ARP || b == B_LFO || b == B_EDIT)) {
             if (ui.help) {
                 ui.help = 0;
                 app_redraw = 1;
@@ -2563,7 +3060,7 @@ static void buttons(void)
             break;
         case B_REC:
             if (fm1_ms - ui.rec_tap_t < DTAP_MS) {
-                toast("UNDO LAST TAKE: SOON");
+                undo_take();
                 ui.rec_tap_t = 0;
             } else
                 ui.rec_tap_t = fm1_ms;
@@ -2697,6 +3194,16 @@ static void leds(void)
  * to it across a block. `first` takes the reading as it is (boot: no fade from full to wherever the pot sits). */
 static int32_t master_knob;              /* the pot, 0..1023 x 16 */
 
+static void clock_follow(void)                   /* following a clock: its tempo as the song's (not stored) */
+{
+    uint32_t dt = sq.ext_dt, bpm;
+    if (set.clock == CLK_INT || !dt)
+        return;
+    bpm = ((uint32_t)FS * 60u / 24u + dt / 2u) / dt;
+    if (bpm >= 40u && bpm <= 240u)
+        set.bpm = (uint8_t)bpm;
+}
+
 static void master_poll(int first)
 {
     int32_t a = fm1_adc_read(FM1_ADC_MASTER), pos;
@@ -2754,6 +3261,8 @@ static void app_frame(void)
     take_follow();                               /* (first: a new pass starts new takes before its notes go in) */
     rec_drain();
     master_poll(0);
+    batt_poll();
+    clock_follow();
     key_map_build();                             /* the octave or the scale may have moved */
     sq.lane = set.lane;
     sq.keys_play = 1;
@@ -2763,8 +3272,8 @@ static void app_frame(void)
     if (ui.splash) {                             /* the opening: a frame every ~33 ms */
         uint32_t t = fm1_ms - ui.splash_t0;
         if (t < SPLASH_MS) {
-            if (t / 33u != ui.splash_f || app_redraw) {
-                ui.splash_f = t / 33u;
+            if (splash_shot(t) + 1u != ui.splash_f || app_redraw) {
+                ui.splash_f = splash_shot(t) + 1u;
                 app_redraw = 0;
                 draw_splash();
             }

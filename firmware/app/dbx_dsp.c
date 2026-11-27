@@ -140,14 +140,20 @@ static FM1_FPU __attribute__((noinline)) void drum_trig(uint32_t d, uint32_t vel
 }
 
 /* ---------------------------------------------------------------- synths --- */
-/* One voice per lane, an engine before the filter (ANALOG: two oscillators, a sub, sync, ring; FM: a carrier and a
+/* Eight voices: each synth lane has its own (sv[lane]: MONO plays only it, with its note stack, glide and legato) and
+ * four more are shared (sv[4..7]). A POLY lane plays each note on a voice of its own, its own voice first, then a
+ * free shared one, up to four at once; a fifth note takes the lane's oldest, and with nothing free the oldest
+ * releasing (then sounding) voice of those it may use. Each voice plays its lane's sound (snd.syn[v->lane]).
+ * Per voice: an engine before the filter (ANALOG: two oscillators, a sub, sync, ring; FM: a carrier and a
  * modulator with feedback, its index swept by the filter envelope; PLUCK: a Karplus-Strong string in the pool;
  * SUPERSAW: seven detuned saws and a sub; ORGAN: four drawbars, a percussion click, vibrato), then the state variable
  * filter (2-pole low, high, band, or 4-pole low, with drive in front), the amp envelope. Modulation once a block: the
  * LFOs, the mod envelope (attack, decay), glide. */
 #define NSTACK 8u
 #define PK_N 2048u               /* a pluck's string: up to 2048 samples (down to ~22 Hz) */
-static float pk_buf[NSYN][PK_N] __attribute__((section(".pool")));
+#define NVOICE 8u                /* the synth voices: one of each lane's own, four shared */
+#define NPOLY 4u                 /* a POLY lane's voices at most */
+static float pk_buf[NVOICE][PK_N] __attribute__((section(".pool")));
 static const float RATIO_VAL[NRATIO] = {0.5f, 1.0f, 1.5f, 2.0f, 2.5f, 3.0f, 3.5f, 4.0f,
                                         5.0f, 6.0f, 7.0f, 8.0f, 9.0f, 10.0f, 12.0f, 14.0f};
 static const float SAW_DET[7] = {-1.0f, -0.68f, -0.34f, 0.0f, 0.34f, 0.68f, 1.0f};
@@ -164,8 +170,11 @@ typedef struct {
     uint8_t note, n;                 /* the sounding note; notes held (the stack) */
     uint8_t stack[NSTACK];           /* held notes, the newest last: mono plays the top one */
     uint8_t stack_vel[NSTACK];
+    uint8_t lane;                    /* the synth lane it plays for (0..3; sv[0..3] always their own lane's) */
+    uint32_t age;                    /* when it was given its note (POLY: the oldest goes first) */
 } syn_voice_t;
-static syn_voice_t sv[NSYN];
+static syn_voice_t sv[NVOICE];
+static uint32_t sv_age;
 
 static FM1_FPU inline float frac1(float x)      /* x mod 1, into 0..1 */
 {
@@ -209,7 +218,7 @@ static FM1_FPU __attribute__((noinline)) void pluck_excite(uint32_t s, const uin
 static FM1_FPU void syn_gate(uint32_t s, uint32_t note, uint32_t vel, int legato)
 {
     syn_voice_t *v = &sv[s];
-    const uint8_t *p = snd.syn[s];
+    const uint8_t *p = snd.syn[sv[s].lane];
     uint32_t j;
     v->hz_to = note_hz((float)note);
     if (!legato || !p[SP_GLIDE] || v->ast == 0u)
@@ -232,10 +241,58 @@ static FM1_FPU void syn_gate(uint32_t s, uint32_t note, uint32_t vel, int legato
         pluck_excite(s, p, v->hz_to);
 }
 
+static FM1_FPU void syn_gate(uint32_t s, uint32_t note, uint32_t vel, int legato);
+static int may_use(uint32_t l, uint32_t s) { return s == l || s >= NSYN; }   /* a POLY lane's voices: its own, the shared */
+
+static FM1_FPU __attribute__((noinline)) void poly_on(uint32_t l, uint32_t note, uint32_t vel)
+{
+    uint32_t s, n = 0, pick = NVOICE, idle = NVOICE, rel = NVOICE, any = NVOICE, mine = NVOICE;
+    for (s = 0; s < NVOICE; s++) {
+        const syn_voice_t *v = &sv[s];
+        int live = v->ast == 1u || v->ast == 2u;
+        if (!may_use(l, s))
+            continue;
+        if (v->ast && v->lane == l && v->note == note)
+            pick = s;                            /* the same note again: that voice, retriggered */
+        if (live && v->lane == l) {
+            n++;
+            if (mine == NVOICE || v->age < sv[mine].age)
+                mine = s;
+        }
+        if (!v->ast && (idle == NVOICE || s == l))
+            idle = s;                            /* free: the lane's own first */
+        if (v->ast == 3u && (rel == NVOICE || v->age < sv[rel].age))
+            rel = s;
+        if (live && (any == NVOICE || v->age < sv[any].age))
+            any = s;
+    }
+    if (pick == NVOICE)
+        pick = n >= NPOLY ? mine : idle != NVOICE ? idle : rel != NVOICE ? rel : any;
+    if (pick == NVOICE)
+        return;
+    sv[pick].lane = (uint8_t)l;
+    sv[pick].n = 0;
+    sv[pick].age = ++sv_age;
+    syn_gate(pick, note, vel, 0);
+}
+
+static FM1_FPU __attribute__((noinline)) void poly_off(uint32_t l, uint32_t note)
+{
+    uint32_t s;
+    for (s = 0; s < NVOICE; s++)
+        if (may_use(l, s) && sv[s].lane == l && sv[s].note == note && !sv[s].n && (sv[s].ast == 1u || sv[s].ast == 2u))
+            sv[s].ast = sv[s].fst = 3;
+}
+
 static FM1_FPU __attribute__((noinline)) void syn_note_on(uint32_t s, uint32_t note, uint32_t vel)
 {
     syn_voice_t *v = &sv[s];
     uint32_t i, j;
+    if (snd.syn[s][SP_MODE]) {                   /* POLY */
+        poly_on(s, note, vel);
+        return;
+    }
+    v->lane = (uint8_t)s;
     for (i = 0; i < v->n; i++)                   /* again: to the top */
         if (v->stack[i] == note) {
             for (j = i; j + 1u < v->n; j++) {
@@ -262,6 +319,9 @@ static FM1_FPU __attribute__((noinline)) void syn_note_off(uint32_t s, uint32_t 
 {
     syn_voice_t *v = &sv[s];
     uint32_t i, j;
+    poly_off(s, note);                           /* POLY's voices (and any left from before a switch to MONO) */
+    if (snd.syn[s][SP_MODE])
+        return;
     for (i = 0; i < v->n; i++)
         if (v->stack[i] == note) {
             for (j = i; j + 1u < v->n; j++) {
@@ -278,11 +338,13 @@ static FM1_FPU __attribute__((noinline)) void syn_note_off(uint32_t s, uint32_t 
         syn_gate(s, v->stack[v->n - 1u], v->stack_vel[v->n - 1u], 1);
 }
 
-static FM1_FPU void syn_release_all(uint32_t s)
+static FM1_FPU void syn_release_all(uint32_t l)   /* every voice of lane l */
 {
-    sv[s].n = 0;
-    if (sv[s].ast && sv[s].ast != 3u)
-        sv[s].ast = sv[s].fst = 3;
+    uint32_t s;
+    sv[l].n = 0;
+    for (s = 0; s < NVOICE; s++)
+        if (may_use(l, s) && sv[s].lane == l && sv[s].ast && sv[s].ast != 3u)
+            sv[s].ast = sv[s].fst = 3;
 }
 
 /* one envelope sample: attack linear, decay and release exponential */
@@ -336,11 +398,11 @@ static FM1_FPU inline float pow32(float k)      /* k^32 (a block of the per-samp
 }
 
 /* one synth lane's block into the float bus (l, r) */
-static FM1_FPU __attribute__((noinline)) void syn_render(uint32_t s, float *bl, float *br, uint32_t n, float lg,
-                                                          float rg)
+static FM1_FPU __attribute__((noinline)) void syn_render(uint32_t s, uint32_t l, float *bl, float *br, uint32_t n,
+                                                          float lg, float rg)   /* voice s, playing for lane l */
 {
     syn_voice_t *v = &sv[s];
-    const uint8_t *p = snd.syn[s];
+    const uint8_t *p = snd.syn[l];               /* (indexed by l, not v->lane: the compiler keeps p apart from v) */
     float a_inc, d_k, sus, r_k, fa_inc, fd_k, fsus, fr_k, semis, f1, f2, inc1, inc2, pw, cut, g, k, a1, a2, a3, mix,
         nz, amp, keyt, mamt, l2, tmb = 0.0f, cutmod = 0.0f, pwmod = 0.0f, lvlmod = 1.0f, drive = 1.0f, idrive = 1.0f;
     float e_a = 0.0f, e_b = 0.0f, e_c = 0.0f, e_d = 0.0f, incs[7], db[4];
@@ -636,7 +698,7 @@ static uint8_t dsp_mute_mask;    /* lanes silenced by mute or solo (the ISR comp
 
 /* ------------------------------------------------------------- the FX --- */
 /* Each lane renders into a bus of its own, which takes its drive, crush and lo-fi (set.lfx, all off at 0) and sends
- * to a tempo-synced ping-pong delay. The delay keeps 16-bit samples in the pool (2 x 32768: 0.74 s; longer times are
+ * to a tempo-synced ping-pong delay and to the reverb (set.rsend, below). The delay keeps 16-bit samples in the pool (2 x 32768: 0.74 s; longer times are
  * held at that); its feedback path runs through a one-pole low-pass (TONE) and crosses over between the sides
  * (WIDTH). A stored sample is truncated towards zero, so a tail decays to exact zeros, and the delay stops running
  * once a whole buffer has read back silent with nothing sent to it. */
@@ -701,6 +763,19 @@ static FM1_FPU __attribute__((noinline)) void lane_fx(uint32_t l, float *xl, flo
     }
 }
 
+static FM1_FPU inline int rv_send(uint32_t l, const float *xl, const float *xr, float *rl, float *rr, uint32_t n)
+{
+    float s = (float)set.rsend[l] * (1.0f / 127.0f);   /* the reverb send, after the lane's own FX */
+    uint32_t i;
+    if (!set.rsend[l])
+        return 0;
+    for (i = 0; i < n; i++) {
+        rl[i] += xl[i] * s;
+        rr[i] += xr[i] * s;
+    }
+    return 1;
+}
+
 static FM1_FPU __attribute__((noinline)) void dly_run(const float *sl, const float *sr, float *ml, float *mr,
                                                       uint32_t n, int fed)
 {
@@ -729,14 +804,110 @@ static FM1_FPU __attribute__((noinline)) void dly_run(const float *sl, const flo
         dly.lp_l = dly.lp_r = 0.0f;
 }
 
+/* The reverb: a four-line feedback delay network after two all-pass diffusers per side (one per side for each
+ * input, so a hard-panned lane stays on its side at first). The lines' lengths are mutually prime, 38 .. 63 ms, so
+ * their echoes never line up; each pass goes through a one-pole low-pass in the loop (DAMP: the highs die first, as
+ * in a real room) and a 4 x 4 Hadamard matrix scaled by 1/2 (orthonormal: it spreads every line into every other
+ * without adding energy), then the SIZE gain, 0.55 .. 0.95 a pass (g holds half of it: the matrix's 1/2) (about 0.4 .. 6 s to -60 dB undamped). Lines 0 and
+ * 2 are the left output, 1 and 3 the right; WIDTH blends that pair from mono to full stereo. 16-bit samples in the
+ * pool (the line and all-pass buffers: 23 KB), truncated towards zero like the delay's, so a tail ends in exact
+ * zeros and the reverb rests once the longest line has read back silent for a while with nothing sent to it. Every
+ * operation per sample is a multiply, an add or a compare: no divides, the lengths are constants. */
+#define RV_L0 1693u
+#define RV_L1 2053u
+#define RV_L2 2393u
+#define RV_L3 2777u
+#define RV_A0 347u                /* the diffusers: left 347 + 113, right 379 + 131 */
+#define RV_A1 113u
+#define RV_A2 379u
+#define RV_A3 131u
+#define RV_REST (4u * RV_L3)     /* silent this long: rest */
+static int16_t rv_l0[RV_L0] __attribute__((section(".pool")));
+static int16_t rv_l1[RV_L1] __attribute__((section(".pool")));
+static int16_t rv_l2[RV_L2] __attribute__((section(".pool")));
+static int16_t rv_l3[RV_L3] __attribute__((section(".pool")));
+static int16_t rv_a0[RV_A0] __attribute__((section(".pool")));
+static int16_t rv_a1[RV_A1] __attribute__((section(".pool")));
+static int16_t rv_a2[RV_A2] __attribute__((section(".pool")));
+static int16_t rv_a3[RV_A3] __attribute__((section(".pool")));
+static struct {
+    uint16_t i0, i1, i2, i3, j0, j1, j2, j3;   /* write = read positions (each buffer is exactly its delay long) */
+    uint32_t zero_run;
+    float lp0, lp1, lp2, lp3;
+} rv = {0, 0, 0, 0, 0, 0, 0, 0, RV_REST, 0.0f, 0.0f, 0.0f, 0.0f};
+
+#define RV_Q(x) ((int16_t)clampf((x) * 32768.0f, -32767.0f, 32767.0f))
+#define RV_F(v) ((float)(v) * (1.0f / 32768.0f))
+#define RV_STEP(ix, len) do { if (++(ix) == (len)) (ix) = 0u; } while (0)
+
+static __attribute__((noinline)) void rv_clear(void)   /* the reverb's tail gone (dsp_silence, as the delay's) */
+{
+    memset(rv_l0, 0, sizeof rv_l0);
+    memset(rv_l1, 0, sizeof rv_l1);
+    memset(rv_l2, 0, sizeof rv_l2);
+    memset(rv_l3, 0, sizeof rv_l3);
+    memset(rv_a0, 0, sizeof rv_a0);
+    memset(rv_a1, 0, sizeof rv_a1);
+    memset(rv_a2, 0, sizeof rv_a2);
+    memset(rv_a3, 0, sizeof rv_a3);
+    rv.zero_run = RV_REST;
+    rv.lp0 = rv.lp1 = rv.lp2 = rv.lp3 = 0.0f;
+}
+
+static FM1_FPU inline float rv_ap(int16_t *b, uint16_t *ix, uint16_t len, float x)   /* Schroeder all-pass, g 0.6 */
+{
+    float d = RV_F(b[*ix]), v = x + d * 0.6f;
+    b[*ix] = RV_Q(v);
+    RV_STEP(*ix, len);
+    return d - v * 0.6f;
+}
+
+static FM1_FPU __attribute__((noinline)) void rv_run(const float *rl, const float *rr, float *ml, float *mr,
+                                                     uint32_t n, int fed)
+{
+    float g = 0.275f + (float)set.rev[0] * (0.20f / 127.0f), k = 1.0f - (float)set.rev[1] * (0.85f / 127.0f),
+          w = (float)set.rev[2] * (1.0f / 127.0f), wa = 0.5f + 0.5f * w, wb = 0.5f - 0.5f * w;
+    uint32_t i, quiet = 1;
+    for (i = 0; i < n; i++) {
+        int16_t q0 = rv_l0[rv.i0], q1 = rv_l1[rv.i1], q2 = rv_l2[rv.i2], q3 = rv_l3[rv.i3];
+        float il = rv_ap(rv_a1, &rv.j1, RV_A1, rv_ap(rv_a0, &rv.j0, RV_A0, rl[i])),
+              ir = rv_ap(rv_a3, &rv.j3, RV_A3, rv_ap(rv_a2, &rv.j2, RV_A2, rr[i])), a, b, c, d, ol, or_;
+        if (q0 | q1 | q2 | q3)
+            quiet = 0;
+        rv.lp0 += (RV_F(q0) - rv.lp0) * k;       /* DAMP: a one-pole low-pass in each line's loop */
+        rv.lp1 += (RV_F(q1) - rv.lp1) * k;
+        rv.lp2 += (RV_F(q2) - rv.lp2) * k;
+        rv.lp3 += (RV_F(q3) - rv.lp3) * k;
+        a = rv.lp0 + rv.lp1;                     /* the Hadamard matrix in two butterflies */
+        b = rv.lp0 - rv.lp1;
+        c = rv.lp2 + rv.lp3;
+        d = rv.lp2 - rv.lp3;
+        rv_l0[rv.i0] = RV_Q((a + c) * g + il);
+        rv_l1[rv.i1] = RV_Q((b + d) * g + ir);
+        rv_l2[rv.i2] = RV_Q((a - c) * g + il);
+        rv_l3[rv.i3] = RV_Q((b - d) * g - ir);
+        RV_STEP(rv.i0, RV_L0);
+        RV_STEP(rv.i1, RV_L1);
+        RV_STEP(rv.i2, RV_L2);
+        RV_STEP(rv.i3, RV_L3);
+        ol = RV_F(q0) + RV_F(q2);
+        or_ = RV_F(q1) - RV_F(q3);
+        ml[i] += (ol * wa + or_ * wb) * 0.5f;
+        mr[i] += (or_ * wa + ol * wb) * 0.5f;
+    }
+    rv.zero_run = quiet && !fed ? rv.zero_run + n : 0u;
+    if (rv.zero_run >= RV_REST)                  /* silent long enough (the lines read zeros): rest, the filters too */
+        rv.lp0 = rv.lp1 = rv.lp2 = rv.lp3 = 0.0f;
+}
+
 /* everything that sounds, n frames into out (Q15 stereo) */
 static FM1_FPU __attribute__((noinline)) void dsp_render(int32_t *out, uint32_t n)
 {
-    float ml[CTL], mr[CTL], xl[CTL], xr[CTL], sl[CTL], sr[CTL], lg, rg;
+    float ml[CTL], mr[CTL], xl[CTL], xr[CTL], sl[CTL], sr[CTL], rl[CTL], rr[CTL], lg, rg;
     uint32_t i, d, s;
-    int fed = 0, any = 0;
+    int fed = 0, rfed = 0, any = 0;
     for (i = 0; i < n; i++)
-        ml[i] = mr[i] = sl[i] = sr[i] = xl[i] = xr[i] = 0.0f;
+        ml[i] = mr[i] = sl[i] = sr[i] = xl[i] = xr[i] = rl[i] = rr[i] = 0.0f;
     /* drums: their own bus, then the lane's level and pan, its FX */
     pan_gains(set.pan[L_DRUMS], set.lvl[L_DRUMS], &lg, &rg);
     if (dsp_mute_mask & 1u)
@@ -785,22 +956,32 @@ static FM1_FPU __attribute__((noinline)) void dsp_render(int32_t *out, uint32_t 
     if (any) {
         lane_fx(L_DRUMS, xl, xr, sl, sr, n);
         fed |= set.lfx[L_DRUMS][0] != 0u;
+        rfed |= rv_send(L_DRUMS, xl, xr, rl, rr, n);
         for (i = 0; i < n; i++) {
             ml[i] += xl[i];
             mr[i] += xr[i];
         }
     }
-    for (s = 0; s < NSYN; s++) {
-        if (!sv[s].ast)
+    for (d = 0; d < NSYN; d++) {                 /* each synth lane: its voices summed, then its FX */
+        int on = 0;
+        for (s = 0; s < NVOICE; s++) {
+            if (!sv[s].ast || sv[s].lane != d)
+                continue;
+            if (!on) {
+                pan_gains(set.pan[d + 1u], set.lvl[d + 1u], &lg, &rg);
+                if (dsp_mute_mask & (2u << d))
+                    lg = rg = 0.0f;
+                for (i = 0; i < n; i++)
+                    xl[i] = xr[i] = 0.0f;
+                on = 1;
+            }
+            syn_render(s, d, xl, xr, n, lg, rg);
+        }
+        if (!on)
             continue;
-        pan_gains(set.pan[s + 1u], set.lvl[s + 1u], &lg, &rg);
-        if (dsp_mute_mask & (2u << s))
-            lg = rg = 0.0f;
-        for (i = 0; i < n; i++)
-            xl[i] = xr[i] = 0.0f;
-        syn_render(s, xl, xr, n, lg, rg);
-        lane_fx(s + 1u, xl, xr, sl, sr, n);
-        fed |= set.lfx[s + 1u][0] != 0u;
+        lane_fx(d + 1u, xl, xr, sl, sr, n);
+        fed |= set.lfx[d + 1u][0] != 0u;
+        rfed |= rv_send(d + 1u, xl, xr, rl, rr, n);
         for (i = 0; i < n; i++) {
             ml[i] += xl[i];
             mr[i] += xr[i];
@@ -808,6 +989,8 @@ static FM1_FPU __attribute__((noinline)) void dsp_render(int32_t *out, uint32_t 
     }
     if (fed || dly.zero_run < DLY_N)
         dly_run(sl, sr, ml, mr, n, fed);
+    if (rfed || rv.zero_run < RV_REST)
+        rv_run(rl, rr, ml, mr, n, rfed);
     if (click.amp > SILENT) {
         for (i = 0; i < n; i++) {
             float x = psine(click.ph) * click.amp;
@@ -842,7 +1025,7 @@ static FM1_FPU __attribute__((noinline)) void dsp_silence(void)   /* app_audio_s
         dv[i].amp = 0.0f;
         dv[i].nlp = 0.0f;
     }
-    for (i = 0; i < NSYN; i++) {
+    for (i = 0; i < NVOICE; i++) {
         sv[i].n = 0;
         sv[i].ast = sv[i].fst = 0;
         sv[i].env = sv[i].fenv = 0.0f;
@@ -854,4 +1037,5 @@ static FM1_FPU __attribute__((noinline)) void dsp_silence(void)   /* app_audio_s
     memset(dly_buf, 0, sizeof dly_buf);          /* (the delay's tail too) */
     dly.zero_run = DLY_N;
     dly.lp_l = dly.lp_r = 0.0f;
+    rv_clear();
 }

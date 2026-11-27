@@ -18,10 +18,10 @@ CAPTION = {
     "11_sound_filter_modes": "Filter types, drive, velocity", "12_sound_mod_env": "Mod envelope",
     "13_sound_organ": "Engine: ORGAN drawbars", "14_drum_sweep_choke": "Drums: sweep, noise, choke",
     "15_arp": "Arpeggiator", "16_arp_pattern": "Arp: pattern and held notes", "17_mixer": "Mixer",
-    "18_fx_delay": "FX: ping-pong delay", "19_scale_lock": "Scale lock", "20_global": "Global settings",
+    "18_fx_delay": "FX: ping-pong delay", "18b_fx_reverb": "FX: reverb", "19_scale_lock": "Scale lock", "20_global": "Global settings",
     "21_help": "Help (hold HOME)", "22_saved": "Saved!",
 }
-shots = sorted(p for p in glob.glob(os.path.join(D, "[0-9][0-9]_*.png")))
+shots = sorted(p for p in glob.glob(os.path.join(D, "[0-9][0-9]*_*.png")))
 ims = [Image.open(p).convert("RGB") for p in shots]
 w, h = ims[0].size
 cols, pad, cap = 4, 16, 34

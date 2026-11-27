@@ -11,6 +11,7 @@
  *   build/host/app_test */
 #include "host_platform.h"
 #include <math.h>
+#include <stddef.h>
 
 static int failed;
 static void check(const char *what, int ok)
@@ -159,19 +160,28 @@ static void screens(void)
     host_nor_erase();
     host_boot();
     host_frame();
-    check("boot: the splash shows the name and the lanes' tracks", ink_rows(40, 150) > 60u && ui.splash);
+    check("boot: the opening deals its card", ink_rows(40, 150) > 60u && ui.splash);
     {
         const char *c = APP_NAME;
         int all = 1;
         for (; *c; c++)
-            all &= glyph_at(&AF_L, (uint8_t)*c) >= 0;
-        check("boot: every character of APP_NAME is in the large font", all);
+            all &= glyph_at(&AF_L, (uint8_t)*c) >= 0 && glyph_at(&AF_W, (uint8_t)*c) >= 0;
+        check("boot: every character of APP_NAME is in the large and the title fonts", all);
     }
-    frames(60);                                  /* 1 s in: the lanes rising */
-    host_png("build/shots/splash_deal.png");
-    frames(60);
-    host_png("build/shots/splash.png");
-    frames(110);
+    {                                            /* the opening's shots (heist_art.h, dbx_ui.c splash_shot) */
+        static const struct { uint32_t shot; const char *png; } SH[] = {
+            {7, "build/shots/splash_deal.png"}, {12, "build/shots/splash_card.png"}, {20, "build/shots/splash_draw.png"},
+            {21, "build/shots/splash_bang.png"}, {24, "build/shots/splash.png"}, {31, "build/shots/splash_title.png"}};
+        uint32_t i, n, seen = 0;
+        for (i = 0; i < sizeof SH / sizeof SH[0]; i++) {
+            for (n = 0; n < 400u && ui.splash && splash_shot(fm1_ms - ui.splash_t0) < SH[i].shot; n++)
+                frames(1);
+            seen += ui.splash && splash_shot(fm1_ms - ui.splash_t0) == SH[i].shot;
+            host_png(SH[i].png);
+        }
+        check("the opening: deal, card, close-up, bang, burst, title, each shown", seen == 6u);
+        frames(60);
+    }
     check("after 3.4 s: the Arrangement view", !ui.splash && ui.view == V_ARR && ink_rows(0, 21) > 5u);
     check("arrangement: five lanes drawn", ink_rows(48, 238) > 150u);
     host_png("build/shots/arrange_empty.png");
@@ -646,11 +656,14 @@ static double swung_tick(uint32_t swing)
 
 /* a take is as long as the recording: rests at its end and between notes kept, a note held over bar lines and
  * through STOP kept whole, STOP just after a downbeat adding no empty bar */
-static void play_to(uint32_t tick)               /* the transport on until the song reaches tick (at most ~30 s) */
+static void play_to(uint32_t tick)               /* the transport on until the song reaches tick (at most ~30 s); a
+                                                  * block first, so a PLAY just pressed has started (the position
+                                                  * may still be the last run's) */
 {
-    uint32_t i;
-    for (i = 0; sq.pos < tick && i < 6000u; i++)
+    uint32_t i = 0;
+    do
         render(CTL * 8u);
+    while (sq.pos < tick && ++i < 6000u);
 }
 static void rec_length(void)
 {
@@ -730,6 +743,226 @@ static void rec_length(void)
           p >= 0 && arr.pl[1][p].len == 4u && clips[arr.pl[1][p].clip - 1u].bars == 4u && pl_at(1, 3) == p);
     press(B_REC);
     host_frame();
+}
+
+/* the last of SPEC's SOON: the metronome from anywhere, POLY and the shared voices, undo of the last take, the
+ * count-in, MIDI clock in */
+static void combo_press(uint32_t b);
+static uint32_t voices_on(uint32_t l)            /* lane l's voices sounding (not releasing) */
+{
+    uint32_t s, n = 0;
+    for (s = 0; s < NVOICE; s++)
+        n += sv[s].lane == l && (sv[s].ast == 1u || sv[s].ast == 2u);
+    return n;
+}
+static uint32_t live_events(int c)
+{
+    uint32_t k, n = 0;
+    for (k = 0; c >= 0 && k < clips[c].n; k++)
+        n += clips[c].ev[k].vel != 0u;
+    return n;
+}
+static void finish_features(void)
+{
+    uint32_t i, n, s, ok;
+    int c, p;
+    /* the metronome, from any view */
+    fresh();
+    n = set.metro;
+    combo_press(B_LFO);
+    check("HOME+LFO: the metronome on/off from any view, a stamp says so", set.metro == !n && fm1_ms < ui.pop_until);
+    combo_press(B_LFO);
+    check("HOME+LFO again: back", set.metro == n);
+
+    /* a new song: HOME+EDIT twice (the sounds, tempo and settings stay) */
+    combo_press(B_ARP);
+    combo_press(B_ARP);                          /* the demo: a song to clear */
+    for (n = 0, i = 0; i < NCLIPS; i++)
+        n += clips[i].used;
+    {
+        static uint8_t keep_syn[NSYN][NSP_STORED];
+        uint32_t bpm = set.bpm;
+        memcpy(keep_syn, snd.syn, sizeof keep_syn);
+        dirty = 0;
+        combo_press(B_EDIT);
+        check("HOME+EDIT: asks first (red tape), nothing cleared yet", n > 0u && pop_tape() && clips[0].used);
+        combo_press(B_EDIT);
+        for (ok = 1, i = 0; i < NCLIPS; i++)
+            ok &= !clips[i].used;
+        for (s = 0; s < NLANES; s++)
+            for (i = 0; i < NPLACE; i++)
+                ok &= !arr.pl[s][i].clip;
+        check("HOME+EDIT again: every clip and placement gone, the loop 1..4, a stamp",
+              ok && set.loop_a == 0u && set.loop_b == 4u && ui.pop_good && ui.view == V_ARR);
+        check("new song: the sounds and the tempo kept, the whole project marked for SAVE",
+              !memcmp(keep_syn, snd.syn, sizeof keep_syn) && set.bpm == bpm && dirty == (~0u >> 13));
+        frames(30);
+        press(B_PLAY);
+        render(FS / 4u);
+        press(B_PLAY);
+        check("new song: plays (empty), no crash", sq.pos > 0u || !sq.playing);
+    }
+
+    /* POLY */
+    fresh();
+    set.metro = 0;
+    host_turn(EN_ALGO, 1);                       /* SYN 1 */
+    host_frame();
+    snd_load_preset(1, 2);                       /* PAD */
+    snd_load_preset(2, 2);
+    snd.syn[0][SP_MODE] = snd.syn[1][SP_MODE] = 1;
+    snd.syn[0][SP_R] = snd.syn[1][SP_R] = 30;
+    host_midi(0x90, 60, 100);
+    host_midi(0x90, 64, 100);
+    host_midi(0x90, 67, 100);
+    render(2048);
+    check("POLY: a chord of three, three voices", voices_on(0) == 3u);
+    host_midi(0x90, 71, 100);
+    host_midi(0x90, 74, 100);
+    host_midi(0x90, 77, 100);
+    render(2048);
+    for (ok = 1, s = 0; s < NVOICE; s++)
+        if (sv[s].lane == 0u && (sv[s].ast == 1u || sv[s].ast == 2u))
+            ok &= sv[s].note == 67u || sv[s].note == 71u || sv[s].note == 74u || sv[s].note == 77u;
+    check("POLY: four voices a lane at most, the oldest notes give way", voices_on(0) == 4u && ok);
+    host_turn(EN_ALGO, 1);                       /* SYN 2, while SYN 1 holds its four */
+    host_frame();
+    host_midi(0x90, 48, 100);
+    host_midi(0x90, 52, 100);
+    host_midi(0x90, 55, 100);
+    render(2048);
+    check("POLY: two lanes share the eight voices (SYN 2 three, SYN 1 gives one)",
+          voices_on(1) == 3u && voices_on(0) == 3u);
+    for (i = 0; i < 12u; i++) {
+        static const uint8_t NOTES[12] = {60, 64, 67, 71, 74, 77, 48, 52, 55, 0, 0, 0};
+        if (NOTES[i])
+            host_midi(0x80, NOTES[i], 0);
+    }
+    render(FS);
+    render(FS);
+    render(4096);
+    check("POLY: let go, exact silence, every voice idle", peak(buf, 4096) == 0 && voices_on(0) + voices_on(1) == 0u);
+    c = clip_new(1, 1);                          /* a chord in a clip plays as a chord */
+    pl_new(1, (uint32_t)c, 0, 1);
+    clip_add((uint32_t)c, 0, 60, 100, TPB / 2u);
+    clip_add((uint32_t)c, 0, 64, 100, TPB / 2u);
+    clip_add((uint32_t)c, 0, 67, 100, TPB / 2u);
+    set.loop_a = set.loop_b = 0;
+    press(B_PLAY);
+    render(4096);
+    check("POLY: a clip's chord plays all its notes", voices_on(0) == 3u);
+    press(B_PLAY);
+    render(FS);
+
+    /* undo of the last take */
+    fresh();
+    set.metro = 0;
+    set.loop_a = set.loop_b = 0;
+    host_turn(EN_ALGO, 1);
+    host_frame();
+    press(B_REC);
+    press(B_PLAY);
+    play_to(TPQ);
+    fm1_in.notes = 1u << 7;
+    play_to(2u * TPQ);
+    fm1_in.notes = 0;
+    play_to(2u * TPB + TPQ);
+    press(B_PLAY);
+    render(2048);
+    p = pl_at(1, 0);
+    check("undo: a take made a clip", p >= 0);
+    frames(30);
+    press(B_REC);
+    press(B_REC);                                /* twice: undo */
+    check("REC twice: the take undone, its clip gone, the clip free", pl_at(1, 0) < 0 && ui.pop_good &&
+                                                                     (p < 0 || !clips[arr.pl[1][p].clip].used));
+    frames(30);
+    press(B_REC);                                /* (disarmed) */
+    c = clip_new(1, 1);                          /* an overdub into a clip that was there */
+    pl_new(1, (uint32_t)c, 0, 1);
+    clip_add((uint32_t)c, 0, 60, 100, 24);
+    frames(30);
+    press(B_REC);
+    press(B_PLAY);
+    play_to(TPQ / 2u);
+    play_to(2u * TPQ);
+    fm1_in.notes = 1u << 9;
+    play_to(2u * TPQ + 30u);
+    fm1_in.notes = 0;
+    play_to(TPB - TPQ / 2u);
+    press(B_PLAY);
+    render(2048);
+    check("undo: the overdub added its note", live_events(c) == 2u && clips[c].bars == 1u);
+    frames(30);
+    press(B_REC);
+    press(B_REC);
+    check("REC twice: the clip as it was before the take (its one note)",
+          live_events(c) == 1u && clips[c].ev[0].key == 60u && pl_at(1, 0) >= 0);
+    frames(30);
+    press(B_REC);
+    press(B_REC);
+    check("REC twice again: nothing more to undo", live_events(c) == 1u && !ui.pop_good);
+    frames(30);
+
+    /* the count-in */
+    fresh();
+    set.metro = 0;
+    set.countin = 1;
+    set.loop_a = set.loop_b = 0;
+    host_turn(EN_ALGO, 1);
+    host_frame();
+    press(B_REC);
+    press(B_PLAY);
+    render(4096);
+    check("COUNT-IN: REC + PLAY, a bar of clicks first; the song waits, nothing recorded yet",
+          sq.count > 0u && sq.pos == 0u && !recording() && peak(buf, 4096) > 500);
+    host_frame();
+    play_to(TPQ);
+    check("COUNT-IN: then the song runs, recording", sq.count == 0u && recording() && sq.pos >= TPQ);
+    press(B_PLAY);
+    press(B_REC);
+    set.countin = 0;
+
+    /* MIDI clock in */
+    fresh();
+    set.metro = 0;
+    set.loop_a = set.loop_b = 0;
+    set.clock = CLK_USB;
+    host_midi(0xFA, 0, 0);                       /* START */
+    render(CTL);
+    check("CLOCK IN (USB): START plays from the top", sq.playing && sq.pos == 0u);
+    for (i = 0; i < 24u; i++) {                  /* a quarter at 120 BPM: a clock every ~919 samples */
+        host_midi(0xF8, 0, 0);
+        render(CTL * 29u);
+    }
+    check("CLOCK IN: 24 clocks move the song a quarter (96 ticks)", sq.pos == TPQ);
+    host_frame();
+    printf("  (clock in: %u BPM, %u samples a clock, FS %u)\n", (unsigned)set.bpm, (unsigned)sq.ext_dt, (unsigned)FS);
+    check("CLOCK IN: its tempo becomes the song's (~120 BPM)", set.bpm >= 117u && set.bpm <= 123u);
+    host_midi(0xFC, 0, 0);
+    render(CTL);
+    check("CLOCK IN: STOP stops", !sq.playing);
+    host_midi(0xF2, 16, 0);                      /* SONG POSITION: 16 sixteenths, bar 2 */
+    render(CTL);
+    check("CLOCK IN: SONG POSITION moves it while stopped", sq.pos == TPB);
+    host_midi(0xFB, 0, 0);
+    render(CTL);
+    check("CLOCK IN: CONTINUE plays on from there", sq.playing && sq.pos == TPB);
+    host_midi(0xFC, 0, 0);
+    render(CTL);
+    set.clock = CLK_TRS;
+    host_midi(0xFA, 0, 0);                       /* USB's START: not the chosen source */
+    render(CTL);
+    check("CLOCK IN (TRS): USB's START is not followed", !sq.playing);
+    midi_enqueue(0xFu | 0xFAu << 8, 2u);         /* TRS's START */
+    render(CTL);
+    check("CLOCK IN (TRS): TRS's START is", sq.playing);
+    midi_enqueue(0xFu | 0xFCu << 8, 2u);
+    render(CTL);
+    set.clock = CLK_INT;
+    host_midi(0xFA, 0, 0);
+    render(CTL);
+    check("INTERNAL: a START in is not followed", !sq.playing);
 }
 
 static void swing(void)
@@ -877,6 +1110,43 @@ static void fx_scale(void)
     set.lfx[0][2] = 0;
     render(FS);
 
+    {   /* the reverb: page 3, the drums' send; a kick, and the room still rings after the kick's own sound */
+        int32_t dry, wet;
+        fm1_in.notes = 1u;                       /* the dry kick's own length, with no send */
+        render(2048);
+        fm1_in.notes = 0;
+        render(FS / 4u);
+        render(FS / 4u);
+        dry = peak(buf, FS / 4u);
+        for (i = 0; i < 4u; i++)
+            render(FS);
+        host_turn(EN_SELECT, 1);
+        host_turn(EN_K1, 100);                   /* REVERB SEND */
+        host_turn(EN_K2, 127);                   /* SIZE: the largest room */
+        host_frame();
+        check("FX page 3: the reverb, its send this lane's", ui.fpage == 2u && set.rsend[0] == 100u &&
+                                                               set.rev[0] == 127u && !strcmp(page_title(), "REVERB"));
+        lint("FX reverb page", "build/shots/fx_reverb.png");
+        fm1_in.notes = 1u;
+        render(2048);
+        fm1_in.notes = 0;
+        render(FS / 4u);
+        render(FS / 4u);
+        wet = peak(buf, FS / 4u);
+        check("reverb: the kick rings on after its own sound has died away", wet > 200 && wet > 4 * dry + 50);
+        for (i = 0; i < 30u; i++)
+            render(FS);
+        check("reverb: the tail ends in exact silence", peak(buf, FS) == 0);
+        set.rsend[0] = 0;
+        render(FS);
+        ui.help = 1;                             /* the FX view's help: ten rows, the reverb's among them */
+        host_frame();
+        lint("FX help", "build/shots/fx_help.png");
+        ui.help = 0;
+        app_redraw = 1;
+        host_frame();
+    }
+
     press(B_SCL);
     check("SCL: the Scale view", ui.view == V_SCL);
     host_turn(EN_K2, 1);                         /* C major */
@@ -929,6 +1199,8 @@ static void persistence(void)
     power_cycle();
     check("not saved: power-on starts from the defaults", set.bpm == 120u && pl_at(3, 7) < 0);
     set.bpm = 133;
+    set.rsend[2] = 45;
+    set.rev[1] = 99;
     dirty |= DIRTY_SET;
     snd.syn[2][SP_CUT] = 11;
     dirty |= DIRTY_SND;
@@ -943,6 +1215,7 @@ static void persistence(void)
     {
         int p = pl_at(3, 8);
         check("power-on: tempo and sound back", set.bpm == 133u && snd.syn[2][SP_CUT] == 11u);
+        check("power-on: the reverb's send and damp back", set.rsend[2] == 45u && set.rev[1] == 99u);
         check("power-on: the clip and its placement back", p >= 0 && arr.pl[3][p].len == 4u &&
                                                                clips[arr.pl[3][p].clip - 1u].n == 1u &&
                                                                clips[arr.pl[3][p].clip - 1u].ev[0].len == 30u);
@@ -954,6 +1227,18 @@ static void persistence(void)
         store_save(SLOT_SET, 0x12345678u, other, sizeof other);
         power_cycle();
         check("another app's record: ignored (defaults)", set.bpm == 120u && set.quant == Q_16);
+    }
+    {   /* settings saved before the reverb: a shorter record, the reverb at its defaults */
+        set_t s = set;
+        host_nor_erase();
+        s.bpm = 133;
+        s.rsend[2] = 45;                         /* past the record's end: not stored */
+        s.rev[0] = 3;
+        store_save(SLOT_SET, APP_ID, &s, (uint32_t)offsetof(set_t, rev));
+        power_cycle();
+        check("settings from before the reverb: its defaults, the rest kept", set.bpm == 133u &&
+              set.rsend[2] == 0u && set.rev[0] == FXPAR[9].def && set.rev[1] == FXPAR[10].def &&
+              set.rev[2] == FXPAR[11].def);
     }
     {   /* settings of version 2: one zoom level to each doubling, now four */
         set_t s = set;
@@ -1589,6 +1874,11 @@ static void demo(void)
     set.lfx[2][0] = 70;
     ui.fpage = 0;
     demo_shot("18_fx_delay");
+    ui.fpage = 2;
+    set.lane = 3;
+    demo_shot("18b_fx_reverb");
+    set.lane = 0;
+    ui.fpage = 0;
     set.root = 9;
     set.scale = SC_MINOR;
     set_view(V_SCL);
@@ -1616,6 +1906,7 @@ int main(void)
     arrangement();
     swing();
     rec_length();
+    finish_features();
     split_glue();
     editor_shots();
     fx_scale();

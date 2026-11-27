@@ -1,18 +1,132 @@
-# Cardbox
+<p align="center">
+  <img src="docs/images/cover.png" alt="Cardbox: Compose, Arrange, Record, Design. A clip groovebox for the M-VAVE FM-1" width="100%">
+</p>
 
-A clip-based groovebox with one drum lane and four synth lanes (ANALOG, FM, PLUCK, SUPERSAW or ORGAN engines, an
-arpeggiator), recorded straight into an arrangement timeline, in a flat, modern dark look.
+<p align="center">
+  <b>C</b>ompose · <b>A</b>rrange · <b>R</b>ecord · <b>D</b>esign<br>
+  <i>Open-source firmware that turns the little M-VAVE FM-1 into a pocket groovebox that thinks like a DAW.</i>
+</p>
+
+<p align="center">
+  <img alt="version 0.1" src="https://img.shields.io/badge/version-0.1-e2262e?style=flat-square">
+  <img alt="licence GPL-3.0" src="https://img.shields.io/badge/licence-GPL--3.0-125c3e?style=flat-square">
+  <img alt="for the M-VAVE FM-1" src="https://img.shields.io/badge/for-M--VAVE%20FM--1-e8ba4a?style=flat-square">
+  <img alt="5 lanes, 8 drums, 5 synth engines" src="https://img.shields.io/badge/lanes-5-0c0d10?style=flat-square">
+</p>
+
+---
+
+## 👋 Hi, this is Cardbox
+
+You hit **REC**, you play, and the music lands on a **timeline**, just like in your DAW. You don't program patterns,
+juggle slots or build a song chain. You jam, the takes become clips, and you shape them into a song right there on
+the device.
+
+Cardbox has **one drum lane** (eight synthesized drums) and **four synth lanes** (five sound engines, an
+arpeggiator, scale lock), plus **delay, reverb, drive, crush and lo-fi**. It all fits in a pocket synth with a
+240 × 240 screen, dressed up as a high-stakes card table. 🃏
+
+> Each lane is a suit: the **★ joker** plays drums, and **♠ ♥ ♦ ♣** are the four synths. Pages are a hand of
+> cards, values sit on poker chips, and "SAVED!" lands like a rubber stamp.
+
+## ✨ Why it's different: a DAW workflow in your pocket
+
+Most grooveboxes are built around **patterns**: you program a loop into a slot, then chain slots into a song, and
+when you get home you rebuild the whole thing in your DAW. Cardbox skips all that and works the way your DAW's
+**arrangement view** does:
+
+<p align="center">
+  <img src="docs/images/workflow.svg" alt="Most grooveboxes: pattern, slots, chain, rebuild in the DAW. Cardbox: press REC and play, and it lands on the timeline as a clip" width="100%">
+</p>
+
+| | What it means for you |
+| --- | --- |
+| 🎙️ **Record straight to the timeline** | What you play is quantized and written as a clip at the playhead. Takes grow bar by bar, rests included, so a 6-bar idea stays one 6-bar clip. |
+| 🔁 **Loop and overdub** | Set a loop range and keep layering, pass after pass, like loop recording in a DAW. |
+| ↩️ **Undo the last take** | Tap REC twice. The arrangement and every clip the take touched go back exactly as they were. |
+| ✂️ **Real clip editing** | Copy, paste (linked or unique), move, resize, split and glue clips. Then dive into a note-card step editor, a piano roll or a drum grid. |
+| 🔌 **Plays nicely with your DAW** | It sends or follows MIDI clock, start/stop and song position over USB or TRS. Each lane sends its notes on **its own MIDI channel**, so your DAW records drums and four synths onto separate tracks in one pass. |
+| 🎹 **Arp-aware takes** | Takes record the chord you held, not the arp's notes, so you can change the arp later and the clip follows. Your DAW still receives what the arp plays. |
+
+<p align="center">
+  <img src="docs/images/daw-sync.svg" alt="Cardbox sends clock and per-lane notes over USB-MIDI to a DAW, or follows the DAW's clock" width="100%">
+</p>
+
+So you can **sketch a whole song on the couch**, plug in, press play, and it's in your DAW as five clean MIDI
+tracks, in time. 🎉
+
+## 🎛️ What's inside
+
+<p align="center"><img src="docs/images/strip_play.png" alt="Arrangement, note cards, piano roll, drum editor" width="100%"></p>
+
+**Play and edit:** an arrangement timeline with soft zoom; **note cards** (big, readable steps you write with the
+keys); a piano roll; a drum grid; quantize, swing (50–75 %), count-in and a metronome.
+
+<p align="center"><img src="docs/images/strip_sound.png" alt="FM engine, supersaw, organ drawbars, drum sweep" width="100%"></p>
+
+**Sound:**
+- **5 synth engines:** ANALOG (two oscillators with sync and ring modulation), FM, PLUCK (a Karplus-Strong string),
+  SUPERSAW and ORGAN (drawbars with percussion).
+- **Filter:** a resonant filter with four modes and drive.
+- **Modulation:** three envelopes and two LFOs.
+- **Voices:** mono with glide, or up to 4-voice poly from 8 shared voices.
+- **Drums:** 8 analog-style voices with sweep, noise colour, a second tone and choke groups.
+- **Presets:** 128 synth sounds and 10 drum kits.
+
+<p align="center"><img src="docs/images/strip_mix.png" alt="Mixer, delay, reverb, arpeggiator" width="100%"></p>
+
+**Mix and effects:**
+- **Mixer:** level, pan, mute and solo per lane.
+- **Delay:** a tempo-synced ping-pong delay.
+- **Reverb (new!):** a send per lane and a shared room with SIZE, DAMP and WIDTH.
+- **Per-lane effects:** drive, crush and lo-fi.
+- **Arpeggiator:** 5 modes, rates from 1/4 to 1/32 with triplets, latch.
+- **Scale lock:** SNAP or FOLD, so every key plays in key.
+- **The MASTER pot:** an output level that never clicks.
+
+Want the full tour? There's a **[player's guide](docs/GUIDE.md)** (your first loop in two minutes, plus reverb
+recipes), and every detail is in the **[spec](docs/SPEC.md)**.
+
+<details>
+<summary>📸 All the screens</summary>
 
 ![Cardbox's screens](docs/screenshots/cardbox_features.png)
 
-(The screenshots come from the host test's demo song: `tests/run_tests.sh` writes `docs/screenshots/`, then
-`python tools/contact_sheet.py` makes the sheet.)
+The screenshots come from the test suite's demo song: `tests/run_tests.sh` writes `docs/screenshots/`,
+`python tools/contact_sheet.py` makes the sheet, and `python tools/make_cover.py` makes the cover and the strips.
+</details>
 
-Custom firmware for the **M-VAVE FM-1** pocket synthesizer, version 0.1, in development. What it is and how
-it plays: [docs/SPEC.md](docs/SPEC.md).
+## 🚀 Try it
 
-Built on the **FM-1 Firmware Kit**: the platform of [Felucca](https://github.com/hugelton/Felucca) (Leo Kuroshita,
-Hügelton Instruments) as [M-Vave-OP1](https://github.com/janschulten/m-vave-op1) runs it.
+**1. In your browser, no hardware needed:** build the emulator and play with your computer keyboard or a MIDI
+keyboard.
+
+```sh
+sh web/emu/build.sh && python3 -m http.server -d build/emu 8000   # then open http://localhost:8000/
+```
+
+**2. On your FM-1:** this is an early release (v0.1). Read [Safety](#-safety) first, then:
+
+```sh
+./build.sh                                   # makes build/cardbx.fwsc
+tests/run_tests.sh                           # host tests: should end with ALL HOST TESTS PASSED
+python3 tools/fm1_install.py build/cardbx.fwsc
+```
+
+Changed your mind? `python3 tools/fm1_install.py --stock` puts M-VAVE's official firmware back.
+
+**First steps on the unit:** hold **HOME** in any view for its help card. Press **HOME+ARP** twice to load the demo
+song, then **PLAY**. 🎶
+
+## 🛠️ Build from source
+
+```sh
+sh .claude/skills/fm1-platform/scripts/setup_env.sh --emsdk   # once: toolchain, SDK files, Emscripten
+./build.sh                                                     # build/cardbx.fwsc (= build/firmware.fwsc)
+tests/run_tests.sh                                             # host tests, screenshots in build/shots/
+```
+
+You need Linux x86-64 (WSL works) or Docker on macOS. Details are in [BUILDING.md](BUILDING.md).
 
 ```
 firmware/
@@ -21,44 +135,39 @@ firmware/
   src/        boot, main loop, audio ISR, USB-MIDI, update entry, flash,  (platform)
               display and drawing, panel map, MIDI helpers, record store
   app/        app.h: the contract; app.c and its files: this firmware
-docs/         SPEC.md (what the firmware does), PROJECT.json (how the repository was set up)
+docs/         GUIDE.md (how to play it), SPEC.md (what it does), images/, screenshots/
 tests/        host tests: the platform's update path, input, USB, store; the app on a simulated FM-1
 web/          the web installer (with "Return to official V15") and the browser emulator
-tools/        build, package, install, font generators
+tools/        build, package, install, font and art generators
 .claude/      Claude Code skills: fm1-platform (rules, budgets, tests, safety), graphify (code graph)
 ```
 
-## Build, test, try
+Hacking on it with Claude Code? The `fm1-platform` skill holds the rules, budgets and test loop for every change.
 
-```sh
-sh .claude/skills/fm1-platform/scripts/setup_env.sh --emsdk   # once: toolchain, SDK files, Emscripten
-./build.sh                                                     # build/firmware.fwsc
-tests/run_tests.sh                                             # host tests, screenshots in build/shots/
-sh web/emu/build.sh && python3 -m http.server -d build/emu 8000   # the emulator: http://localhost:8000/
-```
+## ⚠️ Safety
 
-Details: [BUILDING.md](BUILDING.md). With Claude Code, the `fm1-platform` skill holds the rules for every change.
+The FM-1 has **one firmware bank and no recovery button**. If a firmware won't start, you need extra hardware to
+recover the unit. So the order is always **host tests → browser emulator → careful install**, never the reverse.
 
-## Safety
+- **Built-in ways back:**
+  - **Boot guard:** after two failed boots, it sends the unit to the chip's boot mode (`WL80UBOOT`).
+  - **Recovery gesture:** holding OCT− and OCT+ for 5 s does the same on purpose.
+  - **Update entry:** it accepts a new package over USB while the firmware runs.
+- **Recovery hardware:** keep [FM-1-transporter](https://github.com/kurogedelic/FM-1-transporter) at hand for a
+  first install. It's a Seeed XIAO RP2040 that reads and writes the flash from the boot mode. Back up the flash
+  first.
+- **Back to stock while the firmware still starts:** `python3 tools/fm1_install.py --stock`, the web installer's
+  "Return to official V15", or M-VAVE's own updater.
 
-The FM-1 has **one firmware bank and no recovery button**. A firmware that does not start needs extra hardware to
-recover. So the working order is always **host tests → browser emulator → careful install**, never the reverse.
+## 🙏 Credits and licence
 
-- The platform keeps the ways back: the boot guard sends the unit to the chip's boot mode (`WL80UBOOT`) after two
-  failed boots; OCT− and OCT+ held 5 s does the same on purpose; the update entry accepts a new package over USB
-  while the firmware runs. Do not remove or bypass them, and do not change `firmware/loader/`, the boot guard, the
-  package identity (`FM-1_900`) or the update path.
-- Until this firmware has run on a real FM-1, have the recovery hardware at hand for an install:
-  [FM-1-transporter](https://github.com/kurogedelic/FM-1-transporter) (a Seeed XIAO RP2040 on the FM-1's USB lines,
-  which reads and writes the flash from the boot mode). Back up the flash first.
-- Way back while a firmware still starts: `python3 tools/fm1_install.py --stock`, the web installer's "Return to
-  official V15", or M-VAVE's own updater.
+Cardbox is built on the **FM-1 Firmware Kit**: the platform of [Felucca](https://github.com/hugelton/Felucca) by Leo
+Kuroshita (Hügelton Instruments), as [M-Vave-OP1](https://github.com/janschulten/m-vave-op1) runs it. The browser
+emulator's design comes from [X0X](https://github.com/charlesvestal/fm1-x0x). The fonts are Inter Tight and Bebas
+Neue (SIL OFL).
 
-## Licence
-
-GPL-3.0-only, as Felucca. Copyright (C) 2026 Alex Wang; the platform: Leo Kuroshita (Hügelton Instruments) and
-the M-Vave-OP1 contributors. Keep the licence headers, credit Felucca (and M-Vave-OP1) wherever you publish, and give
-your users the source. Details and third-party parts: [LICENSING.md](LICENSING.md).
+**GPL-3.0-only**, as Felucca. Copyright (C) 2026 Alex Wang; the platform: Leo Kuroshita (Hügelton Instruments) and
+the M-Vave-OP1 contributors. Third-party parts are listed in [LICENSING.md](LICENSING.md).
 
 M-VAVE and FM-1 are trademarks of their respective owners. This firmware is not affiliated with or endorsed by them,
 nor by Hügelton Instruments.
