@@ -9,10 +9,21 @@
 
 <p align="center">
   <img alt="version 0.1" src="https://img.shields.io/badge/version-0.1-e2262e?style=flat-square">
+  <img alt="status: early beta" src="https://img.shields.io/badge/status-early%20beta-e8ba4a?style=flat-square">
   <img alt="licence GPL-3.0" src="https://img.shields.io/badge/licence-GPL--3.0-125c3e?style=flat-square">
   <img alt="for the M-VAVE FM-1" src="https://img.shields.io/badge/for-M--VAVE%20FM--1-e8ba4a?style=flat-square">
   <img alt="5 lanes, 8 drums, 5 synth engines" src="https://img.shields.io/badge/lanes-5-0c0d10?style=flat-square">
 </p>
+
+<p align="center">
+  <a href="https://github.com/alex32125/cardbox/releases/download/v0.1/cardbox_v0.1.fwsc"><img alt="Download cardbox_v0.1.fwsc" src="https://img.shields.io/badge/%E2%AC%87%20DOWNLOAD-cardbox__v0.1.fwsc-e2262e?style=for-the-badge"></a>
+  <a href="https://github.com/alex32125/cardbox/releases/tag/v0.1"><img alt="Release notes for v0.1" src="https://img.shields.io/badge/release%20notes-v0.1%20beta-125c3e?style=for-the-badge"></a>
+</p>
+
+> [!WARNING]
+> **Version 0.1: early beta.** Cardbox is young. Expect rough edges and changes between versions, and back up
+> anything you care about. Read [Safety](#%EF%B8%8F-safety) before you install it on your FM-1: the unit has one
+> firmware bank and no recovery button. Found a bug? [Open an issue](https://github.com/alex32125/cardbox/issues). 🙏
 
 ---
 
@@ -105,13 +116,20 @@ keyboard.
 sh web/emu/build.sh && python3 -m http.server -d build/emu 8000   # then open http://localhost:8000/
 ```
 
-**2. On your FM-1:** this is an early release (v0.1). Read [Safety](#-safety) first, then:
+**2. On your FM-1 (early beta):** read [Safety](#%EF%B8%8F-safety) first, then:
 
-```sh
-./build.sh                                   # makes build/cardbx.fwsc
-tests/run_tests.sh                           # host tests: should end with ALL HOST TESTS PASSED
-python3 tools/fm1_install.py build/cardbx.fwsc
-```
+1. **Download** [`cardbox_v0.1.fwsc`](https://github.com/alex32125/cardbox/releases/download/v0.1/cardbox_v0.1.fwsc)
+   from the [v0.1 release](https://github.com/alex32125/cardbox/releases/tag/v0.1). Its SHA-256 is in
+   `SHA256SUMS.txt` next to it.
+2. **Install** it over USB (needs `pip3 install mido python-rtmidi`):
+
+   ```sh
+   python3 tools/fm1_install.py cardbox_v0.1.fwsc
+   ```
+
+3. The opening shows **v0.1** when it starts. That's Cardbox! 🃏
+
+Prefer to build it yourself? `./build.sh --release 0.1` makes the same package (see [Build from source](#%EF%B8%8F-build-from-source)).
 
 Changed your mind? `python3 tools/fm1_install.py --stock` puts M-VAVE's official firmware back.
 
