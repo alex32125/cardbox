@@ -64,6 +64,8 @@ static struct {
     volatile uint8_t lane;       /* the lane the keys and MIDI play */
     volatile uint8_t keys_play;  /* 0: the keys edit (the Clip view's steps), they do not play */
     volatile uint8_t rec;        /* REC armed */
+    volatile uint8_t sfx_req;    /* the opening's sounds: drums to hit (bit d), taken at a block start */
+    volatile uint8_t sfx_vel;
     /* ISR -> main loop */
     volatile uint8_t playing;
     volatile uint32_t pos;       /* the next tick */
@@ -88,6 +90,8 @@ static struct {
     uint32_t ext;                /* ticks owed by MIDI clocks in (4 a clock), taken by transport_block */
     uint32_t samples, f8_at;     /* samples since boot; the last clock's */
     uint32_t count_beat;         /* the count-in: ticks to its next click */
+    uint32_t bar_len;            /* the ticks a bar the playhead counts in (meter_take moves it to a new meter) */
+    uint8_t meter;               /* the meter it is in */
 } sq;
 
 static int recording(void) { return sq.rec && sq.playing && !sq.count; }
@@ -129,9 +133,39 @@ static __attribute__((noinline)) void rec_flush(void)
         }
 }
 
+/* the loader's SysEx dump (dbx_ui.c dump_frame): bytes from the main loop, sent from here as USB-MIDI SysEx packets
+ * (CIN 4: three bytes on, 5..7: the end with 1..3), at most 8 a block and only while the USB ring has room for the
+ * clock and notes besides. While it runs (dump_active) no notes go out: they would land inside the message. */
+#define DUMPQ 512u
+static uint8_t dumpq[DUMPQ];
+static volatile uint32_t dumpq_w, dumpq_r;
+static volatile uint8_t dump_active;
+
+static __attribute__((noinline)) void sysex_block(void)
+{
+    uint32_t k;
+    for (k = 0; k < 8u && dumpq_r != dumpq_w && usb.config && mo_w - mo_r < MQ - 16u; k++) {
+        uint32_t n = 0, avail = dumpq_w - dumpq_r, end = 0, pkt;
+        uint8_t b[3] = {0, 0, 0};
+        while (n < 3u && n < avail) {
+            b[n] = dumpq[(dumpq_r + n) % DUMPQ];
+            if (b[n++] == 0xF7u) {
+                end = 1;
+                break;
+            }
+        }
+        if (!end && n < 3u)
+            break;                               /* a whole packet next time */
+        pkt = (end ? 4u + n : 4u) | (uint32_t)b[0] << 8 | (uint32_t)b[1] << 16 | (uint32_t)b[2] << 24;
+        midi_out_event(pkt);
+        RING_PUBLISH();
+        dumpq_r += n;
+    }
+}
+
 static void midi_note(uint32_t lane, uint32_t note, uint32_t vel)   /* to the USB host, the lane's channel */
 {
-    if (set.notes_out)
+    if (set.notes_out && !dump_active)
         midi_out((vel ? 0x90u : 0x80u) | set.ch[lane], note, vel);
 }
 
@@ -531,7 +565,7 @@ static __attribute__((noinline)) void seq_event(uint32_t lane, const ev_t *e, ui
 static __attribute__((noinline)) void seq_tick(uint32_t t)
 {
     uint32_t bar = t / TPB, in_bar = t % TPB, l, s, i;
-    if (t % TPQ == 0u && set.metro)
+    if (t % TPBEAT == 0u && set.metro)
         click_trig(in_bar == 0u);
     if (set.clock == CLK_INT && t % (TPQ / 24u) == 0u) {
         midi_out(0xF8u, 0, 0);
@@ -571,8 +605,29 @@ static __attribute__((noinline)) void seq_tick(uint32_t t)
     }
 }
 
+/* The song's time signature changed (Global's TIME SIG, a song loaded): the bar and beat for it, and a playing
+ * playhead to the same place in its bar (or the bar's start, past a shorter bar's end). A rare path. */
+static __attribute__((noinline)) void meter_take(void)
+{
+    uint32_t m = set.meter < NMETER ? set.meter : 0u, nb = (uint32_t)METER_BEATS[m] * METER_UNIT[m];
+    if (sq.playing && sq.bar_len) {
+        uint32_t bar = sq.pos / sq.bar_len, in = sq.pos % sq.bar_len;
+        sq.pos = bar * nb + (in < nb ? in : 0u);
+        if (sq.pos >= MAXBARS * nb)
+            sq.pos = 0;
+        seq_release();
+        sq.gen = (uint8_t)(arr_gen + 1u);
+    }
+    tpbeat_now = METER_UNIT[m];
+    tpb_now = nb;
+    sq.bar_len = nb;
+    sq.meter = (uint8_t)m;
+}
+
 static void transport_block(uint32_t n)
 {
+    if (set.meter != sq.meter)
+        meter_take();
     if (sq.stop_req) {
         sq.stop_req = 0;
         sq.count = 0;
@@ -591,7 +646,7 @@ static void transport_block(uint32_t n)
         sq.pos = sq.start_tick;
         sq.acc = CLK_THR;                        /* the first tick in this block */
         sq.gen = (uint8_t)(arr_gen + 1u);        /* look the placements up */
-        sq.count = sq.rec && set.countin ? TPB : 0u;   /* REC + PLAY with COUNT-IN: a bar of clicks first */
+        sq.count = sq.rec && set.countin ? TPB : 0u;   /* REC + PLAY with COUNT-IN: a bar of clicks first (its beats) */
         sq.count_beat = 0;
         sq.playing = 1;
         if (set.clock == CLK_INT && !sq.count)
@@ -616,7 +671,7 @@ static void transport_block(uint32_t n)
                                                   * to the next beat: no divide in the ISR) */
             if (!sq.count_beat) {
                 click_trig(sq.count == TPB);
-                sq.count_beat = TPQ;
+                sq.count_beat = TPBEAT;
             }
             sq.count_beat--;
             if (!--sq.count && set.clock == CLK_INT)
@@ -667,6 +722,13 @@ static void app_audio(int32_t *out, uint32_t n)
     sq.samples += n;
     while (midi_in_take(&pkt, &src))
         midi_in_one(pkt, src);
+    if (sq.sfx_req) {                            /* the opening's sounds (dbx_ui.c splash_sfx) */
+        uint32_t d, m = sq.sfx_req;
+        sq.sfx_req = 0;
+        for (d = 0; d < NDRUM; d++)
+            if (m >> d & 1u)
+                drum_trig(d, sq.sfx_vel);
+    }
     keys_block();
     arp_block(n);
     for (l = 0; l < NLANES; l++)
@@ -676,6 +738,8 @@ static void app_audio(int32_t *out, uint32_t n)
             mask |= 1u << l;
     dsp_mute_mask = (uint8_t)mask;
     transport_block(n);
+    if (dumpq_r != dumpq_w)
+        sysex_block();
     sq.was_rec = (uint8_t)recording();
     dsp_render(out, n);
 }
@@ -694,5 +758,7 @@ static void seq_init(void)                       /* app_init, before the audio s
         arp[s].cur = 0xFFu;
     sq.keys_play = 1;
     sq.cur_bar = 0xFFFFFFFFu;
+    sq.meter = set.meter;                        /* (model_load set the bar for it: meter_now) */
+    sq.bar_len = TPB;
     rq_r = rq_w;
 }

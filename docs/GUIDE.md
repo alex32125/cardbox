@@ -39,8 +39,8 @@ The lanes are suits: the **joker** (gold) is DRUMS, then **spades, hearts, diamo
 
 ## 2. Your first loop in two minutes
 
-1. **Hear the demo:** HOME+ARP, then HOME+ARP again within 3 s. Press PLAY. This replaces the song in memory, so
-   save your own first if it matters.
+1. **Hear the demo:** HOME+ARP opens SONGS; on DEMO SONG press EDIT, then EDIT again within 3 s. Press PLAY. This
+   replaces the song in memory, so store your own first if it matters (in SONGS: NEW SONG, then SAVE).
 2. **Start fresh:** HOME+EDIT twice clears the song (your sounds and mixer stay).
 3. **Drums:** with the DRUMS lane selected (ALGO), press **REC** then **PLAY**, and play the pads. Hits are
    quantized and written as a clip at the cursor. Press PLAY again to stop.

@@ -27,7 +27,7 @@ enum { A_HEAD, A_B0, A_B1, A_B2, A_B3, A_POP, NA };
 #define ARR_X 46                 /* the Arrangement's first bar */
 #define ARR_W 192
 #define LANE_H 38
-#define NGROWS 8u                /* Global's rows */
+#define NGROWS 9u                /* Global's rows (eight on the screen, they scroll) */
 #define HOLD_MS 400u
 #define HELP_MS 500u
 #define DTAP_MS 300u
@@ -75,17 +75,21 @@ static struct {
     uint8_t roll;                /* Clip view, a synth lane: the piano roll (0: the note cards) */
     uint8_t entry_pending;       /* a note was written: the cursor moves on when every key is up */
     uint8_t del_armed;           /* HOME+SAVE pressed once: a second time deletes the clip */
-    uint8_t demo_armed;          /* HOME+ARP pressed once: a second time loads the demo song */
+    uint8_t songs;               /* the song loader is up (HOME+ARP) */
+    uint8_t ssel, s_arm, s_arm_row, s_need;   /* its row; the action asked (1 load, 2 store, 3 delete) on which row;
+                                               * the blocks the song in memory takes */
+    uint32_t s_arm_t;
+    uint8_t sx_on, sx_tail, sx_pct;   /* the SysEx send: running, its end still in the ring, how far */
+    uint32_t sx_total, sx_done, sx_sum, sx_t, sx_r;
     uint8_t new_armed;           /* HOME+EDIT pressed once: a second time clears the song */
     uint32_t new_t;
-    uint32_t demo_t;
     uint8_t pop_shown;           /* the dialog box is on the screen */
     uint8_t anim_key;            /* the step that pops: its key, its tick, since when */
     uint16_t anim_tick;
     uint16_t ccur;               /* Clip view: the cursor, a tick in the clip */
     uint16_t cv0;                /* Clip view: the tick at its left edge (it scrolls with the cursor) */
     uint16_t csp16;              /* Clip view: its width now, ticks x16 (it glides to the zoom level's) */
-    uint16_t a0t;                /* Arrangement: the tick at its left edge */
+    uint32_t a0t;                /* Arrangement: the tick at its left edge (to 128 bars of 12/8) */
     uint16_t avis16;             /* Arrangement: bars across now, x16 (it glides to the zoom level's) */
     int16_t azx, czx;            /* gliding: the x the cursor is held at (-1: not gliding) */
     int16_t copy_clip, copy_len;
@@ -93,6 +97,7 @@ static struct {
     uint8_t rec_was;             /* recording at the last frame (a new pass starts new takes) */
     uint32_t zoom_t;             /* the zoom's last turn (the gauge shows for a second) */
     uint32_t splash_t0, splash_f; /* the opening: since when, the shot drawn last */
+    uint8_t sfx_shot;            /* the opening: the shot after the last that made its sound */
     uint8_t pop_good;            /* the message is good news (a red stamp) */
     uint8_t pop_kind;            /* the kind on screen: 0 a dealt card, 1 tape, 2 a stamp (each its own place) */
     uint8_t kf;                  /* the knob turned last (its chip rings gold for a second), since kf_t */
@@ -196,7 +201,7 @@ static void arr_follow(void)
         a = c - m;
     if (c + (int32_t)TPB > a + v)
         a = c + (int32_t)TPB + m - v;
-    ui.a0t = (uint16_t)clampi(a, 0, (int)(MAXBARS * TPB) - v);
+    ui.a0t = (uint32_t)clampi(a, 0, (int)(MAXBARS * TPB) - v);
 }
 static void arr_zoom(int32_t d)
 {
@@ -504,6 +509,8 @@ static const char *head_title(void)              /* the bar's title: the view's,
         return "HELP";
     if (ui.global)
         return "GLOBAL";
+    if (ui.songs)
+        return "SONGS";
     if (ui.view == V_SOUND || ui.view == V_FX || ui.view == V_SCL || ui.view == V_ARP)
         return page_title();
     return VIEW_NAME[ui.view];
@@ -512,8 +519,8 @@ static const char *head_title(void)              /* the bar's title: the view's,
 static uint32_t head_sig(void)
 {
     uint32_t p = pos_now();
-    uint32_t h = hsh(hsh(hsh(hsh(H0, ui.view), ui.global), set.lane), ui.help);
-    h = hsh(hsh(hsh(hsh(h, p / TPQ), str_hash(head_title())), batt_sig()), (sq.count + TPQ - 1u) / TPQ);
+    uint32_t h = hsh(hsh(hsh(hsh(hsh(H0, ui.view), ui.global), set.lane), ui.help), ui.songs);
+    h = hsh(hsh(hsh(hsh(h, p / TPBEAT), str_hash(head_title())), batt_sig()), (sq.count + TPBEAT - 1u) / TPBEAT);
     if (master_on())
         h = hsh(hsh(h, 77u), (uint32_t)master_shown * 10u / 4096u);   /* its chips */
     else if (gauge_on()) {
@@ -555,12 +562,12 @@ static void draw_head(void)                      /* the bar: the lane's suit, th
         cv_text_in(64, CAP_IN(M, 25), 92, &AF_M, t, C_TEXT_HI, C_BAR);
     if (sq.count) {                              /* the count-in: the beats to go, in red */
         b[0] = '-';
-        fmt_int(b + 1, (int32_t)((sq.count + TPQ - 1u) / TPQ));
+        fmt_int(b + 1, (int32_t)((sq.count + TPBEAT - 1u) / TPBEAT));
         cv_text_r(189, CAP_IN(M, 25), &AF_M, b, C_RED, C_BAR);
     } else {
         fmt_int(b, (int32_t)(p / TPB + 1u));
         cat(b, ".", sizeof b);
-        fmt_int(b + str_len(b), (int32_t)(p % TPB / TPQ + 1u));
+        fmt_int(b + str_len(b), (int32_t)(p % TPB / TPBEAT + 1u));
         cv_text_r(189, CAP_IN(M, 25), &AF_M, b, C_TEXT_HI, C_BAR);
     }
     if (usb_power())
@@ -655,7 +662,7 @@ static void draw_ruler(void)                     /* bar numbers, beats, the loop
     char s[8];
     cv_begin(240, 20, C_NIGHT);
     if (bw >= 40)                                /* zoomed in: the beats */
-        for (t = first * TPB; t < end; t += TPQ) {
+        for (t = first * TPB; t < end; t += TPBEAT) {
             x = ax(t);
             if (x >= ARR_X && x <= 236)
                 cv_rect(x, 17, 2, 3, t % TPB ? C_GRID_BEAT : C_MUTED);
@@ -751,7 +758,7 @@ static void draw_lanes(uint32_t l0, uint32_t l1, uint32_t y0)
         /* the band, thin lines at the bars (and the beats when zoomed in) */
         pill(ARR_X - 2, y + 4, ARR_W + 2, LANE_H - 8, road, C_NIGHT);
         if (bw >= 40)
-            for (t = first * TPB; t < end; t += TPQ) {
+            for (t = first * TPB; t < end; t += TPBEAT) {
                 x = ax(t);
                 if (t % TPB && x >= ARR_X && x <= 236)
                     cv_rect(x, y + 6, 1, LANE_H - 12, C_GRID_ROW);
@@ -919,10 +926,10 @@ static void pos_text(char *b, uint32_t t)        /* bar.beat.16th of a tick in t
     char n[8];
     fmt_int(b, (int32_t)(t / TPB + 1u));
     cat(b, ".", 16);
-    fmt_int(n, (int32_t)(t % TPB / TPQ + 1u));
+    fmt_int(n, (int32_t)(t % TPB / TPBEAT + 1u));
     cat(b, n, 16);
     cat(b, ".", 16);
-    fmt_int(n, (int32_t)(t % TPQ / T16 + 1u));
+    fmt_int(n, (int32_t)(t % TPBEAT / T16 + 1u));
     cat(b, n, 16);
     if (t % T16)
         cat(b, "+", 16);
@@ -967,7 +974,7 @@ static void draw_cruler(void)                    /* beats and bars across the vi
     while (step * CLIP_W / sp < 5u)
         step *= 2u;
     for (t = step_from(step); t < v0 + sp; t += step)
-        cv_rect(clip_x(t), t % TPB == 0u ? 0 : t % TPQ == 0u ? 4 : 6, 2, t % TPB == 0u ? 10 : t % TPQ == 0u ? 6 : 4,
+        cv_rect(clip_x(t), t % TPB == 0u ? 0 : t % TPBEAT == 0u ? 4 : 6, 2, t % TPB == 0u ? 10 : t % TPBEAT == 0u ? 6 : 4,
                 t >= ct ? C_DIM : t % TPB == 0u ? C_TEXT : C_MUTED);
     if (pt >= (int)v0 && (uint32_t)pt < v0 + sp)
         cv_rect(clip_x((uint32_t)pt) - 1, 0, 4, 10, C_CORAL);
@@ -980,9 +987,9 @@ static void draw_time_grid(int32_t h, uint32_t ct, int32_t y0, int32_t rows_h)
 {
     uint32_t v0 = view0(), sp = span_t(), t, step = grid_t();
     (void)rows_h;
-    for (t = v0 / TPQ * TPQ; t < v0 + sp; t += TPQ)   /* the beat bands */
-        if ((t / TPQ) & 1u) {
-            uint32_t a = t < v0 ? v0 : t, z = t + TPQ > v0 + sp ? v0 + sp : t + TPQ;
+    for (t = v0 / TPBEAT * TPBEAT; t < v0 + sp; t += TPBEAT)   /* the beat bands */
+        if ((t / TPBEAT) & 1u) {
+            uint32_t a = t < v0 ? v0 : t, z = t + TPBEAT > v0 + sp ? v0 + sp : t + TPBEAT;
             cv_rect(clip_x(a), y0, clip_x(z) - clip_x(a), h, C_BAND);
         }
     while (step * CLIP_W / sp < 6u)
@@ -990,7 +997,7 @@ static void draw_time_grid(int32_t h, uint32_t ct, int32_t y0, int32_t rows_h)
     for (t = step_from(step); t < v0 + sp; t += step)
         if (t % TPB == 0u)
             cv_rect(clip_x(t), y0, 2, h, C_GRID_BAR);
-        else if (t % TPQ == 0u)
+        else if (t % TPBEAT == 0u)
             cv_rect(clip_x(t), y0, 1, h, C_GRID_BEAT);
         else
             cv_rect(clip_x(t), y0, 1, h, C_GRID_ROW);
@@ -1045,7 +1052,7 @@ static void draw_drum_rows(uint32_t half, uint32_t y0)   /* two of the page's fo
         cv_text(11, ry + CAP_IN(M, DRUM_H), &AF_M, DRUM_SHORT[r], sel ? C_TEXT_HI : C_MUTED);
         for (t = step_from(step); t + step <= v0 + sp && t < clip_ticks(c); t += step)   /* the empty steps */
             cv_rect(clip_x(t) + (int32_t)(step * CLIP_W / sp) / 2 - 1, ry + DRUM_H / 2 - 1, 2, 2,
-                    t % TPQ == 0u ? C_MUTED : C_DIM);
+                    t % TPBEAT == 0u ? C_MUTED : C_DIM);
     }
     if (d < 6)
         d = 6;
@@ -1224,11 +1231,11 @@ static void draw_cards(void)
                 flip = anim_grow(tks[k], keys[k]);
         cursor = ui.ccur >= t && ui.ccur < t + g;
         here = pt >= 0 && (uint32_t)pt >= t && (uint32_t)pt < t + g;
-        if (t % TPQ == 0u) {                     /* above the card, on a beat: bar.beat (a bar's first brighter) */
+        if (t % TPBEAT == 0u) {                     /* above the card, on a beat: bar.beat (a bar's first brighter) */
             char n[6];
             fmt_int(b, (int32_t)(t / TPB + 1u));
             cat(b, ".", sizeof b);
-            fmt_int(n, (int32_t)(t % TPB / TPQ + 1u));
+            fmt_int(n, (int32_t)(t % TPB / TPBEAT + 1u));
             cat(b, n, sizeof b);
             cv_text_in(x, CAP_IN(S, 12) - 1, w, &AF_S, b, t % TPB == 0u ? C_TEAL_LT : C_MUTED, C_NIGHT);
         }
@@ -1773,7 +1780,7 @@ static void draw_mix_drums(void)                 /* the kit: eight short gold st
 }
 
 /* --------------------------------------------------------------- global --- */
-static const char *const GROW_NAME[NGROWS] = {"TEMPO", "SWING", "QUANTIZE", "METRONOME",
+static const char *const GROW_NAME[NGROWS] = {"TEMPO", "TIME SIG", "SWING", "QUANTIZE", "METRONOME",
                                               "COUNT-IN", "MIDI CLOCK", "NOTES OUT", "KEY VELO"};
 
 static void grow_text(char *b, uint32_t r)
@@ -1790,19 +1797,22 @@ static void grow_text(char *b, uint32_t r)
             fmt_int(b + str_len(b), set.bpm);
         cat(b, " BPM", 16);
         break;
-    case 1: fmt_int(b, set.swing); cat(b, " %", 16); break;
-    case 2: str_cpy(b, QUANT_NAME[set.quant], 16); break;
-    case 3: str_cpy(b, set.metro ? "ON" : "OFF", 16); break;
-    case 4: str_cpy(b, set.countin ? "1 BAR" : "OFF", 16); break;
-    case 5: str_cpy(b, set.clock == CLK_INT ? "INTERNAL" : set.clock == CLK_USB ? "USB" : "TRS", 16); break;
-    case 6: str_cpy(b, set.notes_out ? "ON" : "OFF", 16); break;
+    case 1: str_cpy(b, METER_NAME[set.meter % NMETER], 16); break;
+    case 2: fmt_int(b, set.swing); cat(b, " %", 16); break;
+    case 3: str_cpy(b, QUANT_NAME[set.quant], 16); break;
+    case 4: str_cpy(b, set.metro ? "ON" : "OFF", 16); break;
+    case 5: str_cpy(b, set.countin ? "1 BAR" : "OFF", 16); break;
+    case 6: str_cpy(b, set.clock == CLK_INT ? "INTERNAL" : set.clock == CLK_USB ? "USB" : "TRS", 16); break;
+    case 7: str_cpy(b, set.notes_out ? "ON" : "OFF", 16); break;
     default: fmt_int(b, set.key_vel); break;
     }
 }
 
+static uint32_t global_top(void) { return ui.gsel >= 8u ? ui.gsel - 7u : 0u; }   /* eight rows in view */
+
 static uint32_t global_sig(uint32_t part)
 {
-    uint32_t h = hsh(hsh(H0, part), ui.gsel), r;
+    uint32_t h = hsh(hsh(hsh(H0, part), ui.gsel), global_top()), r;
     char b[16];
     for (r = 0; r < NGROWS; r++) {
         grow_text(b, r);
@@ -1856,6 +1866,157 @@ static void draw_batt_row(void)                  /* the battery check: its level
     cv_blit(0, 212);
 }
 
+/* ---------------------------------------------------------------- songs --- */
+/* The song loader (HOME+ARP): the built-in demo, the songs in the library (dbx_model.c, 17 blocks of flash), and a
+ * row to store the song in memory as a new one. SELECT (or ALGO, KNOB 1) picks a row; EDIT loads it in place of the
+ * song in memory, SAVE stores the song in memory there (a new number on the last row), REC deletes it; each that
+ * replaces or loses something asks first (red tape, the same button again). SEQ sends the song in memory over USB
+ * as one SysEx message (OpenMelodies SongMaker imports it). Below the rows, the space: a chip a block, gold where a
+ * song is (bright: the selected one's), how many are free and how many the song in memory needs. ARP, HOME or
+ * HOME+ARP close it. */
+#define SROWS 5u                 /* rows on the screen */
+#define SROW_H 28
+
+static uint32_t srow_n(void)                     /* the demo, each song, and NEW when a number and a block are free */
+{
+    uint32_t k, n = 1;
+    for (k = 1; k <= NSONG; k++)
+        n += lib[k].parts != 0u;
+    return n + (lib_new_number() && lib_free() ? 1u : 0u);
+}
+
+static int srow_song(uint32_t r)                 /* the row's song: -1 the demo, 0 NEW, k a library song */
+{
+    uint32_t k, i = 0;
+    if (r == 0u)
+        return -1;
+    for (k = 1; k <= NSONG; k++)
+        if (lib[k].parts && ++i == r)
+            return (int)k;
+    return 0;
+}
+
+static uint32_t srow_of(uint32_t song)           /* the row a song is on (the demo's when it is not there) */
+{
+    uint32_t r, n = srow_n();
+    if (!song)
+        return 0;
+    for (r = 1; r < n; r++)
+        if (srow_song(r) == (int)song)
+            return r;
+    return 0;
+}
+
+static uint32_t srow_top(void)                   /* the first row on the screen: the selection kept in view */
+{
+    uint32_t n = srow_n();
+    if (n <= SROWS || ui.ssel < SROWS / 2u)
+        return 0;
+    return ui.ssel - SROWS / 2u + SROWS > n ? n - SROWS : ui.ssel - SROWS / 2u;
+}
+
+static void song_name(char *b, uint32_t k)       /* "SONG 03" */
+{
+    str_cpy(b, "SONG ", 16);
+    if (k < 10u)
+        cat(b, "0", 16);
+    fmt_int(b + str_len(b), (int32_t)k);
+}
+
+static void song_info(char *b, uint32_t k)       /* "8 BARS  112  4/4" */
+{
+    const lib_song_t *s = &lib[k];
+    fmt_int(b, s->bars);
+    cat(b, s->bars == 1u ? " BAR  " : " BARS  ", 32);
+    fmt_int(b + str_len(b), s->bpm);
+    cat(b, "  ", 32);
+    cat(b, METER_NAME[s->meter % NMETER], 32);
+}
+
+static uint32_t songs_sig(uint32_t part)
+{
+    uint32_t h = hsh(hsh(hsh(H0, part + 300u), ui.ssel), srow_top()), k;
+    h = hsh(hsh(h, set.song), lib_used);
+    for (k = 1; k <= NSONG; k++)
+        h = hsh(hsh(h, lib[k].gen), lib[k].parts);
+    return hsh(h, ui.sx_pct + (ui.sx_on ? 1000u : 0u));
+}
+
+static void draw_song_rows(uint32_t from, uint32_t y0)   /* rows from .. from + 2 of the five on the screen */
+{
+    uint32_t r, top = srow_top(), n = srow_n(), rows = from ? SROWS - from : 3u;
+    char b[32];
+    cv_begin(240, (int32_t)rows * SROW_H, C_NIGHT);
+    for (r = top + from; r < top + from + rows && r < n; r++) {
+        int32_t y = (int32_t)(r - top - from) * SROW_H;
+        int k = srow_song(r), sel = r == ui.ssel, here = k > 0 && (uint32_t)k == set.song;
+        uint16_t bg = sel ? RGB(30, 26, 16) : C_NIGHT;
+        if (sel) {
+            cv_rect(0, y, 240, SROW_H, bg);
+            cv_rect(0, y, 3, SROW_H, C_YELLOW);
+        }
+        if (k < 0) {
+            suit_at(L_DRUMS, 10, y + 7, 14, C_GOLD, bg);
+            str_cpy(b, "DEMO SONG", sizeof b);
+        } else if (k == 0) {
+            cv_rect(12, y + 13, 10, 2, C_TEAL_LT);
+            cv_rect(16, y + 9, 2, 10, C_TEAL_LT);
+            str_cpy(b, "NEW SONG", sizeof b);
+        } else {
+            pill(10, y + 7, 14, 14, here ? C_GOLD : C_CARD_HI, bg);
+            song_name(b, (uint32_t)k);
+        }
+        cv_text(32, y + CAP_IN(V, SROW_H), &AF_V, b, sel ? C_YELLOW : C_TEXT_HI);
+        if (k < 0)
+            str_cpy(b, "BUILT IN  8 BARS  112", sizeof b);
+        else if (k == 0)
+            str_cpy(b, "SAVE: STORE IT HERE", sizeof b);
+        else
+            song_info(b, (uint32_t)k);
+        cv_text_r(232, y + CAP_IN(S, SROW_H), &AF_S, b, here ? C_GOLD : C_MUTED, bg);
+    }
+    cv_blit(0, y0);
+}
+
+static void draw_song_space(void)                /* the blocks: what is used, what is free, what this song needs */
+{
+    uint32_t i, k = ui.ssel < srow_n() && srow_song(ui.ssel) > 0 ? (uint32_t)srow_song(ui.ssel) : 0u, need;
+    char b[40];
+    cv_begin(240, 240 - BODY_Y - SROWS * SROW_H, C_NIGHT);
+    cv_rect(0, 0, 240, 1, C_BORDER);
+    for (i = 0; i < NLIB; i++) {
+        uint16_t c = k && lib[k].slots >> i & 1u ? C_GOLD : lib_used >> i & 1u ? C_TEAL_DK : C_FELT_HI;
+        cv_rrect(4 + (int32_t)i * 14, 6, 11, 9, 2, c, C_NIGHT);
+    }
+    if (ui.sx_on) {
+        str_cpy(b, "SENDING OVER USB  ", sizeof b);
+        fmt_int(b + str_len(b), (int32_t)ui.sx_pct);
+        cat(b, " %", sizeof b);
+        cv_text(6, 19 + CAP_IN(S, 14), &AF_S, b, C_GOLD);
+    } else {
+        fmt_int(b, (int32_t)lib_free());
+        cat(b, " OF 17 BLOCKS FREE", sizeof b);
+        cv_text(6, 19 + CAP_IN(S, 14), &AF_S, b, lib_free() ? C_TEXT : C_RED);
+        need = ui.s_need;
+        str_cpy(b, "THIS SONG ", sizeof b);
+        fmt_int(b + str_len(b), (int32_t)need);
+        cv_text_r(234, 19 + CAP_IN(S, 14), &AF_S, b, C_MUTED, C_NIGHT);
+    }
+    {                                            /* the buttons: four, each its name and what it does */
+        static const char *const K[4] = {"EDIT", "SAVE", "REC", "SEQ"};
+        static const char *const A[4] = {"LOAD", "STORE HERE", "DELETE", "SEND OVER USB"};
+        for (i = 0; i < 4u; i++) {               /* two a line */
+            int32_t x = 6 + (int32_t)(i & 1u) * 118, y = 38 + (int32_t)(i >> 1) * 16;
+            x = cv_text(x, y + CAP_IN(S, 14), &AF_S, K[i], C_TEAL);
+            cv_text(x + 4, y + CAP_IN(S, 14), &AF_S, A[i], C_MUTED);
+        }
+    }
+    cv_blit(0, BODY_Y + SROWS * SROW_H);
+}
+
+static void d_songs_a(void) { draw_song_rows(0, BODY_Y); }
+static void d_songs_b(void) { draw_song_rows(3, BODY_Y + 3u * SROW_H); }   /* (rows 4 and 5) */
+
 /* ----------------------------------------------------------------- help --- */
 /* hold HOME: what each control does in this view */
 typedef struct {
@@ -1865,7 +2026,7 @@ static const help_t HELP_ARR[] = {
     {"SELECT / ALGO", "BAR / LANE"}, {"PRESETS", "ZOOM"}, {"KNOB 1/2", "LENGTH / MOVE"},
     {"KNOB 3/4", "LOOP START/END"}, {"HOME+SEQ/PLAY", "COPY / PASTE"}, {"HOME+REC", "MAKE UNIQUE"},
     {"HOME+OCT- / +", "SPLIT / GLUE"}, {"HOME+SAVE x2", "DELETE CLIP"}, {"HOME+EDIT x2", "NEW SONG"},
-    {"HOME+ARP x2", "DEMO SONG"},
+    {"HOME+ARP", "SONGS / DEMO"},
 };
 static const help_t HELP_CLIP[] = {
     {"KEYS", "WRITE AT CURSOR"}, {"SAME KEY", "REMOVE IT"}, {"SELECT", "MOVE CURSOR"}, {"ALGO", "GRID"},
@@ -2097,6 +2258,27 @@ static uint32_t splash_shot(uint32_t t)          /* a number for each distinct p
     return t < 2700u ? 30u : 31u;                /* the title, then the subtitle */
 }
 
+/* The opening's sounds: the drum voices (the kit in memory) on the shots, through the ISR (sq.sfx_req): a soft
+ * hat as the card is dealt, a rim as it turns, a low tom on the close-up, kick, snare and clap together for the
+ * shot, the hats and the high tom as it bursts, kick and open hat under the title, a rim for the subtitle. Each
+ * shot sounds once, when it is first drawn (a skipped opening stops at once: the ISR plays what it was given). */
+static void splash_sfx(uint32_t shot)
+{
+    static const struct { uint8_t shot, mask, vel; } SFX[] = {
+        {0, 1u << 3, 55},  {4, 1u << 3, 40},  {8, 1u << 7, 80},  {13, 1u << 2, 50},
+        {20, 1u << 5, 95}, {21, 7u, 127},      {22, 1u << 4, 100}, {23, 1u << 6, 90},
+        {24, 1u << 5, 80}, {30, 1u << 0 | 1u << 4, 110}, {31, 1u << 7, 70},
+    };
+    uint32_t i;
+    for (i = 0; i < sizeof SFX / sizeof SFX[0]; i++)
+        if (SFX[i].shot == shot && ui.sfx_shot <= shot) {
+            sq.sfx_vel = SFX[i].vel;
+            RING_PUBLISH();
+            sq.sfx_req = SFX[i].mask;
+            ui.sfx_shot = (uint8_t)(shot + 1u);
+        }
+}
+
 static void splash_strip(int32_t y0, uint32_t t)
 {
     uint32_t s = splash_shot(t);
@@ -2170,8 +2352,8 @@ static void d_grid_b(void)
     else
         draw_roll_rows(4, BODY_Y + 34u + 4u * ROLL_H);
 }
-static void d_global_a(void) { draw_global_rows(0, BODY_Y); }
-static void d_global_b(void) { draw_global_rows(4, BODY_Y + 92u); }
+static void d_global_a(void) { draw_global_rows(global_top(), BODY_Y); }
+static void d_global_b(void) { draw_global_rows(global_top() + 4u, BODY_Y + 92u); }
 static void d_help_a(void) { draw_help_part(0, BODY_Y + 2u); }
 static void d_help_b(void) { draw_help_part(1, BODY_Y + 108u); }
 
@@ -2187,6 +2369,12 @@ static void draw_body(int full)
         area(A_B0, global_sig(0), full, d_global_a);
         area(A_B1, global_sig(1), full, d_global_b);
         area(A_B2, batt_sig(), full, draw_batt_row);
+        return;
+    }
+    if (ui.songs) {
+        area(A_B0, songs_sig(0), full, d_songs_a);
+        area(A_B1, songs_sig(1), full, d_songs_b);
+        area(A_B2, songs_sig(2) ^ ui.s_need, full, draw_song_space);
         return;
     }
     switch (ui.view) {
@@ -2366,11 +2554,11 @@ static void take_follow(void)
         undo_begin();
     }
     ui.rec_was = (uint8_t)rec;
-    if (!rec || pos < TPQ || (loop_on() && pos < (uint32_t)set.loop_a * TPB + TPQ))
+    if (!rec || pos < TPBEAT || (loop_on() && pos < (uint32_t)set.loop_a * TPB + TPBEAT))
         return;
     for (l = 0; l < NLANES; l++)
-        if (ui.take_pl[l] >= 0 && (pos - TPQ) / TPB >= arr.pl[l][ui.take_pl[l]].start)
-            take_grow(l, (pos - TPQ) / TPB);
+        if (ui.take_pl[l] >= 0 && (pos - TPBEAT) / TPB >= arr.pl[l][ui.take_pl[l]].start)
+            take_grow(l, (pos - TPBEAT) / TPB);
 }
 
 static void rec_drain(void)                      /* what the ISR recorded, quantized into clips */
@@ -2769,12 +2957,17 @@ static void enc_global(int32_t d)
 {
     switch (ui.gsel) {
     case 0: set.bpm = (uint8_t)clampi(set.bpm + d, 40, 240); break;
-    case 1: set.swing = (uint8_t)clampi(set.swing + d, 50, 75); break;
-    case 2: set.quant = (uint8_t)clampi(set.quant + d, 0, NQ - 1); break;
-    case 3: set.metro = d > 0; break;
-    case 4: set.countin = d > 0; break;
-    case 5: set.clock = (uint8_t)clampi(set.clock + d, 0, NCLK - 1); break;
-    case 6: set.notes_out = d > 0; break;
+    case 1:                                      /* the song's meter: the ISR moves the playhead to it */
+        set.meter = (uint8_t)clampi(set.meter + d, 0, NMETER - 1);
+        meter_now();
+        model_gen++;
+        break;
+    case 2: set.swing = (uint8_t)clampi(set.swing + d, 50, 75); break;
+    case 3: set.quant = (uint8_t)clampi(set.quant + d, 0, NQ - 1); break;
+    case 4: set.metro = d > 0; break;
+    case 5: set.countin = d > 0; break;
+    case 6: set.clock = (uint8_t)clampi(set.clock + d, 0, NCLK - 1); break;
+    case 7: set.notes_out = d > 0; break;
     default: set.key_vel = (uint8_t)clampi(set.key_vel + d * 2, 1, 127); break;
     }
     dirty |= DIRTY_SET;
@@ -2786,6 +2979,14 @@ static void encoders(void)
     uint32_t k;
     for (k = 0; k < 4u; k++)
         kd[k] = panel_enc(EN_K1 + k);
+    if (ui.songs) {
+        int32_t m = sel + alg + kd[0];
+        if (m) {
+            ui.ssel = (uint8_t)clampi(ui.ssel + m, 0, (int)srow_n() - 1);
+            ui.s_arm = 0;
+        }
+        return;
+    }
     if (ui.global) {
         if (sel)
             ui.gsel = (uint8_t)clampi(ui.gsel + sel, 0, NGROWS - 1);
@@ -2887,10 +3088,255 @@ static void encoders(void)
     }
 }
 
+/* ------------------------------------------------------ songs: actions --- */
+static void songs_open(void)
+{
+    lib_scan();
+    lib_compact();
+    ui.s_need = (uint8_t)lib_blocks();
+    ui.songs = 1;
+    ui.s_arm = 0;
+    ui.ssel = (uint8_t)srow_of(set.song);
+    ui.pop_until = 0;
+    app_redraw = 1;
+}
+
+static void songs_close(void)
+{
+    ui.songs = 0;
+    ui.s_arm = 0;
+    ui.pop_until = 0;
+    app_redraw = 1;
+}
+
+static int songs_ask(uint32_t what, const char *q, const char *again)   /* 1: asked (wait for the second press) */
+{
+    if (ui.s_arm == what && ui.s_arm_row == ui.ssel && fm1_ms - ui.s_arm_t < 3000u) {
+        ui.s_arm = 0;
+        return 0;
+    }
+    ui.s_arm = (uint8_t)what;
+    ui.s_arm_row = ui.ssel;
+    ui.s_arm_t = fm1_ms;
+    popup(q, again);
+    ui.pop_until = fm1_ms + 3000u;
+    return 1;
+}
+
+static void songs_loaded(const char *msg)        /* a song in memory now: the Arrangement on it, from the top */
+{
+    uint32_t l;
+    ui.a0t = 0;
+    ui.avis16 = ARR_VIS16[set.zoom % NZA];
+    ui.copy_clip = -1;
+    for (l = 0; l < NLANES; l++)
+        ui.take_pl[l] = -1;
+    songs_close();
+    set_view(V_ARR);
+    sparkle(msg);
+}
+
+static void dump_start(void);
+
+static void songs_button(uint32_t b)             /* a button in the loader */
+{
+    int k = srow_song(ui.ssel);
+    char t[32];
+    if (b == B_ARP) {
+        songs_close();
+        return;
+    }
+    if (ui.sx_on) {
+        toast("SENDING: WAIT A MOMENT");
+        return;
+    }
+    if (b == B_EDIT) {                           /* load */
+        if (k < 0) {
+            if (songs_ask(1, "LOAD THE DEMO SONG?", "EDIT AGAIN"))
+                return;
+            sq.stop_req = 1;
+            demo_song();
+            songs_loaded("DEMO LOADED: PLAY!");
+        } else if (k == 0) {
+            if (songs_ask(1, "START A NEW SONG?", "EDIT AGAIN"))
+                return;
+            sq.stop_req = 1;
+            song_clear();
+            songs_loaded("NEW SONG");
+        } else {
+            song_name(t, (uint32_t)k);
+            cat(t, "?", sizeof t);
+            if (songs_ask(1, dirty ? "LOAD IT? UNSAVED CHANGES GO" : "LOAD THIS SONG?", "EDIT AGAIN"))
+                return;
+            sq.stop_req = 1;
+            if (lib_load((uint32_t)k) == -1) {
+                toast("NO SUCH SONG");
+                return;
+            }
+            song_name(t, (uint32_t)k);
+            cat(t, lr.err ? " (DAMAGED)" : " LOADED", sizeof t);
+            songs_loaded(t);
+        }
+    } else if (b == B_SAVE) {                    /* store the song in memory here */
+        uint32_t to = k > 0 ? (uint32_t)k : lib_new_number();
+        int r;
+        if (k < 0) {
+            toast("THE DEMO IS BUILT IN");
+            return;
+        }
+        if (!to) {
+            toast("ALL 17 SONG NUMBERS USED");
+            return;
+        }
+        if (k > 0 && songs_ask(2, "STORE OVER THIS SONG?", "SAVE AGAIN"))
+            return;
+        r = lib_store(to);
+        ui.s_need = (uint8_t)lib_blocks();
+        if (r == -1)
+            toast("NOT ENOUGH SPACE");
+        else if (r)
+            toast("STORE FAILED");
+        else {
+            ui.ssel = (uint8_t)srow_of(to);
+            song_name(t, to);
+            cat(t, " STORED", sizeof t);
+            sparkle(t);
+        }
+    } else if (b == B_REC) {                     /* delete */
+        if (k <= 0) {
+            toast(k < 0 ? "THE DEMO IS BUILT IN" : "PICK A SONG TO DELETE");
+            return;
+        }
+        if (songs_ask(3, "DELETE THIS SONG?", "REC AGAIN"))
+            return;
+        if (lib_delete((uint32_t)k))
+            toast("DELETE FAILED");
+        else {
+            ui.ssel = (uint8_t)clampi(ui.ssel, 0, (int)srow_n() - 1);
+            toast("SONG DELETED");
+        }
+    } else if (b == B_SEQ)
+        dump_start();
+}
+
+/* SEQ in the loader: the song in memory to the USB host as one SysEx message, for OpenMelodies SongMaker:
+ *   F0 7D 'C' 'B' 'X' 01  len (3 bytes, 7 bits each, low first)  data  sum  F7
+ * data: the song stream (song_stream) in groups of up to 7 bytes, each group a byte of their top bits (bit i: the
+ * i-th byte's) then their low 7 bits; sum: the stream's bytes added, & 0x7F. 0x7D is the id for non-commercial use.
+ * The main loop makes it a window at a time (the stream again each frame, the part not sent yet copied out) into
+ * the ring the audio ISR sends from (sysex_block, dbx_seq.c: a few packets a block, as room in the USB ring allows),
+ * so a song of any size goes without a buffer of its size; 2 s without progress (no USB host listening) stops it. */
+#define DUMPWIN 224u               /* stream bytes a frame: 32 groups of 7 */
+static uint8_t dump_win[DUMPWIN];
+static uint32_t dump_win_at, dump_win_n, dump_pos;
+
+static void dump_sink(const uint8_t *p, uint32_t n)   /* the stream's bytes in [dump_win_at, + dump_win_n) to dump_win */
+{
+    uint32_t a = dump_pos, e = dump_pos + n, lo = dump_win_at, hi = dump_win_at + dump_win_n;
+    if (e > lo && a < hi) {
+        uint32_t from = a > lo ? a : lo, to = e < hi ? e : hi;
+        memcpy(dump_win + (from - lo), p + (from - a), to - from);
+    }
+    dump_pos = e;
+}
+
+static int dump_push(uint8_t v)                    /* a byte into the ISR's ring (the caller checked room) */
+{
+    dumpq[dumpq_w % DUMPQ] = v;
+    RING_PUBLISH();
+    dumpq_w++;
+    return 1;
+}
+
+static uint32_t dump_room(void) { return DUMPQ - (dumpq_w - dumpq_r); }
+
+static void dump_start(void)
+{
+    static const uint8_t HEAD[6] = {0xF0, 0x7D, 'C', 'B', 'X', 1};
+    uint32_t i;
+    lib_compact();
+    memset(&lw, 0, sizeof lw);
+    lw.count = 1;
+    song_stream();
+    ui.sx_total = lw.size;
+    ui.sx_done = 0;
+    ui.sx_sum = 0;
+    ui.sx_pct = 0;
+    ui.sx_t = fm1_ms;
+    ui.sx_r = dumpq_r;
+    if (sq.playing)
+        sq.stop_req = 1;                         /* (no notes inside the message: transport stopped, notes held back) */
+    dump_active = 1;
+    for (i = 0; i < 6u; i++)
+        dump_push(HEAD[i]);
+    dump_push((uint8_t)(ui.sx_total & 0x7Fu));
+    dump_push((uint8_t)(ui.sx_total >> 7 & 0x7Fu));
+    dump_push((uint8_t)(ui.sx_total >> 14 & 0x7Fu));
+    ui.sx_on = 1;
+}
+
+static void dump_frame(void)                       /* the next window of the song into the ring */
+{
+    uint32_t want, g, i;
+    if (ui.sx_tail && dumpq_r == dumpq_w) {
+        ui.sx_tail = 0;
+        dump_active = 0;
+    }
+    if (!ui.sx_on)
+        return;
+    if (dumpq_r != ui.sx_r) {
+        ui.sx_r = dumpq_r;
+        ui.sx_t = fm1_ms;
+    } else if (fm1_ms - ui.sx_t > 2000u) {
+        ui.sx_on = 0;
+        dump_active = 0;
+        dumpq_w = dumpq_r;                           /* (what is left goes: the ISR only reads the ring) */
+        toast("SEND STOPPED: NO USB HOST");
+        return;
+    }
+    if (ui.sx_done >= ui.sx_total) {             /* the end, once the data is all in */
+        if (dump_room() >= 2u) {
+            dump_push((uint8_t)(ui.sx_sum & 0x7Fu));
+            dump_push(0xF7);
+            ui.sx_on = 0;
+            ui.sx_pct = 100;
+            ui.sx_tail = 1;                      /* dump_active off once the ISR has sent it all */
+            sparkle("SONG SENT");
+        }
+        return;
+    }
+    g = dump_room() / 8u;
+    if (!g)
+        return;
+    want = g * 7u > DUMPWIN ? DUMPWIN : g * 7u;
+    if (want > ui.sx_total - ui.sx_done)
+        want = ui.sx_total - ui.sx_done;
+    dump_win_at = ui.sx_done;
+    dump_win_n = want;
+    dump_pos = 0;
+    memset(&lw, 0, sizeof lw);
+    lw.sink = dump_sink;
+    song_stream();
+    for (i = 0; i < want; i += 7u) {
+        uint32_t n = want - i < 7u ? want - i : 7u, j, top = 0;
+        for (j = 0; j < n; j++) {
+            top |= (uint32_t)(dump_win[i + j] >> 7) << j;
+            ui.sx_sum += dump_win[i + j];
+        }
+        dump_push((uint8_t)top);
+        for (j = 0; j < n; j++)
+            dump_push(dump_win[i + j] & 0x7Fu);
+    }
+    ui.sx_done += want;
+    ui.sx_pct = (uint8_t)(ui.sx_done * 100u / (ui.sx_total ? ui.sx_total : 1u));
+}
+
 static void combo(uint32_t b)                    /* HOME held + b */
 {
     int p = cur_pl();
     ui.combo_used = 1;
+    if (ui.songs && b != B_ARP && b != B_LFO)
+        return;                                  /* (the loader is up: its own buttons only) */
     if (b == B_LFO) {                            /* the metronome, from any view */
         set.metro = !set.metro;
         dirty |= DIRTY_SET;
@@ -2958,21 +3404,11 @@ static void combo(uint32_t b)                    /* HOME held + b */
             ui.take_pl[l] = -1;
         set_view(V_ARR);
         sparkle("SONG CLEARED");
-    } else if (b == B_ARP) {                     /* the demo song, in place of this one (asked first) */
-        if (!ui.demo_armed || fm1_ms - ui.demo_t >= 3000u) {
-            ui.demo_armed = 1;
-            ui.demo_t = fm1_ms;
-            popup("LOAD THE DEMO SONG?", "HOME+ARP AGAIN");
-            ui.pop_until = fm1_ms + 3000u;
-            return;
-        }
-        ui.demo_armed = 0;
-        sq.stop_req = 1;
-        demo_song();
-        ui.a0t = 0;
-        ui.avis16 = ARR_VIS16[set.zoom % NZA];
-        set_view(V_ARR);
-        sparkle("DEMO LOADED: PLAY!");
+    } else if (b == B_ARP) {                     /* the song loader (the demo is its first row) */
+        if (ui.songs)
+            songs_close();
+        else
+            songs_open();
     } else if (b == B_SAVE) {
         if (p < 0) {
             toast("NO CLIP HERE TO DELETE");
@@ -2999,6 +3435,7 @@ static void buttons(void)
     ui.last_buttons = now;
     if (pressed && ui.splash) {                  /* any press ends the splash */
         ui.splash = 0;
+        sq.sfx_req = 0;
         app_redraw = 1;
     }
     /* GLO: held = Global, a tap = the Mixer */
@@ -3031,7 +3468,9 @@ static void buttons(void)
         if (ui.help) {
             ui.help = 0;
             app_redraw = 1;
-        } else if (!ui.combo_used && ui.view != V_ARR)
+        } else if (!ui.combo_used && ui.songs)
+            songs_close();
+        else if (!ui.combo_used && ui.view != V_ARR)
             set_view(V_ARR);
     }
     for (b = 0; b < NB; b++) {
@@ -3045,6 +3484,10 @@ static void buttons(void)
                 app_redraw = 1;
             }
             combo(b);
+            continue;
+        }
+        if (ui.songs && b != B_PLAY) {           /* the loader's buttons (PLAY still plays) */
+            songs_button(b);
             continue;
         }
         switch (b) {
@@ -3098,7 +3541,16 @@ static void buttons(void)
                 ui.save_armed = 0;
                 if (model_save())
                     toast("SAVE FAILED");
-                else
+                else if (set.song) {             /* a library song: its copy there too */
+                    char t[40];
+                    int r = lib_store(set.song);
+                    if (r == 0 && model_save() == 0) {   /* (lib_store may have touched the settings) */
+                        song_name(t, set.song);
+                        cat(t, " SAVED", sizeof t);
+                        sparkle(t);
+                    } else
+                        toast(r == -1 ? "SAVED. NO SPACE FOR ITS SONG COPY" : "SAVED. SONG COPY FAILED");
+                } else
                     sparkle("SAVED");
             } else {
                 ui.save_armed = 1;
@@ -3124,7 +3576,7 @@ static void buttons(void)
 static void keys(void)
 {
     uint32_t now = fm1_in.notes, pressed = now & ~ui.last_notes, k;
-    int entry = ui.view == V_CLIP && !ui.global && !sq.playing;   /* stopped in the Clip view: step record */
+    int entry = ui.view == V_CLIP && !ui.global && !ui.songs && !sq.playing;   /* stopped in the Clip view: step record */
     ui.last_notes = now;
     if (pressed && ui.splash) {
         ui.splash = 0;
@@ -3172,7 +3624,7 @@ static void leds(void)
     LED(B_OCTUP, set.oct > 3u);
     LED(B_FX, ui.view == V_FX);
     LED(B_SCL, ui.view == V_SCL || set.scale != SC_CHROM);
-    LED(B_ARP, ui.view == V_ARP || (set.lane != L_DRUMS && set.arp[set.lane][ARP_ON]));
+    LED(B_ARP, ui.songs || ui.view == V_ARP || (set.lane != L_DRUMS && set.arp[set.lane][ARP_ON]));
 #undef LED
     for (k = 0; k < NKEYS; k++) {
         int on = (int)(fm1_in.notes >> k & 1u);
@@ -3263,6 +3715,7 @@ static void app_frame(void)
     master_poll(0);
     batt_poll();
     clock_follow();
+    dump_frame();
     key_map_build();                             /* the octave or the scale may have moved */
     sq.lane = set.lane;
     sq.keys_play = 1;
@@ -3274,12 +3727,14 @@ static void app_frame(void)
         if (t < SPLASH_MS) {
             if (splash_shot(t) + 1u != ui.splash_f || app_redraw) {
                 ui.splash_f = splash_shot(t) + 1u;
+                splash_sfx(splash_shot(t));
                 app_redraw = 0;
                 draw_splash();
             }
             return;
         }
         ui.splash = 0;
+        sq.sfx_req = 0;                          /* (a hit the ISR has not taken yet is not played after it) */
         app_redraw = 1;
     }
     if (app_redraw)                              /* the platform drew with its own palette: ours again */

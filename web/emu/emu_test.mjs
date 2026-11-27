@@ -29,6 +29,8 @@ render(20);
 const fb = screen(), bg = fb[0];
 ok(fb.some((c) => c !== bg), "boot: the screen drawn");
 ok(ex.web_sample_rate() === 44100, "sample rate 44100");
+ok(render(50) > 0, "the opening has sound");
+render(1800);                                // the rest of the opening (3.4 s) and its last hits ringing out
 ok(render(50) === 0, "silent with nothing held");
 
 ex.web_keys(1);

@@ -8,7 +8,7 @@
 </p>
 
 <p align="center">
-  <img alt="version 0.1" src="https://img.shields.io/badge/version-0.1-e2262e?style=flat-square">
+  <img alt="version 0.2" src="https://img.shields.io/badge/version-0.2-e2262e?style=flat-square">
   <img alt="status: early beta" src="https://img.shields.io/badge/status-early%20beta-e8ba4a?style=flat-square">
   <img alt="licence GPL-3.0" src="https://img.shields.io/badge/licence-GPL--3.0-125c3e?style=flat-square">
   <img alt="for the M-VAVE FM-1" src="https://img.shields.io/badge/for-M--VAVE%20FM--1-e8ba4a?style=flat-square">
@@ -16,13 +16,13 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/alex32125/cardbox/releases/download/v0.1/cardbox_v0.1.fwsc"><img alt="Download the firmware, v0.1 beta" src="https://img.shields.io/badge/download%20firmware-v0.1%20beta-e2262e?style=for-the-badge"></a>
-  <a href="https://github.com/alex32125/cardbox/releases/tag/v0.1"><img alt="Release notes for v0.1" src="https://img.shields.io/badge/release%20notes-v0.1-125c3e?style=for-the-badge"></a><br>
-  <sub>⬇️ <a href="https://github.com/alex32125/cardbox/releases/download/v0.1/cardbox_v0.1.fwsc"><code>cardbox_v0.1.fwsc</code></a> · 596 KB · early beta</sub>
+  <a href="https://github.com/alex32125/cardbox/releases/download/v0.2/cardbox_v0.2.fwsc"><img alt="Download the firmware, v0.2 beta" src="https://img.shields.io/badge/download%20firmware-v0.2%20beta-e2262e?style=for-the-badge"></a>
+  <a href="https://github.com/alex32125/cardbox/releases/tag/v0.2"><img alt="Release notes for v0.2" src="https://img.shields.io/badge/release%20notes-v0.2-125c3e?style=for-the-badge"></a><br>
+  <sub>⬇️ <a href="https://github.com/alex32125/cardbox/releases/download/v0.2/cardbox_v0.2.fwsc"><code>cardbox_v0.2.fwsc</code></a> · 596 KB · early beta</sub>
 </p>
 
 > [!WARNING]
-> **Version 0.1: early beta.** Cardbox is young. Expect rough edges and changes between versions, and back up
+> **Version 0.2: early beta.** Cardbox is young. Expect rough edges and changes between versions, and back up
 > anything you care about. Read [Safety](#%EF%B8%8F-safety) before you install it on your FM-1: the unit has one
 > firmware bank and no recovery button. Found a bug? [Open an issue](https://github.com/alex32125/cardbox/issues). 🙏
 
@@ -67,6 +67,18 @@ when you get home you rebuild the whole thing in your DAW. Cardbox skips all tha
 So you can **sketch a whole song on the couch**, plug in, press play, and it's in your DAW as five clean MIDI
 tracks, in time. 🎉
 
+## 🆕 New in 0.2
+
+- **SONGS (HOME+ARP):** a song loader. Keep up to **17 songs** in the unit's flash, load, store over, store as new
+  and delete them, with a **space meter** (17 blocks: what's used, what's free, what this song needs). The demo song
+  is its first row.
+- **Time signatures:** Global's new **TIME SIG** row: 4/4, 3/4, 2/4, 5/4, 6/8 and 12/8, per song. The metronome,
+  count-in, beat lines and bar.beat follow it.
+- **Send to OpenMelodies SongMaker:** in SONGS, **SEQ** sends the song over USB; in
+  [SongMaker](https://openmelodies.ca/songmaker), **File > Import from Cardbox** receives it (or opens a `.syx`) with
+  drums, the four synths, tempo, meter, levels and pans. The browser emulator offers the same dump as a download.
+- **The opening has sound:** drum hits on the deal, the turn, the shot and the title.
+
 ## 🎛️ What's inside
 
 <p align="center"><img src="docs/images/strip_play.png" alt="Arrangement, note cards, piano roll, drum editor" width="100%"></p>
@@ -90,7 +102,7 @@ keys); a piano roll; a drum grid; quantize, swing (50–75 %), count-in and a me
 **Mix and effects:**
 - **Mixer:** level, pan, mute and solo per lane.
 - **Delay:** a tempo-synced ping-pong delay.
-- **Reverb (new!):** a send per lane and a shared room with SIZE, DAMP and WIDTH.
+- **Reverb:** a send per lane and a shared room with SIZE, DAMP and WIDTH.
 - **Per-lane effects:** drive, crush and lo-fi.
 - **Arpeggiator:** 5 modes, rates from 1/4 to 1/32 with triplets, latch.
 - **Scale lock:** SNAP or FOLD, so every key plays in key.
@@ -119,23 +131,25 @@ sh web/emu/build.sh && python3 -m http.server -d build/emu 8000   # then open ht
 
 **2. On your FM-1 (early beta):** read [Safety](#%EF%B8%8F-safety) first, then:
 
-1. **Download** [`cardbox_v0.1.fwsc`](https://github.com/alex32125/cardbox/releases/download/v0.1/cardbox_v0.1.fwsc)
-   from the [v0.1 release](https://github.com/alex32125/cardbox/releases/tag/v0.1). Its SHA-256 is in
+1. **Download** [`cardbox_v0.2.fwsc`](https://github.com/alex32125/cardbox/releases/download/v0.2/cardbox_v0.2.fwsc)
+   from the [v0.2 release](https://github.com/alex32125/cardbox/releases/tag/v0.2). Its SHA-256 is in
    `SHA256SUMS.txt` next to it.
 2. **Install** it over USB (needs `pip3 install mido python-rtmidi`):
 
    ```sh
-   python3 tools/fm1_install.py cardbox_v0.1.fwsc
+   python3 tools/fm1_install.py cardbox_v0.2.fwsc
    ```
 
-3. The opening shows **v0.1** when it starts. That's Cardbox! 🃏
+3. The opening shows **v0.2** when it starts. That's Cardbox! 🃏
 
-Prefer to build it yourself? `./build.sh --release 0.1` makes the same package (see [Build from source](#%EF%B8%8F-build-from-source)).
+Prefer to build it yourself? `./build.sh --release 0.2` makes the same package (see [Build from source](#%EF%B8%8F-build-from-source)).
 
 Changed your mind? `python3 tools/fm1_install.py --stock` puts M-VAVE's official firmware back.
 
-**First steps on the unit:** hold **HOME** in any view for its help card. Press **HOME+ARP** twice to load the demo
-song, then **PLAY**. 🎶
+**First steps on the unit:** hold **HOME** in any view for its help card. Press **HOME+ARP** for the **SONGS** view,
+then **EDIT** twice on DEMO SONG to load it, then **PLAY**. 🎶 The SONGS view keeps up to 17 songs in the unit's
+flash (a meter shows the space left), and **SEQ** there sends the song to
+[OpenMelodies SongMaker](https://openmelodies.ca/songmaker) over USB (File > Import from Cardbox).
 
 ## 🛠️ Build from source
 

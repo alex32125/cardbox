@@ -748,6 +748,7 @@ static void rec_length(void)
 /* the last of SPEC's SOON: the metronome from anywhere, POLY and the shared voices, undo of the last take, the
  * count-in, MIDI clock in */
 static void combo_press(uint32_t b);
+static void load_demo(void);
 static uint32_t voices_on(uint32_t l)            /* lane l's voices sounding (not releasing) */
 {
     uint32_t s, n = 0;
@@ -775,8 +776,7 @@ static void finish_features(void)
     check("HOME+LFO again: back", set.metro == n);
 
     /* a new song: HOME+EDIT twice (the sounds, tempo and settings stay) */
-    combo_press(B_ARP);
-    combo_press(B_ARP);                          /* the demo: a song to clear */
+    load_demo();                                 /* the demo: a song to clear */
     for (n = 0, i = 0; i < NCLIPS; i++)
         n += clips[i].used;
     {
@@ -1736,6 +1736,274 @@ static void arp_test(void)
     press(B_ARP);
 }
 
+/* ------------------------------------------------------------- songs --- */
+/* the song loader (HOME+ARP), the library in flash, the time signature, the SysEx dump, the opening's sounds */
+static void load_demo(void)                      /* the loader's first row, EDIT twice */
+{
+    if (!ui.songs)
+        combo_press(B_ARP);
+    ui.ssel = 0;
+    host_frame();
+    press(B_EDIT);
+    press(B_EDIT);
+}
+
+static uint32_t song_events(void)                /* every live event in the song, a cheap fingerprint */
+{
+    uint32_t c, i, h = 0;
+    for (c = 0; c < NCLIPS; c++)
+        if (clips[c].used)
+            for (i = 0; i < clips[c].n; i++)
+                if (clips[c].ev[i].vel)
+                    h = h * 31u + clips[c].ev[i].tick * 7u + clips[c].ev[i].key + clips[c].lane * 1000u;
+    return h;
+}
+
+static void songs_test(void)
+{
+    uint32_t h_demo, i, n, pk, got, len, sum, top, j;
+    static uint8_t raw[NLIB * LIB_DATA];
+    static uint8_t msg[90000];
+    int r;
+    fresh();
+
+    /* the loader */
+    combo_press(B_ARP);
+    check("HOME+ARP: the song loader, titled SONGS, the ARP LED lit",
+          ui.songs && str_eq(head_title(), "SONGS") && host_led[panel.btn[B_ARP]]);
+    check("songs: an empty library, all 17 blocks free, rows DEMO and NEW",
+          lib_free() == 17u && srow_n() == 2u && srow_song(0) == -1 && srow_song(1) == 0);
+    host_png("build/shots/songs_empty.png");
+    press(B_EDIT);
+    check("songs: EDIT on the demo asks first (red tape), nothing loaded", pop_tape() && pl_at(1, 0) < 0);
+    press(B_EDIT);
+    check("songs: EDIT again loads the demo, the loader closes, the Arrangement",
+          !ui.songs && ui.view == V_ARR && set.bpm == 112u && pl_at(1, 0) >= 0 && set.song == 0u);
+    h_demo = song_events();
+
+    /* store it as a new song */
+    combo_press(B_ARP);
+    ui.ssel = 1;                                 /* NEW */
+    host_frame();
+    press(B_SAVE);
+    check("songs: SAVE on NEW stores the song in memory as SONG 01, in one block",
+          lib[1].parts == 1u && lib_free() == 16u && set.song == 1u && ui.ssel == srow_of(1));
+    check("songs: SONG 01 listed with its bars, tempo and meter",
+          lib[1].bars == 8u && lib[1].bpm == 112u && lib[1].meter == MT_44 && srow_n() == 3u);
+    lint("songs, one stored", "build/shots/songs.png");
+
+    /* a second, in 3/4 at 90 */
+    press(B_ARP);
+    check("songs: ARP closes the loader", !ui.songs);
+    set.bpm = 90;
+    set.meter = MT_34;
+    meter_now();
+    clips[arr.pl[1][pl_at(1, 0)].clip - 1u].ev[0].key = 50;   /* a different song */
+    combo_press(B_ARP);
+    ui.ssel = (uint8_t)(srow_n() - 1u);          /* NEW */
+    host_frame();
+    press(B_SAVE);
+    check("songs: a second song, SONG 02, 3/4 at 90", lib[2].parts && lib[2].meter == MT_34 && lib[2].bpm == 90u &&
+                                                          set.song == 2u && lib_free() == 15u);
+    /* load SONG 01 back */
+    ui.ssel = (uint8_t)srow_of(1);
+    host_frame();
+    press(B_EDIT);
+    press(B_EDIT);
+    check("songs: SONG 01 loaded back exactly (its events, 112 BPM, 4/4, the bar 384 ticks)",
+          song_events() == h_demo && set.bpm == 112u && set.meter == MT_44 && TPB == 384u && set.song == 1u &&
+              !ui.songs);
+    combo_press(B_ARP);
+    ui.ssel = (uint8_t)srow_of(2);
+    host_frame();
+    press(B_EDIT);
+    press(B_EDIT);
+    check("songs: SONG 02 loaded (3/4: a bar of 288 ticks, its changed note)",
+          set.meter == MT_34 && TPB == 288u && song_events() != h_demo && set.bpm == 90u);
+
+    /* across a power cycle: the library stays, the working song too */
+    press(B_SAVE);
+    press(B_SAVE);
+    check("SAVE on a library song: the working song and SONG 02's copy, a stamp says so",
+          dirty == 0u && str_eq(ui.pop_t, "SONG 02 SAVED"));
+    host_boot();
+    frames(230);
+    check("power cycle: the working song is SONG 02 in 3/4, the library has both",
+          set.song == 2u && set.meter == MT_34 && TPB == 288u && (lib_scan(), lib[1].parts && lib[2].parts));
+
+    /* overwrite asks, delete asks */
+    combo_press(B_ARP);
+    ui.ssel = (uint8_t)srow_of(1);
+    host_frame();
+    press(B_SAVE);
+    check("songs: SAVE on SONG 01 asks first", pop_tape() && lib[1].bpm == 112u);
+    press(B_SAVE);
+    check("songs: SAVE again stores over it (the song in memory, now SONG 01)",
+          lib[1].bpm == 90u && lib[1].meter == MT_34 && set.song == 1u && lib_free() == 15u);
+    ui.ssel = (uint8_t)srow_of(2);
+    host_frame();
+    press(B_REC);
+    check("songs: REC asks before deleting", pop_tape() && lib[2].parts);
+    press(B_REC);
+    check("songs: REC again deletes SONG 02, its block free", !lib[2].parts && lib_free() == 16u && srow_n() == 3u);
+
+    /* a big song takes several blocks; the space runs out */
+    press(B_ARP);
+    song_clear();                                /* 4/4, 64 clips of 8 bars, every one full: 16 a synth lane */
+    set.meter = MT_44;
+    meter_now();
+    for (i = 0; i < NCLIPS; i++) {
+        int c = clip_new(1 + i % 4u, 8);
+        uint32_t e;
+        for (e = 0; e < CLIPEV; e++)
+            clip_add((uint32_t)c, e * 24u, 40 + e % 40u, 100, 12);
+        pl_new(1 + i % 4u, (uint32_t)c, (i / 4u) * 8u, 8);
+    }
+    combo_press(B_ARP);
+    check("songs: a full song (64 clips of 126 notes) needs all 17 blocks", ui.s_need == 17u);
+    ui.ssel = (uint8_t)(srow_n() - 1u);          /* NEW */
+    host_frame();
+    press(B_SAVE);
+    check("songs: with SONG 01 there (16 free): NOT ENOUGH SPACE, nothing written",
+          str_eq(ui.pop_t, "NOT ENOUGH SPACE") && lib_free() == 16u && lib[1].parts == 1u && !lib[2].parts);
+    ui.ssel = (uint8_t)srow_of(1);
+    host_frame();
+    press(B_REC);
+    press(B_REC);
+    ui.ssel = (uint8_t)(srow_n() - 1u);
+    host_frame();
+    press(B_SAVE);
+    check("songs: SONG 01 deleted, the full song fits: SONG 01 in 17 blocks, none free",
+          lib[1].parts == 17u && lib_free() == 0u);
+    check("songs: no NEW row while no block is free", srow_n() == 2u);
+    lint("songs, the library full", "build/shots/songs_full.png");
+    lib_load(1);
+    for (i = 0, j = 0, n = 0; i < NCLIPS; i++) {
+        n += clips[i].used;
+        j += clips[i].used && clips[i].n == CLIPEV;
+    }
+    check("songs: the 17-block song loads back whole (64 clips, each full)", n == 64u && j == 64u);
+    lib_delete(1);
+    load_demo();
+    check("songs: deleted, all 17 free again; the demo stored as SONG 01 takes 1",
+          lib_free() == 17u && lib_store(1) == 0 && lib[1].parts == 1u);
+
+    /* a save cut off: blocks of a newer, unfinished save do not hide the last whole one */
+    {
+        lib_head_t hd;
+        memset(&hd, 0, sizeof hd);
+        hd.magic = LIB_MAGIC;
+        hd.song = 1;
+        hd.part = 0;
+        hd.nparts = 2;
+        hd.gen = (uint16_t)(lib[1].gen + 1u);
+        store_save(SLOT_LIB0 + 0u + (lib[1].slots & 1u ? 1u : 0u), APP_ID, &hd, LIB_HEAD);
+        lib_scan();
+        check("songs: half a newer save of SONG 01 left by a power loss: the whole older one still loads",
+              lib[1].parts == 1u && lib_load(1) == 0 && set.bpm == 112u);
+    }
+
+    /* the time signature */
+    fresh();
+    host_press(B_GLO, 1);
+    frames(30);
+    host_turn(EN_SELECT, 1);
+    host_frame();
+    check("Global: the second row is TIME SIG, 4/4", ui.gsel == 1u && str_eq(GROW_NAME[1], "TIME SIG"));
+    host_turn(EN_K1, 1);
+    host_frame();
+    check("Global: KNOB turns it to 3/4, a bar 288 ticks", set.meter == MT_34 && TPB == 288u && TPBEAT == 96u);
+    host_turn(EN_K1, 3);
+    host_frame();
+    host_frame();
+    host_frame();
+    check("Global: 6/8: a bar of 288 ticks in eighths (48)", set.meter == MT_68 && TPB == 288u && TPBEAT == 48u);
+    host_turn(EN_SELECT, 8);
+    host_frame();
+    check("Global: nine rows, the list scrolls to the last (KEY VELO)", ui.gsel == 8u && global_top() == 1u);
+    lint("Global, scrolled", "build/shots/global_scrolled.png");
+    host_press(B_GLO, 0);
+    host_frame();
+    set.metro = 1;
+    set.meter = MT_34;
+    meter_now();
+    set.bpm = 120;
+    sq.start_tick = 0;
+    sq.play_req = 1;
+    for (n = 0, i = 0; i < 3u * FS / 2u / CTL; i++) {   /* 1.5 s: three beats a bar */
+        app_audio(buf, CTL);
+        n += sq.pos % TPB == 0u && sq.acc < (uint32_t)set.bpm * TPQ * CTL;
+    }
+    check("3/4 playing: the playhead past bar 1 at 1.5 s (a bar is 1.5 s at 120)", sq.pos >= 288u && sq.pos < 300u);
+    set.meter = MT_44;                           /* while playing: the playhead keeps its place in the bar */
+    app_audio(buf, CTL);
+    check("time signature changed while playing: the playhead in the same bar, the bar 384",
+          TPB == 384u && sq.pos / 384u == 1u && sq.pos % 384u < 20u);
+    sq.stop_req = 1;
+    app_audio(buf, CTL);
+
+    /* the SysEx dump */
+    load_demo();
+    while (host_midi_out(&pk))
+        ;
+    combo_press(B_ARP);
+    press(B_SEQ);
+    check("songs: SEQ starts sending the song in memory", ui.sx_on);
+    for (got = 0, i = 0; i < 4000u && (ui.sx_on || dumpq_r != dumpq_w); i++) {
+        host_frame();
+        render(704);
+        while (host_midi_out(&pk) && got < sizeof msg - 3u) {
+            uint32_t cin = pk & 15u, k = cin == 4u || cin == 7u ? 3u : cin == 6u ? 2u : cin == 5u ? 1u : 0u;
+            for (j = 0; j < k; j++)
+                msg[got++] = (uint8_t)(pk >> (8u + 8u * j));
+        }
+    }
+    check("songs: the dump is one SysEx message: F0 7D 'CBX' 1 ... F7",
+          got > 16u && msg[0] == 0xF0u && msg[1] == 0x7Du && msg[2] == 'C' && msg[5] == 1u && msg[got - 1u] == 0xF7u);
+    {                                            /* the demo song as a .syx (SongMaker's importer reads it) */
+        FILE *f = fopen("build/shots/demo_song.syx", "wb");
+        if (f) {
+            fwrite(msg, 1, got, f);
+            fclose(f);
+        }
+    }
+    len = msg[6] | (uint32_t)msg[7] << 7 | (uint32_t)msg[8] << 14;
+    for (i = 9, n = 0, sum = 0; i + 2u < got && n < len;) {   /* unpack */
+        top = msg[i++];
+        for (j = 0; j < 7u && n < len; j++, n++) {
+            raw[n] = (uint8_t)(msg[i++] | ((top >> j & 1u) << 7));
+            sum += raw[n];
+        }
+    }
+    memset(&lw, 0, sizeof lw);
+    lw.count = 1;
+    song_stream();
+    check("songs: its data is the song stream, the length and the sum right",
+          n == len && len == lw.size && (sum & 0x7Fu) == msg[got - 2u] && i == got - 2u);
+    check("songs: the stream starts with the settings (its length, 112 BPM at byte 6)",
+          raw[0] == sizeof set && raw[2 + offsetof(set_t, bpm)] == 112u);
+    r = ui.sx_on;
+    check("songs: the send ends with a stamp, the loader still up", !r && ui.songs && str_eq(ui.pop_t, "SONG SENT"));
+
+    /* the opening's sounds */
+    host_nor_erase();
+    memset((void *)fm1_in.enc_steps, 0, sizeof fm1_in.enc_steps);
+    fm1_in.notes = fm1_in.buttons = 0;
+    host_boot();
+    for (n = 0, i = 0; i < 230u; i++) {
+        uint8_t m;
+        host_frame();
+        m = sq.sfx_req;
+        render(704);
+        if (m)
+            n++;
+    }
+    check("the opening makes its sounds (a hit on the deal, the turn, the shot, the title: 11)", n == 11u);
+    render(FS / 2u);
+    render(FS);
+    check("the opening's sounds ring out to silence", peak(buf, FS) == 0);
+}
+
 /* ------------------------------------------------------------------ demo --- */
 /* a short song in every lane, then each screen of it, for docs/screenshots/ (the README's gallery) */
 static void demo_shot(const char *name)
@@ -1762,16 +2030,14 @@ static void demo(void)
     host_png("docs/screenshots/02_opening.png");
     frames(80);
 
-    /* the demo song, as HOME+ARP twice loads it */
+    /* the demo song, from the song loader (HOME+ARP, its first row, EDIT twice) */
     press(B_HOME);                               /* (a tap: the Arrangement) */
-    host_press(B_HOME, 1);
-    host_frame();
-    press(B_ARP);
-    check("HOME+ARP: asks first", str_eq(ui.pop_t, "LOAD THE DEMO SONG?") && pl_at(1, 0) < 0);
-    press(B_ARP);
-    host_press(B_HOME, 0);
-    host_frame();
-    check("HOME+ARP again: the demo song (112 BPM, five lanes, SYN 2's arp on), to SAVE",
+    combo_press(B_ARP);
+    demo_shot("00_songs");
+    press(B_EDIT);
+    check("songs, the demo: asks first", str_eq(ui.pop_t, "LOAD THE DEMO SONG?") && pl_at(1, 0) < 0);
+    press(B_EDIT);
+    check("songs, EDIT again: the demo song (112 BPM, five lanes, SYN 2's arp on), to SAVE",
           set.bpm == 112u && pl_at(0, 0) >= 0 && pl_at(1, 0) >= 0 && pl_at(2, 4) >= 0 && pl_at(3, 0) >= 0 &&
               pl_at(4, 2) >= 0 && set.arp[2][ARP_ON] && dirty && ui.view == V_ARR);
     /* the Arrangement: 8 bars across, playing, the playhead on the ruler */
@@ -1899,6 +2165,7 @@ static void demo(void)
 
 int main(void)
 {
+    setvbuf(stdout, NULL, _IOLBF, 0);            /* (a crash keeps the lines before it) */
     if (system("mkdir -p build/shots"))
         return 1;
     screens();
@@ -1915,6 +2182,7 @@ int main(void)
     snd_migration();
     presets();
     persistence();
+    songs_test();
     demo();
     puts(failed ? "APP TEST FAILED" : "app test passed");
     return failed ? 1 : 0;

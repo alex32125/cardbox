@@ -1,4 +1,4 @@
-# CARDBOX — specification (v0.1)
+# CARDBOX — specification (v0.2)
 
 (Named DREAMBOX until 2026-11-18. The source files keep their `dbx_` prefix and the store keeps its app ID, so
 projects saved under the old name load.)
@@ -24,7 +24,10 @@ every lane can also send its notes out over USB-MIDI.
 - **The opening (3.4 s, any key skips it):** a heist in six shots: a card dealt face down; turned over, the
   jack of spades, a spy in a fedora; a hard cut to him aiming the pistol at you; the muzzle flash; the card bursting
   into red in three steps; CARDBOX on red with the shot through its corner, "CLIP GROOVEBOX", the five suits and the
-  version. The pictures are drawn at build time (`tools/gen_heist_art.py`).
+  version. The pictures are drawn at build time (`tools/gen_heist_art.py`). It has sound: the drum voices of the kit in memory on its shots (a soft hat
+  as the card is dealt, a rim as it turns, a low tom on the close-up, kick, snare and clap for the shot, the hats and
+  toms as it bursts, kick and open hat under the title, a rim for the subtitle), through the MASTER pot; nothing
+  goes out over MIDI and a skipped opening stops them.
 - **The look (the heist deck, Design canvas "Cardbox Heist UI"):** a high-stakes card table lit for a robbery. Ink
   black, poker felt green, off-white "bone" type and card faces, one gunshot red (REC, the playhead, warnings, the
   opening) and gold for the cursor and what is on. Titles and values in Bebas Neue, labels in Inter Tight. The lanes
@@ -125,7 +128,12 @@ every lane can also send its notes out over USB-MIDI.
 
 ## Timing and sequencing
 
-- Tempo 40..240 BPM, swing 50..75 % on 1/16, 4/4 only.
+- Tempo 40..240 BPM, swing 50..75 % on 1/16.
+- **Time signature (Global: TIME SIG, per song):** 4/4, 3/4, 2/4, 5/4, 6/8, 12/8 (meters of whole quarters, so a
+  song exports to a DAW's grid exactly). A bar is 192..576 ticks; the beat is a quarter, or an eighth in x/8: the
+  metronome, the count-in, the beat lines and bar.beat follow it. Clips keep their bars; changing the meter while
+  playing keeps the playhead's place in its bar. Stored in the settings' reserved byte (`meter`, 0 = 4/4, so older
+  records load as 4/4).
 - The clock counts samples in the audio ISR (sample-accurate); 96 ticks per quarter note.
 - Recording: REC + PLAY (optional 1-bar count-in, metronome; HOME+LFO turns the metronome on or off anywhere; REC
   tapped twice undoes the last take). Hits are quantized as set and written into the clip at
@@ -139,8 +147,31 @@ every lane can also send its notes out over USB-MIDI.
 - **New song (HOME+EDIT, twice within 3 s; the first press asks, as red tape):** every clip and placement goes, the
   loop returns to bars 1..4 and the cursor to bar 1; the sounds, mixer, tempo and Global's settings stay. Nothing is
   stored until SAVE, so a song cleared by mistake is still in flash until then (power off without saving).
-- **Demo song (HOME+ARP, twice within 3 s; the first press asks):** replaces the song in memory with a built-in
-  one, 8 bars at 112 BPM looped: a drum beat, an FM BASS line (SYN 1), an arpeggiated SUPERSAW lead from bar 5
+- **SONGS (HOME+ARP; ARP, HOME or HOME+ARP close it):** the song loader. Rows: DEMO SONG (built in), each song
+  in the library (SONG 01..17 with its bars, tempo and meter; the one in memory marked gold) and NEW SONG while a
+  number and a block are free; SELECT, ALGO or KNOB 1 picks one. EDIT loads it in place of the song in memory
+  (asks first: EDIT again; on NEW SONG it starts an empty one), SAVE stores the song in memory there (on NEW SONG
+  as the lowest free number; over a song it asks first), REC deletes it (asks first), SEQ sends the song in memory
+  over USB (below). Under the rows, the space: a chip a block of flash (17), gold where songs are, bright for the
+  selected one; "n OF 17 BLOCKS FREE" and the blocks the song in memory needs. PLAY still plays.
+- **The library:** store slots 19..35, 17 blocks of 4 KB. A song is its stream (below) cut into blocks of 4060
+  bytes, each with a 16-byte head (magic "CBX1", the song's number, the part and how many, the save it belongs to,
+  bars, tempo, meter); a short song takes one block, the largest possible all 17. A song is the newest save whose
+  parts are all there; a save takes free blocks first, so one cut off by a power loss leaves the one before. The
+  song in memory keeps its own records (slots 0..18) and loads at power-on as before; the settings' `song` byte
+  (the old reserved `_r1`) says which library song it is, and SAVE then updates that copy too ("SONG 03 SAVED").
+- **The song stream (version 1, little-endian; the library's format and the SysEx dump's):** u16 n + n bytes of
+  the settings record; u16 n + n bytes of the sounds record; u16 placements, each lane, clip, start bar, bars; u8
+  clips, each index, lane, bars, n, then n events of 8 bytes (tick u16, key, velocity, length u16, 0 u16). A
+  reader takes what it knows of each record and skips the rest (append-only, as the records).
+- **SEND (SEQ in SONGS):** the song in memory as one SysEx message to the USB host: `F0 7D 'C' 'B' 'X' 01`, the
+  stream's length in three 7-bit bytes (low first), the stream packed 7-in-8 (a byte of the top bits, bit i for
+  the i-th, then the low 7 bits of up to seven bytes), the sum of the stream's bytes & 0x7F, `F7`. The audio ISR
+  sends it, at most 8 packets a block while the USB ring has room; the transport stops and no notes go out while
+  it runs; 2 s without progress (no host) stops it. OpenMelodies SongMaker imports it (File > Import from
+  Cardbox: over Web MIDI, or a .syx file; the browser emulator offers the dump as a .syx download).
+- **Demo song (SONGS, its first row, EDIT twice; the first press asks):** replaces the song in memory with a
+  built-in one, 8 bars at 112 BPM looped: a drum beat, an FM BASS line (SYN 1), an arpeggiated SUPERSAW lead from bar 5
   (SYN 2, UP+DOWN over two octaves), PAD chords (SYN 3), an E.PIANO tune on bars 3..6 (SYN 4). The MIDI channels,
   clock, notes-out, key velocity and count-in are kept; SAVE stores it like any song.
 - **Arpeggiator (ARP button: the ARP view; per synth lane, ALGO picks the lane):** page 1 ARP (on/off), MODE (UP,
@@ -153,7 +184,7 @@ every lane can also send its notes out over USB-MIDI.
 
 ## What is stored (flash store: 36 records of 4 KB)
 
-One project:
+The song library: slots 19..35 (above, "The library"). The song in memory:
 - settings (tempo, swing, quantize, metronome, clock source, MIDI channels, mixer, FX, scale, arp, reverb): 1
   record; the reverb's fields (`rev`, `rsend`) are appended at its end, so an older, shorter record loads with
   the reverb at its defaults (every send 0)
@@ -211,6 +242,16 @@ Finished (2026-11-27), each covered by tests/app_test.c:
   on after its own sound, the tail ending in exact silence, the values across a power cycle, an older settings
   record loading with the reverb at its defaults, the FX help card's layout.
 
+Added (2026-11-27), each covered by tests/app_test.c (songs_test):
+- **SONGS and the library:** the loader (load, store, store as new, delete, each asking where it loses something),
+  the space meter, a song of every size up to 17 blocks, a song stored and loaded back exactly, the library across
+  a power cycle, SAVE updating a library song's copy, half a newer save left by a power loss.
+- **Time signature:** Global's TIME SIG row (the rows now scroll: nine), 3/4 and 6/8 bars, the playhead kept in its
+  bar when the meter changes while playing.
+- **SEND:** the dump checked byte for byte against the stream; written to build/shots/demo_song.syx, which
+  SongMaker's importer (js/io/cardbox-import.js) reads back to the same song.
+- **The opening's sounds:** eleven hits, ringing out to exact silence.
+
 ## Open questions
 
 - Undo depth (v1: the last take only).
@@ -221,7 +262,7 @@ Finished (2026-11-27), each covered by tests/app_test.c:
 ## Out of scope for v1
 
 Chorus, a session/launch view, song chains other than the
-arrangement, samples, multiple projects, time signatures other than 4/4, Bluetooth/WiFi.
+arrangement, samples, Bluetooth/WiFi. Loading a song sent from a computer (SysEx in is the update protocol's).
 
 ## Milestones
 

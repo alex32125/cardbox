@@ -5,7 +5,8 @@
  * edits here are ordered so a block that reads mid-edit sees the old or the new value, never a pointer out of range
  * (events are appended before the count moves, freed clips keep their events until reused).
  *
- * The song is an arrangement of NLANES lanes over MAXBARS bars of 4/4 at TPQ ticks per quarter. A lane holds
+ * The song is an arrangement of NLANES lanes over MAXBARS bars at TPQ ticks per quarter, in the song's time signature
+ * (set.meter: a bar is TPB ticks, its beat TPBEAT). A lane holds
  * placements (a clip at a start bar for a length in bars, the clip looping inside it); a clip is a 1..8 bar loop of
  * events. Several placements may share a clip (linked: editing it edits all). */
 
@@ -14,8 +15,20 @@
 #define NDRUM 8u
 #define NSYN 4u
 #define TPQ 96u                  /* ticks per quarter: MIDI clock (24 PPQN) x 4 */
-#define TPB (TPQ * 4u)           /* ticks per bar (4/4 only) */
 #define T16 (TPQ / 4u)           /* ticks per 16th */
+/* the time signature (Global: TIME SIG, set.meter, per song): the beats a bar and the beat's length. Only meters
+ * whose bar is a whole number of quarters, so a song exports to a DAW grid exactly (OpenMelodies counts quarters).
+ * A bar is TPB ticks (192 .. 576), a beat TPBEAT (a quarter, or an eighth in x/8). Set by the audio ISR when the
+ * song's meter changes (meter_take, dbx_seq.c: the playhead moves with it), and before the audio starts (meter_now);
+ * the main loop only reads them. The stored values are indexes: append only. */
+enum { MT_44, MT_34, MT_24, MT_54, MT_68, MT_128, NMETER };
+static const char *const METER_NAME[NMETER] = {"4/4", "3/4", "2/4", "5/4", "6/8", "12/8"};
+static const uint8_t METER_BEATS[NMETER] = {4, 3, 2, 5, 6, 12};
+static const uint8_t METER_UNIT[NMETER] = {96, 96, 96, 96, 48, 48};   /* ticks a beat */
+#define TPB_MAX 576u
+static volatile uint32_t tpb_now = 384u, tpbeat_now = 96u;
+#define TPB tpb_now              /* ticks per bar, in the song's meter */
+#define TPBEAT tpbeat_now        /* ticks per beat (the metronome, the beat lines, bar.beat) */
 #define MAXBARS 128u
 #define MAXCLIPBARS 8u
 #define CLIPEV 126u              /* events per clip: 4 clips fill one 4 KB record (4 x 1012 = 4048 <= 4076) */
@@ -253,13 +266,14 @@ typedef struct {
     uint8_t bpm, swing, quant, metro;           /* 40..240, 50..75 %, Q_*, 0/1 */
     uint8_t countin, clock, notes_out, key_vel; /* 0/1, CLK_*, 0/1, 1..127 */
     uint8_t lane, drum, oct, zoom;              /* selected lane / drum, octave 0..6 (3 = 0), zoom 0..24 */
-    uint8_t cursor, loop_a, loop_b, _r0;        /* cursor bar; loop bars [a, b), b <= a: no loop */
+    uint8_t cursor, loop_a, loop_b, meter;      /* cursor bar; loop bars [a, b), b <= a: no loop; MT_* (was 0) */
     uint8_t ch[NLANES];                         /* MIDI channel per lane, 0..15 */
     uint8_t lvl[NLANES], pan[NLANES], mute[NLANES], solo[NLANES];
     /* appended (a shorter, older record leaves these at their defaults) */
     uint8_t dly[4];                             /* the delay: DT_* time, feedback, tone, width (FXP_*) */
     uint8_t lfx[NLANES][4];                     /* per lane: delay send, drive, crush, lo-fi */
-    uint8_t root, scale, smode, _r1;            /* scale lock: root 0..11 (C..B), SC_*, SM_* */
+    uint8_t root, scale, smode, song;           /* scale lock: root 0..11 (C..B), SC_*, SM_*; the library's song
+                                                 * number this one is (1..NSONG, 0: none; was 0) */
     uint8_t arp[NLANES][8];                     /* per lane (synths): ARP_* (dbx_seq.c) */
     uint8_t rev[4];                             /* the reverb: size, damp, width, _ (FXPAR[9..11]) */
     uint8_t rsend[NLANES];                      /* per lane: reverb send */
@@ -378,12 +392,21 @@ static void set_check(void)                     /* every loaded value in range (
     set.root = clamp_u8(set.root, 0, 11, 0);
     set.scale = clamp_u8(set.scale, 0, NSC - 1u, SC_CHROM);
     set.smode = clamp_u8(set.smode, 0, NSM - 1u, SM_FOLD);
+    set.meter = clamp_u8(set.meter, 0, NMETER - 1u, MT_44);
+    set.song = clamp_u8(set.song, 0, 17, 0);
     for (l = 0; l < NLANES; l++)
         for (i = 0; i < NARP; i++)
             set.arp[l][i] = clamp_u8(set.arp[l][i], 0, ARPPAR[i].max, ARPPAR[i].def);
 }
 
 static int loop_on(void) { return set.loop_b > set.loop_a; }
+
+static void meter_now(void)                      /* the bar and beat for set.meter, before the audio runs */
+{
+    uint32_t m = set.meter < NMETER ? set.meter : 0u;
+    tpbeat_now = METER_UNIT[m];
+    tpb_now = (uint32_t)METER_BEATS[m] * METER_UNIT[m];
+}
 
 /* ------------------------------------------------------------ scale lock --- */
 static int in_scale(uint32_t note)
@@ -612,9 +635,9 @@ static void clip_check(clip_t *k)
     }
     for (i = 0; i < k->n; i++) {
         ev_t *e = &k->ev[i];
-        if (e->tick >= bars * TPB || e->vel > 127u || (k->lane == L_DRUMS ? e->key >= NDRUM : e->key > 127u))
+        if (e->tick >= bars * TPB_MAX || e->vel > 127u || (k->lane == L_DRUMS ? e->key >= NDRUM : e->key > 127u))
             e->vel = 0;                          /* dropped at the next compaction */
-        if (k->lane != L_DRUMS && (e->len < 1u || e->len > bars * TPB))
+        if (k->lane != L_DRUMS && (e->len < 1u || e->len > bars * TPB_MAX))
             e->len = T16;
     }
     k->used = 1;
@@ -630,13 +653,16 @@ static void model_defaults(void)
     arr_gen++;
 }
 
+static void model_fix(void);
+
 static void model_load(void)                     /* defaults, then each record over them, checked */
 {
-    uint32_t s, l, i, c;
+    uint32_t s, c;
     model_defaults();
     if (store_load(SLOT_SET, APP_ID, &set, sizeof set) < 8)
         set_defaults();
     set_check();
+    meter_now();
     if (store_load(SLOT_SND, APP_ID, &snd, sizeof snd) < 8)
         snd_defaults();
     snd_check();
@@ -648,6 +674,13 @@ static void model_load(void)                     /* defaults, then each record o
         clip_check(&clips[c]);
     if (store_load(SLOT_ARR, APP_ID, &arr, sizeof arr) != (int32_t)sizeof arr)
         memset(&arr, 0, sizeof arr);
+    model_fix();
+    dirty = 0;
+}
+
+static void model_fix(void)                      /* the clips and placements made consistent, after a load */
+{
+    uint32_t l, i, c;
     arr.ver = ARR_VER;
     for (l = 0; l < NLANES; l++)                 /* a placement must show a live clip of its lane, inside the song */
         for (i = 0; i < NPLACE; i++) {
@@ -663,7 +696,7 @@ static void model_load(void)                     /* defaults, then each record o
         if (clips[c].used && !clip_users(c))
             clips[c].used = 0;
     arr_gen++;
-    dirty = 0;
+    model_gen++;
 }
 
 static int model_save(void)                      /* everything that changed; 0 = saved */
@@ -709,6 +742,7 @@ static void song_clear(void)
     set.loop_a = 0;
     set.loop_b = 4;
     set.cursor = 0;
+    set.song = 0;                                /* (not a library song until it is stored as one) */
     dirty = ~0u >> 13;                           /* all of it, for SAVE */
 }
 
@@ -728,6 +762,7 @@ static void demo_song(void)
     uint32_t i, k;
     memcpy(ch, set.ch, sizeof ch);
     model_defaults();
+    meter_now();                                 /* 4/4 (before the clips: their lengths are in its bars) */
     memcpy(set.ch, ch, sizeof ch);
     set.clock = keep[0];
     set.notes_out = keep[1];
@@ -784,4 +819,435 @@ static void demo_song(void)
     arr_gen++;
     model_gen++;
     dirty = ~0u >> 13;                           /* all of it, for SAVE */
+}
+
+/* ------------------------------------------------------- the song library --- */
+/* More songs than the one in memory: the store's slots 19..35 (17 blocks of 4 KB, NLIB) hold saved songs, each as
+ * one stream (song_stream: the settings, the sounds, the placements, the used clips with only their events) cut
+ * into parts of LIB_DATA bytes, a part a block. A short song is one block; the largest possible (64 full clips)
+ * fits the 17. Every part starts with a lib_head_t: the song's number (1..NSONG; 0 marks a free block), the part,
+ * how many there are, and the save they belong to (gen): a song is the newest gen whose parts are all there, so a
+ * save cut off by a power loss falls back to the one before when it went to free blocks (it takes free blocks
+ * first, the song's own old ones only when it must). The song in memory and its working records (slots 0..18)
+ * stay as they were: power-on loads those; set.song says which library song it is, so SAVE updates that copy.
+ * The same stream, framed in SysEx, is what the loader's SEND puts out over USB (OpenMelodies SongMaker imports
+ * it: docs/SPEC.md "The song stream"). */
+#define SLOT_LIB0 19u
+#define NLIB 17u
+#define NSONG 17u
+#define LIB_MAGIC 0x31584243u    /* "CBX1" */
+#define LIB_HEAD 16u
+#define LIB_DATA (STORE_MAX - LIB_HEAD)   /* 4060 B of the stream a block */
+#define LIB_ALL ((1u << NLIB) - 1u)
+typedef struct {
+    uint32_t magic;
+    uint8_t song, part, nparts, meter;   /* song 1..NSONG, 0: a free block; part 0 .. nparts - 1; MT_* */
+    uint16_t gen, len;                   /* the save it is from; the stream bytes in this block */
+    uint8_t bpm, bars, nclips, _r;       /* what the loader lists (each part carries them) */
+} lib_head_t;
+_Static_assert(sizeof(lib_head_t) == LIB_HEAD, "the library's block head is 16 bytes");
+_Static_assert(SLOT_LIB0 + NLIB <= STORE_SLOTS, "the library fits the store");
+_Static_assert(NCLIPS * (4u + CLIPEV * sizeof(ev_t)) + NLANES * NPLACE * 4u + 512u <= NLIB * LIB_DATA,
+               "the largest song fits the library");
+typedef struct {
+    uint8_t parts, bpm, bars, meter, nclips, _r;   /* parts 0: no such song */
+    uint16_t gen;
+    uint32_t slots;              /* its blocks (bit i: slot SLOT_LIB0 + i) */
+} lib_song_t;
+static lib_song_t lib[NSONG + 1u];   /* [1..NSONG] */
+static uint8_t lib_part[NLIB];       /* the part each used block holds */
+static uint32_t lib_used;            /* the blocks songs hold */
+static uint8_t lib_scanned;
+static uint8_t lib_buf[STORE_MAX] __attribute__((section(".pool")));
+
+static uint32_t popc(uint32_t v) { return (uint32_t)__builtin_popcount(v); }
+static uint32_t lib_free(void) { return NLIB - popc(lib_used); }
+
+static void lib_scan(void)                       /* every block's head; each song its newest whole save */
+{
+    lib_head_t h[NLIB];
+    uint32_t i, j, k;
+    memset(lib, 0, sizeof lib);
+    lib_used = 0;
+    for (i = 0; i < NLIB; i++) {
+        memset(&h[i], 0, sizeof h[i]);
+        if (store_load(SLOT_LIB0 + i, APP_ID, &h[i], LIB_HEAD) < (int32_t)LIB_HEAD || h[i].magic != LIB_MAGIC ||
+            h[i].song > NSONG || !h[i].nparts || h[i].nparts > NLIB || h[i].part >= h[i].nparts ||
+            h[i].len > LIB_DATA)
+            h[i].song = 0;
+    }
+    for (i = 0; i < NLIB; i++) {                 /* each (song, gen) seen: whole? the newer of two whole ones */
+        uint32_t got = 0, slots = 0;
+        lib_song_t *s;
+        if (!h[i].song)
+            continue;
+        for (j = 0; j < NLIB; j++)
+            if (h[j].song == h[i].song && h[j].gen == h[i].gen && h[j].nparts == h[i].nparts &&
+                !(got >> h[j].part & 1u)) {
+                got |= 1u << h[j].part;
+                slots |= 1u << j;
+            }
+        if (got != (1u << h[i].nparts) - 1u)
+            continue;
+        s = &lib[h[i].song];
+        if (s->parts && (int16_t)(h[i].gen - s->gen) <= 0)
+            continue;
+        s->parts = h[i].nparts;
+        s->gen = h[i].gen;
+        s->slots = slots;
+        s->bpm = h[i].bpm;
+        s->bars = h[i].bars;
+        s->meter = h[i].meter < NMETER ? h[i].meter : 0u;
+        s->nclips = h[i].nclips;
+    }
+    for (k = 1; k <= NSONG; k++)
+        lib_used |= lib[k].slots;
+    for (i = 0; i < NLIB; i++)
+        lib_part[i] = h[i].part;
+    lib_scanned = 1;
+}
+
+static uint32_t song_bars(void)                  /* the song's length: the end of its last placement */
+{
+    uint32_t l, i, e = 0;
+    for (l = 0; l < NLANES; l++)
+        for (i = 0; i < NPLACE; i++)
+            if (arr.pl[l][i].clip && (uint32_t)arr.pl[l][i].start + arr.pl[l][i].len > e)
+                e = (uint32_t)arr.pl[l][i].start + arr.pl[l][i].len;
+    return e;
+}
+
+static uint32_t song_clips(void)
+{
+    uint32_t c, n = 0;
+    for (c = 0; c < NCLIPS; c++)
+        n += clips[c].used;
+    return n;
+}
+
+/* the writer: counts (lw.count), cuts the stream into blocks, or hands each piece to lw.sink (the SysEx dump) */
+static struct {
+    uint32_t size, fill, part, nparts, err, count;
+    void (*sink)(const uint8_t *p, uint32_t n);
+    uint8_t song, bars, nclips;
+    uint16_t gen;
+    uint8_t slot[NLIB];
+} lw;
+
+static void lw_flush(void)
+{
+    lib_head_t h;
+    if (lw.count || lw.sink || !lw.fill)
+        return;
+    h.magic = LIB_MAGIC;
+    h.song = lw.song;
+    h.part = (uint8_t)lw.part;
+    h.nparts = (uint8_t)lw.nparts;
+    h.meter = set.meter;
+    h.gen = lw.gen;
+    h.len = (uint16_t)lw.fill;
+    h.bpm = set.bpm;
+    h.bars = lw.bars;
+    h.nclips = lw.nclips;
+    h._r = 0;
+    memcpy(lib_buf, &h, LIB_HEAD);
+    if (lw.part >= lw.nparts || store_save(SLOT_LIB0 + lw.slot[lw.part], APP_ID, lib_buf, LIB_HEAD + lw.fill))
+        lw.err = 1;
+    lw.part++;
+    lw.fill = 0;
+}
+
+static void lw_put(const void *src, uint32_t n)
+{
+    const uint8_t *p = (const uint8_t *)src;
+    lw.size += n;
+    if (lw.count)
+        return;
+    if (lw.sink) {
+        lw.sink(p, n);
+        return;
+    }
+    while (n) {
+        uint32_t k = LIB_DATA - lw.fill;
+        if (k > n)
+            k = n;
+        memcpy(lib_buf + LIB_HEAD + lw.fill, p, k);
+        lw.fill += k;
+        p += k;
+        n -= k;
+        if (lw.fill == LIB_DATA)
+            lw_flush();
+    }
+}
+
+/* The stream, version 1 (docs/SPEC.md "The song stream"; append-only, all little-endian):
+ *   u16 n, then n bytes of set_t      (a reader takes what it knows and skips the rest)
+ *   u16 n, then n bytes of snd_t
+ *   u16 placements, each: lane, clip index, start bar, length in bars (4 bytes)
+ *   u8 clips, each: index, lane, bars, events n, then n x ev_t (8 bytes: tick u16, key, vel, len u16, 0 u16) */
+static void song_stream(void)
+{
+    uint32_t l, i, c;
+    uint16_t n;
+    uint8_t b[4];
+    n = (uint16_t)sizeof set;
+    lw_put(&n, 2);
+    lw_put(&set, sizeof set);
+    n = (uint16_t)sizeof snd;
+    lw_put(&n, 2);
+    lw_put(&snd, sizeof snd);
+    n = 0;
+    for (l = 0; l < NLANES; l++)
+        for (i = 0; i < NPLACE; i++)
+            n = (uint16_t)(n + (arr.pl[l][i].clip != 0u));
+    lw_put(&n, 2);
+    for (l = 0; l < NLANES; l++)
+        for (i = 0; i < NPLACE; i++)
+            if (arr.pl[l][i].clip) {
+                b[0] = (uint8_t)l;
+                b[1] = (uint8_t)(arr.pl[l][i].clip - 1u);
+                b[2] = arr.pl[l][i].start;
+                b[3] = arr.pl[l][i].len;
+                lw_put(b, 4);
+            }
+    b[0] = (uint8_t)song_clips();
+    lw_put(b, 1);
+    for (c = 0; c < NCLIPS; c++)
+        if (clips[c].used) {
+            b[0] = (uint8_t)c;
+            b[1] = clips[c].lane;
+            b[2] = clips[c].bars;
+            b[3] = clips[c].n;
+            lw_put(b, 4);
+            lw_put(clips[c].ev, (uint32_t)clips[c].n * sizeof(ev_t));
+        }
+}
+
+static void lib_compact(void)                    /* the deleted events out first: they are not stored */
+{
+    uint32_t c;
+    for (c = 0; c < NCLIPS; c++)
+        if (clips[c].used)
+            clip_compact(c);
+}
+
+static uint32_t lib_blocks(void)                 /* the blocks the song in memory takes as it is */
+{
+    memset(&lw, 0, sizeof lw);
+    lw.count = 1;
+    song_stream();
+    return (lw.size + LIB_DATA - 1u) / LIB_DATA;
+}
+
+static int lib_clear_block(uint32_t i)           /* a block marked free (a head of song 0, nothing after it) */
+{
+    lib_head_t h;
+    memset(&h, 0, sizeof h);
+    h.magic = LIB_MAGIC;
+    return store_save(SLOT_LIB0 + i, APP_ID, &h, LIB_HEAD);
+}
+
+/* the song in memory as library song k (1..NSONG): 0 = stored, -1 no room (nothing written), -2 a flash error */
+static int lib_store(uint32_t k)
+{
+    uint32_t np, mine, avail, i, n = 0, old = set.song;
+    if (k < 1u || k > NSONG)
+        return -1;
+    if (!lib_scanned)
+        lib_scan();
+    lib_compact();
+    set.song = (uint8_t)k;                       /* (in the stream: a loaded song knows its number) */
+    np = lib_blocks();
+    mine = lib[k].slots;
+    avail = (~lib_used & LIB_ALL) | mine;
+    if (popc(avail) < np) {
+        set.song = (uint8_t)old;
+        return -1;
+    }
+    memset(&lw, 0, sizeof lw);
+    for (i = 0; i < NLIB && n < np; i++)         /* free blocks first, then the song's own */
+        if (avail >> i & 1u && !(mine >> i & 1u))
+            lw.slot[n++] = (uint8_t)i;
+    for (i = 0; i < NLIB && n < np; i++)
+        if (mine >> i & 1u)
+            lw.slot[n++] = (uint8_t)i;
+    lw.nparts = np;
+    lw.song = (uint8_t)k;
+    lw.gen = (uint16_t)(lib[k].gen + 1u);
+    lw.bars = (uint8_t)(song_bars() > 255u ? 255u : song_bars());
+    lw.nclips = (uint8_t)song_clips();
+    song_stream();
+    lw_flush();
+    if (!lw.err)                                 /* the old save's blocks this one did not reuse: free */
+        for (i = 0; i < NLIB; i++)
+            if (mine >> i & 1u) {
+                uint32_t j, reused = 0;
+                for (j = 0; j < np; j++)
+                    reused |= lw.slot[j] == i;
+                if (!reused)
+                    lib_clear_block(i);
+            }
+    if (set.song != old)
+        dirty |= DIRTY_SET;
+    lib_scan();
+    return lw.err ? -2 : 0;
+}
+
+static int lib_delete(uint32_t k)
+{
+    uint32_t i;
+    int err = 0;
+    if (k < 1u || k > NSONG || !lib[k].parts)
+        return -1;
+    for (i = 0; i < NLIB; i++)
+        if (lib[k].slots >> i & 1u)
+            err |= lib_clear_block(i);
+    if (set.song == k) {
+        set.song = 0;
+        dirty |= DIRTY_SET;
+    }
+    lib_scan();
+    return err ? -2 : 0;
+}
+
+static uint32_t lib_new_number(void)             /* the lowest song number not taken, 0: all are */
+{
+    uint32_t k;
+    if (!lib_scanned)
+        lib_scan();
+    for (k = 1; k <= NSONG; k++)
+        if (!lib[k].parts)
+            return k;
+    return 0;
+}
+
+/* the reader: the parts of song k in order */
+static struct {
+    uint32_t part, nparts, pos, len, err;
+    uint8_t slot[NLIB];
+    uint8_t song;
+    uint16_t gen;
+} lr;
+
+static int lr_next(void)
+{
+    lib_head_t h;
+    int32_t n;
+    if (lr.part >= lr.nparts)
+        return -1;
+    n = store_load(SLOT_LIB0 + lr.slot[lr.part], APP_ID, lib_buf, STORE_MAX);
+    memcpy(&h, lib_buf, LIB_HEAD);
+    if (n < (int32_t)LIB_HEAD || h.magic != LIB_MAGIC || h.song != lr.song || h.gen != lr.gen ||
+        h.part != lr.part || (uint32_t)n < LIB_HEAD + h.len)
+        return -1;
+    lr.len = h.len;
+    lr.pos = 0;
+    lr.part++;
+    return 0;
+}
+
+static void lr_get(void *dst, uint32_t n)        /* n bytes (zeros past the end: lr.err); dst 0: skip them */
+{
+    uint8_t *d = (uint8_t *)dst;
+    while (n) {
+        uint32_t k;
+        if (lr.pos >= lr.len && lr_next() < 0) {
+            if (d)
+                memset(d, 0, n);
+            lr.err = 1;
+            return;
+        }
+        k = lr.len - lr.pos < n ? lr.len - lr.pos : n;
+        if (d) {
+            memcpy(d, lib_buf + LIB_HEAD + lr.pos, k);
+            d += k;
+        }
+        lr.pos += k;
+        n -= k;
+    }
+}
+
+static void lr_read_into(void *dst, uint32_t have)   /* a u16 length, then that many bytes: what fits into dst */
+{
+    uint8_t b[2];
+    uint32_t n;
+    lr_get(b, 2);
+    n = (uint32_t)b[0] | (uint32_t)b[1] << 8;
+    lr_get(dst, n < have ? n : have);
+    if (n > have)
+        lr_get(0, n - have);
+}
+
+/* library song k in place of the song in memory: 0 = loaded, -1 none, -2 damaged (what was readable is loaded).
+ * The MIDI and Global setup (channels, clock, notes out, key velocity, count-in, octave) stay, as for the demo.
+ * Nothing is stored until SAVE. */
+static int lib_load(uint32_t k)
+{
+    uint8_t ch[NLANES], keep[5], b[4];
+    uint32_t i, n, nl[NLANES], c;
+    if (!lib_scanned)
+        lib_scan();
+    if (k < 1u || k > NSONG || !lib[k].parts)
+        return -1;
+    memset(&lr, 0, sizeof lr);
+    memset(nl, 0, sizeof nl);
+    lr.song = (uint8_t)k;
+    lr.gen = lib[k].gen;
+    lr.nparts = lib[k].parts;
+    for (i = 0; i < NLIB; i++)
+        if (lib[k].slots >> i & 1u && lib_part[i] < lr.nparts)
+            lr.slot[lib_part[i]] = (uint8_t)i;
+    memcpy(ch, set.ch, sizeof ch);
+    keep[0] = set.clock;
+    keep[1] = set.notes_out;
+    keep[2] = set.key_vel;
+    keep[3] = set.countin;
+    keep[4] = set.oct;
+    song_clear();                                /* the clips emptied first: a block may be reading them */
+    model_defaults();
+    lr_read_into(&set, sizeof set);
+    memcpy(set.ch, ch, sizeof ch);
+    set.clock = keep[0];
+    set.notes_out = keep[1];
+    set.key_vel = keep[2];
+    set.countin = keep[3];
+    set.oct = keep[4];
+    set_check();
+    set.song = (uint8_t)k;
+    meter_now();
+    lr_read_into(&snd, sizeof snd);
+    if (snd.ver != SND_VER)
+        snd_defaults();
+    snd_check();
+    lr_get(b, 2);
+    n = (uint32_t)b[0] | (uint32_t)b[1] << 8;
+    for (i = 0; i < n && !lr.err; i++) {
+        lr_get(b, 4);
+        if (b[0] < NLANES && b[1] < NCLIPS && nl[b[0]] < NPLACE) {
+            place_t *p = &arr.pl[b[0]][nl[b[0]]++];
+            p->clip = (uint8_t)(b[1] + 1u);
+            p->start = b[2];
+            p->len = b[3];
+        }
+    }
+    lr_get(b, 1);
+    n = b[0];
+    for (i = 0; i < n && !lr.err; i++) {
+        lr_get(b, 4);
+        c = b[0];
+        if (c >= NCLIPS || b[3] > CLIPEV || clips[c].used) {
+            lr_get(0, (uint32_t)b[3] * sizeof(ev_t));
+            continue;
+        }
+        lr_get(clips[c].ev, (uint32_t)b[3] * sizeof(ev_t));
+        clips[c].lane = b[1];
+        clips[c].bars = b[2];
+        clips[c].used = 1;
+        RING_PUBLISH();                          /* the events whole before the count shows them */
+        clips[c].n = b[3];
+        clip_check(&clips[c]);
+    }
+    model_fix();
+    dirty = ~0u >> 13;                           /* all of it, for SAVE */
+    return lr.err ? -2 : 0;
 }

@@ -89,6 +89,9 @@ kbd { font: 600 11px ui-monospace, Menlo, monospace; border: 1px solid var(--dim
     <p class="hint" id="lhint" hidden>Click a knob or button on the emulator, then move a knob, pad or button on your
       controller. Click Done learning when finished.</p>
     <div class="mon" id="mon">No MIDI yet.</div>
+    <p class="hint" id="songout" hidden>A song came out (SONGS view, SEQ):
+      <a id="songdl" download="cardbox-song.syx" href="#">download it as a .syx</a>, then open it in
+      OpenMelodies SongMaker (File &gt; Import from Cardbox).</p>
   </section>
   <p class="help"><kbd>Z</kbd>–<kbd>/</kbd> <kbd>Q</kbd>–<kbd>P</kbd> keys · knobs: drag up / down or scroll ·
     <kbd>Shift</kbd>-click holds a button · MIDI: see below</p>
@@ -308,7 +311,25 @@ function ports() {
   $("mstate").textContent = `${access.inputs.size} in, ${access.outputs.size} out`;
 }
 const CIN_LEN = { 2: 2, 3: 3, 5: 1, 8: 3, 9: 3, 10: 3, 11: 3, 12: 2, 13: 2, 14: 3, 15: 1 };
+let sysex = null;                                // a song dump in the making (USB-MIDI SysEx packets, CIN 4..7)
+function songDump(p) {
+  const cin = p & 15, n = cin === 4 || cin === 7 ? 3 : cin === 6 ? 2 : cin === 5 ? 1 : 0;
+  for (let i = 0; i < n; i++) {
+    const b = (p >>> (8 + 8 * i)) & 255;
+    if (b === 0xF0) sysex = [];
+    if (!sysex) continue;
+    sysex.push(b);
+    if (b === 0xF7) {                              // whole: offer it as a file
+      const url = URL.createObjectURL(new Blob([new Uint8Array(sysex)], { type: "application/octet-stream" }));
+      $("songdl").href = url;
+      $("songout").hidden = false;
+      sysex = null;
+    }
+  }
+}
 function midiOut(pkts) {                         // USB-MIDI packets from the app -> the chosen output
+  for (const p of pkts)
+    if ((p & 15) >= 4 && (p & 15) <= 7) songDump(p);
   const id = $("mout").value, out = id && access ? access.outputs.get(id) : null;
   if (!out) return;
   for (const p of pkts) {
