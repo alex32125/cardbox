@@ -1,0 +1,608 @@
+/* SPDX-License-Identifier: GPL-3.0-only
+ * Copyright (C) 2026 Alex Wang */
+/* The audio ISR's side of Cardbox: the transport and its sample-counting clock, the arrangement's playback, the
+ * keys and MIDI played live, what a take records, MIDI out, then dsp_render. The main loop talks to it through sq's
+ * volatile fields (requests it takes at a block start, values it publishes) and reads takes from the record queue;
+ * it never edits the voices.
+ *
+ * The clock: TPQ ticks a quarter, a tick every FS * 60 / (bpm * TPQ) samples, counted in whole samples per block with
+ * the remainder kept (acc), so the tempo is exact over time; at 240 BPM a tick is 2.6 ms, so a block (0.73 ms) holds
+ * at most one. Events play on the tick they sit on (block-accurate: 0.73 ms). */
+
+static const uint8_t WHITE[16] = {0, 2, 4, 6, 7, 9, 11, 12, 14, 16, 18, 19, 21, 23, 24, 26};   /* white keys F3..G5 */
+#define NKEYS 27u
+#define KEY0 53u                 /* note key 0 is F3 */
+#define CLK_THR ((uint32_t)FS * 60u)
+
+static int pad_of_key(uint32_t k)                /* the drum a key plays (the 8 lowest white keys), -1: none */
+{
+    uint32_t i;
+    for (i = 0; i < NDRUM; i++)
+        if (WHITE[i] == k)
+            return (int)i;
+    return -1;
+}
+
+static int step_of_key(uint32_t k)               /* the step 0..15 a white key edits, -1: a black key */
+{
+    uint32_t i;
+    for (i = 0; i < 16u; i++)
+        if (WHITE[i] == k)
+            return (int)i;
+    return -1;
+}
+
+/* MIDI in on the drum lane: the GM drum notes 35..50, the ones Cardbox has no voice for played by their nearest
+ * (35 kick, 40 snare, 41 / 43 low tom, 44 closed hat, 47 / 48 high tom, 49 crash as the open hat), then the FM-1's own
+ * key layout (the 8 white keys F3..F4, notes 53..65, as on the panel), so a keyboard around middle C plays the pads
+ * too. The two ranges do not overlap. -1: no drum. */
+static const int8_t GM_DRUM[16] = {0, 0, 7, 1, 2, 1, 5, 3, 5, 3, 5, 4, 6, 6, 4, 6};   /* notes 35..50 */
+
+static int drum_of_note(uint32_t note)
+{
+    if (note >= 35u && note <= 50u)
+        return GM_DRUM[note - 35u];
+    if (note >= KEY0 && note < KEY0 + NKEYS)
+        return pad_of_key(note - KEY0);
+    return -1;
+}
+
+/* takes: what was played while recording, for the main loop to write into clips (dbx_ui.c rec_drain) */
+typedef struct {
+    uint32_t abs;                /* song tick where it was played (not quantized yet) */
+    uint16_t len;                /* synth notes: ticks held */
+    uint8_t lane, key, vel, _r;
+} rec_t;
+#define RQ 64u
+static rec_t recq[RQ];
+static volatile uint32_t rq_w, rq_r;
+
+static struct {
+    /* main loop -> ISR */
+    volatile uint8_t play_req, stop_req, silence_req;
+    volatile uint32_t start_tick;
+    volatile uint8_t lane;       /* the lane the keys and MIDI play */
+    volatile uint8_t keys_play;  /* 0: the keys edit (the Clip view's steps), they do not play */
+    volatile uint8_t rec;        /* REC armed */
+    /* ISR -> main loop */
+    volatile uint8_t playing;
+    volatile uint32_t pos;       /* the next tick */
+    volatile uint32_t clock_out; /* MIDI clocks sent (for the tests and a future display) */
+    /* the ISR's own */
+    uint32_t acc, prev_keys;
+    uint32_t cur_bar;
+    uint8_t was_rec;             /* recording at the end of the last block (rec_flush when a take ends) */
+    uint8_t gen;
+    int16_t cur_pl[NLANES];
+    uint8_t key_on[NKEYS], key_lane[NKEYS], key_note[NKEYS];
+    uint32_t key_start[NKEYS];
+    uint8_t midi_on[128];        /* lane + 1 a MIDI note plays, 0: off */
+    uint8_t midi_vel[128];       /* its note-on velocity, for the take */
+    uint32_t midi_start[128];
+    uint32_t live_tick[NLANES + NDRUM];   /* the last live hit per drum (0..7) and per synth lane (8..11) */
+    uint8_t seq_note[NSYN];      /* the note the arrangement plays per synth lane, 0xFF: none */
+    uint32_t seq_off[NSYN];
+} sq;
+
+static int recording(void) { return sq.rec && sq.playing; }
+
+static __attribute__((noinline)) void rec_push(uint32_t lane, uint32_t key, uint32_t vel, uint32_t abs, uint32_t len)
+{
+    rec_t *r;
+    if (rq_w - rq_r >= RQ)
+        return;                                  /* the main loop is behind: a hit is lost, never a crash */
+    r = &recq[rq_w % RQ];
+    r->abs = abs;
+    r->len = (uint16_t)(len > 0xFFFFu ? 0xFFFFu : len);
+    r->lane = (uint8_t)lane;
+    r->key = (uint8_t)key;
+    r->vel = (uint8_t)vel;
+    RING_PUBLISH();
+    rq_w++;
+}
+
+static uint32_t span(uint32_t from, uint32_t to);
+
+/* A take ends (STOP, REC off, PLAY again) with synth notes still held: they go into it as long as they were held up
+ * to now, and are not recorded again when they let go (their start forgotten). Without this the last held note of
+ * a take, or a chord held through STOP, was lost. A rare path: noinline, out of the block's loop. */
+static __attribute__((noinline)) void rec_flush(void)
+{
+    uint32_t k, len;
+    for (k = 0; k < NKEYS; k++)
+        if (sq.key_on[k] && sq.key_lane[k] != L_DRUMS && sq.key_start[k] != 0xFFFFFFFFu) {
+            len = span(sq.key_start[k], sq.pos);
+            rec_push(sq.key_lane[k], sq.key_note[k], set.key_vel, sq.key_start[k], len ? len : 1u);
+            sq.key_start[k] = 0xFFFFFFFFu;
+        }
+    for (k = 0; k < 128u; k++)
+        if (sq.midi_on[k] && sq.midi_on[k] - 1u != L_DRUMS && sq.midi_start[k] != 0xFFFFFFFFu) {
+            len = span(sq.midi_start[k], sq.pos);
+            rec_push(sq.midi_on[k] - 1u, k, sq.midi_vel[k], sq.midi_start[k], len ? len : 1u);
+            sq.midi_start[k] = 0xFFFFFFFFu;
+        }
+}
+
+static void midi_note(uint32_t lane, uint32_t note, uint32_t vel)   /* to the USB host, the lane's channel */
+{
+    if (set.notes_out)
+        midi_out((vel ? 0x90u : 0x80u) | set.ch[lane], note, vel);
+}
+
+static uint32_t span(uint32_t from, uint32_t to)  /* ticks from a start to now, across a loop's wrap */
+{
+    if (to >= from)
+        return to - from;
+    if (loop_on())
+        return (uint32_t)set.loop_b * TPB - from + to - (uint32_t)set.loop_a * TPB;
+    return 1;
+}
+
+/* ------------------------------------------------------------- the arp --- */
+/* Per synth lane: every note that would start or stop the voice (the keys, MIDI, the arrangement) goes through
+ * lane_on / lane_off. With the lane's ARP on, they only fill its held set (the order played kept; LATCH keeps a chord
+ * after the keys let go, until a new one starts), and arp_tick plays one note of it per RATE step: UP, DOWN, UP+DOWN,
+ * RANDOM or AS PLAYED, over 1..4 octaves, each held GATE % of the step. Its clock is the song's ticks while playing
+ * (on the grid), its own from the first note while stopped. A take records the notes held, not the arp's: a clip
+ * keeps the chord, and the arp plays it again. MIDI out sends what the arp plays. */
+#define NARPN 16u
+static const uint8_t ARP_RATE_T[NARATE] = {96, 48, 32, 24, 16, 12};
+static struct {
+    uint8_t note[NARPN], vel[NARPN], n;   /* held, in the order played */
+    uint8_t phys;                         /* of them, notes really down (LATCH keeps the others) */
+    uint8_t cur, on;                      /* the note it sounds (0xFF: none); ARP on at the last block */
+    uint32_t step, off, t0;               /* notes played; when this one ends; the free clock's first step */
+} arp[NSYN];
+static uint32_t arp_acc, arp_free;        /* the free clock (transport stopped): its remainder, its ticks */
+
+static int arp_live(uint32_t s) { return set.arp[s + 1u][ARP_ON] != 0u; }
+
+static void arp_quiet(uint32_t s)                /* the arp's note off */
+{
+    if (arp[s].cur != 0xFFu) {
+        syn_note_off(s, arp[s].cur);
+        midi_note(s + 1u, arp[s].cur, 0);
+        arp[s].cur = 0xFFu;
+    }
+}
+
+static __attribute__((noinline)) void lane_on(uint32_t s, uint32_t note, uint32_t vel)
+{
+    uint32_t i, j;
+    if (!arp_live(s)) {
+        syn_note_on(s, note, vel);
+        return;
+    }
+    if (set.arp[s + 1u][ARP_LATCH] && !arp[s].phys)
+        arp[s].n = 0;                            /* latched: a new chord after all were let go replaces the old */
+    for (i = 0; i < arp[s].n; i++)               /* again: to the end */
+        if (arp[s].note[i] == note) {
+            for (j = i; j + 1u < arp[s].n; j++) {
+                arp[s].note[j] = arp[s].note[j + 1u];
+                arp[s].vel[j] = arp[s].vel[j + 1u];
+            }
+            arp[s].n--;
+            break;
+        }
+    if (!arp[s].n) {                             /* the first note: stopped, the arp starts on the next tick */
+        arp[s].step = 0;
+        arp[s].t0 = arp_free + 1u;
+    }
+    if (arp[s].n < NARPN) {
+        arp[s].note[arp[s].n] = (uint8_t)note;
+        arp[s].vel[arp[s].n] = (uint8_t)vel;
+        arp[s].n++;
+    }
+    if (arp[s].phys < 255u)
+        arp[s].phys++;
+}
+
+static __attribute__((noinline)) void lane_off(uint32_t s, uint32_t note)
+{
+    uint32_t i, j;
+    if (!arp_live(s)) {
+        syn_note_off(s, note);
+        return;
+    }
+    if (arp[s].phys)
+        arp[s].phys--;
+    if (set.arp[s + 1u][ARP_LATCH])
+        return;
+    for (i = 0; i < arp[s].n; i++)
+        if (arp[s].note[i] == note) {
+            for (j = i; j + 1u < arp[s].n; j++) {
+                arp[s].note[j] = arp[s].note[j + 1u];
+                arp[s].vel[j] = arp[s].vel[j + 1u];
+            }
+            arp[s].n--;
+            break;
+        }
+    if (!arp[s].n)
+        arp_quiet(s);
+}
+
+static __attribute__((noinline)) void arp_tick(uint32_t s, uint32_t t, uint32_t t0)   /* a tick of its clock */
+{
+    const uint8_t *p = set.arp[s + 1u];
+    uint32_t rate = ARP_RATE_T[p[ARP_RATE] % NARATE], oct = (uint32_t)(p[ARP_OCT] & 3u) + 1u, n = arp[s].n, total,
+             k, i, idx, note, gate;
+    uint8_t ord[NARPN];
+    if (arp[s].cur != 0xFFu && t >= arp[s].off)
+        arp_quiet(s);
+    if (!n || t < t0 || (t - t0) % rate)
+        return;
+    for (i = 0; i < n; i++)                      /* the order: as played, or by pitch */
+        ord[i] = (uint8_t)i;
+    if (p[ARP_MODE] != ARP_PLAYED)
+        for (i = 1; i < n; i++) {
+            uint8_t v = ord[i];
+            for (k = i; k > 0u && arp[s].note[ord[k - 1u]] > arp[s].note[v]; k--)
+                ord[k] = ord[k - 1u];
+            ord[k] = v;
+        }
+    total = n * oct;
+    k = arp[s].step++;
+    switch (p[ARP_MODE]) {
+    case ARP_DOWN: idx = total - 1u - k % total; break;
+    case ARP_UPDN: {
+        uint32_t per = total > 1u ? 2u * total - 2u : 1u, q = k % per;
+        idx = q < total ? q : per - q;
+        break;
+    }
+    case ARP_RAND:
+        dsp_rng ^= dsp_rng << 13;
+        dsp_rng ^= dsp_rng >> 17;
+        dsp_rng ^= dsp_rng << 5;
+        idx = dsp_rng % total;
+        break;
+    default: idx = k % total; break;             /* UP, AS PLAYED */
+    }
+    i = ord[idx % n];
+    note = arp[s].note[i] + 12u * (idx / n);
+    if (note > 127u)
+        note = arp[s].note[i];
+    arp_quiet(s);
+    syn_note_on(s, note, arp[s].vel[i]);
+    midi_note(s + 1u, note, arp[s].vel[i]);
+    arp[s].cur = (uint8_t)note;
+    gate = rate * (10u + (uint32_t)p[ARP_GATE] * 90u / 127u) / 100u;   /* 10 .. 100 % of the step */
+    arp[s].off = t + (gate ? gate : 1u);
+}
+
+static void arp_block(uint32_t n)                /* once a block: ARP switched, and the free clock when stopped */
+{
+    uint32_t s;
+    for (s = 0; s < NSYN; s++) {
+        uint8_t on = (uint8_t)arp_live(s);
+        if (on != arp[s].on) {
+            if (on)
+                syn_release_all(s);              /* notes the voice had on its own: off */
+            else {
+                arp_quiet(s);
+                arp[s].n = arp[s].phys = 0;
+            }
+            arp[s].on = on;
+        }
+    }
+    if (sq.playing)
+        return;
+    arp_acc += (uint32_t)set.bpm * TPQ * n;
+    while (arp_acc >= CLK_THR) {
+        arp_acc -= CLK_THR;
+        arp_free++;
+        for (s = 0; s < NSYN; s++)
+            if (arp[s].on)
+                arp_tick(s, arp_free, arp[s].t0);
+    }
+}
+
+static void arp_restart(void)                    /* the transport started or stopped: the arp's notes from fresh */
+{
+    uint32_t s;
+    for (s = 0; s < NSYN; s++) {
+        arp_quiet(s);
+        arp[s].step = 0;
+        arp[s].t0 = arp_free + 1u;
+    }
+}
+
+/* ------------------------------------------------------------ live --- */
+static __attribute__((noinline)) void live_drum(uint32_t d, uint32_t vel)
+{
+    drum_trig(d, vel);
+    midi_note(L_DRUMS, DRUM_GM[d], vel);
+    midi_note(L_DRUMS, DRUM_GM[d], 0);
+    if (recording()) {
+        rec_push(L_DRUMS, d, vel, sq.pos, 0);
+        sq.live_tick[d] = sq.pos;
+    }
+}
+
+static __attribute__((noinline)) void live_on(uint32_t lane, uint32_t note, uint32_t vel)   /* a synth lane */
+{
+    lane_on(lane - 1u, note, vel);
+    if (!arp_live(lane - 1u))
+        midi_note(lane, note, vel);
+    if (recording())
+        sq.live_tick[NDRUM + lane - 1u] = sq.pos;
+}
+
+static __attribute__((noinline)) void live_off(uint32_t lane, uint32_t note, uint32_t vel, uint32_t start)
+{
+    lane_off(lane - 1u, note);
+    if (!arp_live(lane - 1u))
+        midi_note(lane, note, 0);
+    if (recording() && start != 0xFFFFFFFFu) {
+        uint32_t len = span(start, sq.pos);
+        rec_push(lane, note, vel, start, len ? len : 1u);
+    }
+}
+
+static void keys_block(void)
+{
+    uint32_t keys = fm1_in.notes & ((1u << NKEYS) - 1u), pressed = keys & ~sq.prev_keys,
+             released = sq.prev_keys & ~keys, k;
+    sq.prev_keys = keys;
+    while (released) {
+        k = (uint32_t)__builtin_ctz(released);
+        released &= released - 1u;
+        if (sq.key_on[k]) {
+            sq.key_on[k] = 0;
+            if (sq.key_lane[k] != L_DRUMS)
+                live_off(sq.key_lane[k], sq.key_note[k], set.key_vel, sq.key_start[k]);
+        }
+    }
+    if (!sq.keys_play)
+        return;
+    while (pressed) {
+        uint32_t lane = sq.lane;
+        k = (uint32_t)__builtin_ctz(pressed);
+        pressed &= pressed - 1u;
+        if (lane == L_DRUMS) {
+            int d = pad_of_key(k);
+            if (d >= 0)
+                live_drum((uint32_t)d, set.key_vel);
+        } else {
+            int32_t note = key_map[k];           /* octave and scale lock (dbx_model.c key_map_build) */
+            sq.key_on[k] = 1;
+            sq.key_lane[k] = (uint8_t)lane;
+            sq.key_note[k] = (uint8_t)note;
+            sq.key_start[k] = recording() ? sq.pos : 0xFFFFFFFFu;
+            live_on(lane, (uint32_t)note, set.key_vel);
+        }
+    }
+}
+
+/* Notes play the selected lane, except on the drum lane's channel (ch 10 by default, as a DAW's drum track or most
+ * pad controllers send): those always play the drums, whatever lane is selected. */
+static __attribute__((noinline)) void midi_in_one(uint32_t pkt)
+{
+    uint32_t st = (pkt >> 8) & 0xF0u, ch = (pkt >> 8) & 15u, d1 = (pkt >> 16) & 0x7Fu, d2 = (pkt >> 24) & 0x7Fu, i;
+    if (pkt == MIDI_LOST) {                      /* note-offs may be gone: release every MIDI note */
+        for (i = 0; i < 128u; i++)
+            if (sq.midi_on[i]) {
+                if (sq.midi_on[i] - 1u != L_DRUMS)
+                    lane_off(sq.midi_on[i] - 2u, i);
+                sq.midi_on[i] = 0;
+            }
+        return;
+    }
+    if (st == 0x90u && d2) {
+        uint32_t lane = ch == set.ch[L_DRUMS] ? (uint32_t)L_DRUMS : sq.lane;
+        if (lane == L_DRUMS) {
+            int d = drum_of_note(d1);
+            if (d >= 0)
+                live_drum((uint32_t)d, d2);
+        } else {
+            if (sq.midi_on[d1] && sq.midi_on[d1] - 1u != lane)   /* the same note on another lane: off there */
+                lane_off(sq.midi_on[d1] - 2u, d1);
+            sq.midi_on[d1] = (uint8_t)(lane + 1u);
+            sq.midi_vel[d1] = (uint8_t)d2;
+            sq.midi_start[d1] = recording() ? sq.pos : 0xFFFFFFFFu;
+            live_on(lane, d1, d2);
+        }
+    } else if (st == 0x80u || st == 0x90u) {
+        if (sq.midi_on[d1]) {
+            uint32_t lane = sq.midi_on[d1] - 1u;
+            sq.midi_on[d1] = 0;
+            if (lane != L_DRUMS)
+                live_off(lane, d1, sq.midi_vel[d1], sq.midi_start[d1]);
+        }
+    }
+    /* clock in (F8 FA FB FC): SOON (SPEC.md milestone 6) */
+}
+
+/* ------------------------------------------------------------ playback --- */
+static __attribute__((noinline)) void seq_release(void)   /* the arrangement's synth notes off (stop, loop wrap) */
+{
+    uint32_t s;
+    for (s = 0; s < NSYN; s++)
+        if (sq.seq_note[s] != 0xFFu) {
+            lane_off(s, sq.seq_note[s]);
+            if (!arp_live(s))
+                midi_note(s + 1u, sq.seq_note[s], 0);
+            sq.seq_note[s] = 0xFFu;
+        }
+}
+
+static __attribute__((noinline)) void seq_resolve(uint32_t bar)   /* the placement under the playhead, per lane */
+{
+    uint32_t l;
+    for (l = 0; l < NLANES; l++)
+        sq.cur_pl[l] = (int16_t)pl_at(l, bar);
+    sq.cur_bar = bar;
+    sq.gen = arr_gen;
+}
+
+/* swing: every second 16th plays later by sw ticks. Worked out once a tick, not per event (no divides there): an
+ * event plays now if it sits on now and now is not a swung position, or it sits sw ticks before now on one */
+static uint32_t swing_ticks(void) { return set.swing > 50u ? ((uint32_t)set.swing - 50u) * 2u * T16 / 100u : 0u; }
+
+static __attribute__((noinline)) void seq_event(uint32_t lane, const ev_t *e, uint32_t t)
+{
+    uint32_t q = QUANT_TICKS[set.quant];
+    if (lane == L_DRUMS) {
+        if (recording() && sq.lane == L_DRUMS && t - sq.live_tick[e->key] < q)
+            return;                              /* just played live (and recorded): not twice */
+        drum_trig(e->key, e->vel);
+        midi_note(L_DRUMS, DRUM_GM[e->key], e->vel);
+        midi_note(L_DRUMS, DRUM_GM[e->key], 0);
+    } else {
+        uint32_t s = lane - 1u;
+        if (recording() && sq.lane == lane && t - sq.live_tick[NDRUM + s] < q)
+            return;
+        if (sq.seq_note[s] != 0xFFu) {
+            lane_off(s, sq.seq_note[s]);
+            if (!arp_live(s))
+                midi_note(lane, sq.seq_note[s], 0);
+        }
+        lane_on(s, e->key, e->vel);
+        if (!arp_live(s))
+            midi_note(lane, e->key, e->vel);
+        sq.seq_note[s] = e->key;
+        sq.seq_off[s] = t + (e->len ? e->len : 1u);
+    }
+}
+
+static __attribute__((noinline)) void seq_tick(uint32_t t)
+{
+    uint32_t bar = t / TPB, in_bar = t % TPB, l, s, i;
+    if (t % TPQ == 0u && set.metro)
+        click_trig(in_bar == 0u);
+    if (set.clock == CLK_INT && t % (TPQ / 24u) == 0u) {
+        midi_out(0xF8u, 0, 0);
+        sq.clock_out++;
+    }
+    for (s = 0; s < NSYN; s++)
+        if (sq.seq_note[s] != 0xFFu && t >= sq.seq_off[s]) {
+            lane_off(s, sq.seq_note[s]);
+            if (!arp_live(s))
+                midi_note(s + 1u, sq.seq_note[s], 0);
+            sq.seq_note[s] = 0xFFu;
+        }
+    if (bar != sq.cur_bar || sq.gen != arr_gen)
+        seq_resolve(bar);
+    for (l = 0; l < NLANES; l++) {
+        const place_t *p;
+        const clip_t *c;
+        uint32_t lt, n;
+        if (sq.cur_pl[l] < 0 || (dsp_mute_mask & (1u << l)))
+            continue;
+        p = &arr.pl[l][sq.cur_pl[l]];
+        if (!p->clip || bar < p->start)
+            continue;
+        c = &clips[p->clip - 1u];
+        if (!c->used || !c->bars || c->bars > MAXCLIPBARS)
+            continue;
+        lt = ((bar - p->start) % c->bars) * TPB + in_bar;
+        {
+            uint32_t sw = swing_ticks(), here = sw && lt % (2u * T16) == T16 ? 0xFFFFFFFFu : lt,
+                     from = sw && lt >= sw && (lt - sw) % (2u * T16) == T16 ? lt - sw : 0xFFFFFFFFu;
+            n = c->n;
+            for (i = 0; i < n && i < CLIPEV; i++)
+                if (c->ev[i].vel && (c->ev[i].tick == here || c->ev[i].tick == from))
+                    seq_event(l, &c->ev[i], t);
+        }
+    }
+}
+
+static void transport_block(uint32_t n)
+{
+    if (sq.stop_req) {
+        sq.stop_req = 0;
+        if (sq.playing) {
+            sq.playing = 0;
+            seq_release();
+            arp_restart();
+            if (set.clock == CLK_INT)
+                midi_out(0xFCu, 0, 0);
+        }
+    }
+    if (sq.play_req) {
+        sq.play_req = 0;
+        seq_release();
+        arp_restart();
+        sq.pos = sq.start_tick;
+        sq.acc = CLK_THR;                        /* the first tick in this block */
+        sq.gen = (uint8_t)(arr_gen + 1u);        /* look the placements up */
+        sq.playing = 1;
+        if (set.clock == CLK_INT)
+            midi_out(0xFAu, 0, 0);
+    }
+    if (!sq.playing)
+        return;
+    sq.acc += (uint32_t)set.bpm * TPQ * n;
+    while (sq.acc >= CLK_THR) {
+        uint32_t t = sq.pos;
+        sq.acc -= CLK_THR;
+        seq_tick(t);
+        {
+            uint32_t s;
+            for (s = 0; s < NSYN; s++)
+                if (arp[s].on)
+                    arp_tick(s, t, 0);           /* playing: the arp on the song's grid */
+        }
+        t++;
+        if (loop_on() && t == (uint32_t)set.loop_b * TPB) {   /* reaching its end (a start past it plays on) */
+            t = (uint32_t)set.loop_a * TPB;
+            seq_release();
+        } else if (t >= MAXBARS * TPB) {
+            t = 0;
+            seq_release();
+        }
+        sq.pos = t;
+    }
+}
+
+/* ------------------------------------------------------------ the hooks --- */
+static void app_audio(int32_t *out, uint32_t n)
+{
+    uint32_t pkt, l, solo = 0, mask = 0;
+    if (sq.silence_req) {                        /* app_audio_stop: silence, every note forgotten, transport off */
+        uint32_t s;
+        sq.silence_req = 0;
+        sq.playing = 0;
+        while (midi_in_take(&pkt, 0))
+            ;
+        memset(sq.key_on, 0, sizeof sq.key_on);
+        memset(sq.midi_on, 0, sizeof sq.midi_on);
+        for (s = 0; s < NSYN; s++)
+            sq.seq_note[s] = 0xFFu;
+        sq.prev_keys = fm1_in.notes;             /* keys held now do not start a note */
+        memset(arp, 0, sizeof arp);
+        for (s = 0; s < NSYN; s++)
+            arp[s].cur = 0xFFu;
+        dsp_silence();
+    }
+    if (sq.was_rec && (!sq.rec || sq.stop_req || sq.play_req))
+        rec_flush();                             /* the take ends this block: held notes into it first */
+    while (midi_in_take(&pkt, 0))
+        midi_in_one(pkt);
+    keys_block();
+    arp_block(n);
+    for (l = 0; l < NLANES; l++)
+        solo |= set.solo[l];
+    for (l = 0; l < NLANES; l++)
+        if (set.mute[l] || (solo && !set.solo[l]))
+            mask |= 1u << l;
+    dsp_mute_mask = (uint8_t)mask;
+    transport_block(n);
+    sq.was_rec = (uint8_t)recording();
+    dsp_render(out, n);
+}
+
+static void app_audio_stop(void) { sq.silence_req = 1; }
+
+static void seq_init(void)                       /* app_init, before the audio starts */
+{
+    uint32_t s;
+    memset(&sq, 0, sizeof sq);
+    for (s = 0; s < NSYN; s++)
+        sq.seq_note[s] = 0xFFu;
+    memset(arp, 0, sizeof arp);
+    for (s = 0; s < NSYN; s++)
+        arp[s].cur = 0xFFu;
+    sq.keys_play = 1;
+    sq.cur_bar = 0xFFFFFFFFu;
+    rq_r = rq_w;
+}

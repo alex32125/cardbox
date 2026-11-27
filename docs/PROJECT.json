@@ -1,0 +1,16 @@
+{
+  "name": "CARDBOX",
+  "title": "Cardbox",
+  "description": "A clip-based groovebox with one drum lane and four subtractive synth lanes, recorded straight into an arrangement timeline.",
+  "kind": "drums",
+  "version": "0.1",
+  "authors": "Alex Wang",
+  "year": 2026,
+  "app_id": "0xCACA0DA8",
+  "features": {
+    "trs_midi": true,
+    "ci": true,
+    "graphify": true
+  },
+  "made": "2026-11-17"
+}

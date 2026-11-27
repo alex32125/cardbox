@@ -1,0 +1,857 @@
+/* SPDX-License-Identifier: GPL-3.0-only
+ * Copyright (C) 2026 Alex Wang */
+/* Cardbox's sound engines, in the audio ISR: eight analog-style drum voices (one per drum, retriggered), one synth
+ * voice per synth lane (mono with glide; POLY comes with the shared voice pool, SPEC.md milestone 4), the metronome
+ * click and the mixer. Floats on the chip's FPU: every function here that touches a float carries FM1_FPU, and so does
+ * every helper it calls (platform.h: an unmarked float helper would run as soft float).
+ *
+ * Costs (rough, per sample): a sounding drum voice ~25 flops, a synth voice ~45 (two naive oscillators, a
+ * zero-delay-feedback state variable filter, two envelopes); idle voices cost nothing. Parameters are read from snd
+ * (bytes the main loop writes; a torn read is impossible) once per block, the envelopes run per sample.
+ *
+ * Silence is exact: a voice whose envelope falls below SILENT stops and clears its filter, and nothing is added for
+ * it, so a released note ends in zeros (tests/app_test.c checks it). */
+
+#define SILENT 1.0e-4f
+#define MIX_GAIN 11000.0f        /* full scale of one voice in Q15 (~ -9.5 dB: eight drums and four synths can meet) */
+
+/* The MASTER pot's output level, Q12 (0 silent .. 4096 full): the main loop writes it (dbx_ui.c master_poll), the
+ * render takes it once a block and ramps the gain from the last block's value to it across the block's 32 frames,
+ * so turning the pot never steps the level (no zipper noise). A word: no torn reads. */
+static volatile uint32_t dsp_master_q12 = 4096u;
+static float dsp_master_g = -1.0f;       /* the gain the last block ended on (ISR only); < 0: none yet, the first
+                                          * block starts at the pot's level (no fade from full at boot) */
+
+static FM1_FPU inline float ex2(float x)       /* 2^x, ~1e-4 relative: exponent bits + a quartic on the fraction */
+{
+    union { float f; uint32_t u; } v;
+    int32_t i;
+    float f;
+    if (x < -30.0f)
+        return 0.0f;
+    if (x > 30.0f)
+        x = 30.0f;
+    i = (int32_t)x;
+    if ((float)i > x)
+        i--;
+    f = x - (float)i;
+    v.f = 1.0f + f * (0.6931472f + f * (0.2402265f + f * (0.0555041f + f * 0.0096181f)));
+    v.u += (uint32_t)i << 23;
+    return v.f;
+}
+
+static FM1_FPU inline float note_hz(float note) { return 440.0f * ex2((note - 69.0f) * (1.0f / 12.0f)); }
+
+static FM1_FPU inline float psine(float p)     /* sine of a phase 0..1 (two parabolas, ~0.06 % THD-ish) */
+{
+    return p < 0.5f ? 16.0f * p * (0.5f - p) : -16.0f * (p - 0.5f) * (1.0f - p);
+}
+
+static FM1_FPU inline float clampf(float x, float lo, float hi) { return x < lo ? lo : x > hi ? hi : x; }
+
+static FM1_FPU inline float softclip(float x)  /* cubic, flat beyond +-1.5 */
+{
+    x = clampf(x, -1.5f, 1.5f);
+    return x - x * x * x * (4.0f / 27.0f);
+}
+
+/* seconds of a time parameter 0..127: 1 ms .. ~8 s, exponential */
+static FM1_FPU inline float ptime(uint32_t p) { return 0.001f * ex2((float)p * (13.0f / 127.0f)); }
+/* the per-sample factor that takes a level to 1 % (-40 dB) in t seconds */
+static FM1_FPU inline float decay_k(float t) { return ex2(-6.644f / (t * (float)FS)); }
+
+static uint32_t dsp_rng = 0x9E3779B9u;
+static FM1_FPU inline float noise(void)
+{
+    dsp_rng ^= dsp_rng << 13;
+    dsp_rng ^= dsp_rng >> 17;
+    dsp_rng ^= dsp_rng << 5;
+    return (float)(int32_t)dsp_rng * (1.0f / 2147483648.0f);
+}
+
+/* ---------------------------------------------------------------- drums --- */
+/* one voice model for all eight: a sine with a falling pitch, plus filtered noise, through an exponential decay.
+ * The drum's character is its row here; TUNE, DECAY, TONE, SNAP, DRIVE shape it. */
+typedef struct {
+    float hz, sweep, pdecay, adecay, noise, nlp;   /* base pitch, pitch sweep (x base), its decay s, amp decay s,
+                                                    * noise mix, noise colour (0 dark .. 1 bright) */
+    uint8_t hp, bursts;                            /* noise high-passed (hats); clap bursts */
+} drum_model_t;
+static const drum_model_t DRUM_MODEL[NDRUM] = {
+    {50.0f, 3.0f, 0.030f, 0.40f, 0.02f, 0.30f, 0, 0},     /* kick */
+    {185.0f, 1.0f, 0.020f, 0.18f, 0.65f, 0.70f, 0, 0},    /* snare */
+    {1100.0f, 0.0f, 0.010f, 0.20f, 1.00f, 0.60f, 0, 3},   /* clap */
+    {0.0f, 0.0f, 0.010f, 0.05f, 1.00f, 0.90f, 1, 0},      /* closed hat */
+    {0.0f, 0.0f, 0.010f, 0.40f, 1.00f, 0.90f, 1, 0},      /* open hat */
+    {105.0f, 0.7f, 0.050f, 0.32f, 0.05f, 0.40f, 0, 0},    /* low tom */
+    {170.0f, 0.7f, 0.040f, 0.26f, 0.05f, 0.40f, 0, 0},    /* high tom */
+    {820.0f, 0.3f, 0.004f, 0.03f, 0.15f, 0.80f, 0, 0},    /* rim */
+};
+
+typedef struct {
+    float ph, hz, sweep, pk, penv;   /* sine phase, base Hz, sweep depth, pitch env factor, pitch env */
+    float amp, ak, nmix, nk, nlp;    /* amp env, its factor, noise mix, noise filter coefficient, its state */
+    float gain, drive, l, r;         /* velocity x level, drive, pan gains */
+    float ph2, t2, t2inc;            /* the second tone: its phase, level, increment */
+    uint32_t bt, bursts;             /* samples to the next clap burst; clap bursts left */
+    uint8_t on, hp;
+} drum_voice_t;
+static drum_voice_t dv[NDRUM];
+
+static FM1_FPU __attribute__((noinline)) void drum_trig(uint32_t d, uint32_t vel)
+{
+    const drum_model_t *m = &DRUM_MODEL[d];
+    const uint8_t *p = snd.drum[d];
+    drum_voice_t *v = &dv[d];
+    float vs = (float)p[DP_VELO] * (1.0f / 127.0f), vg = 1.0f - vs + vs * (float)vel * (1.0f / 127.0f);
+    float pan = (float)p[DP_PAN] * (1.0f / 127.0f), tone = (float)p[DP_TONE] * (1.0f / 127.0f);
+    v->hz = m->hz * ex2(((float)p[DP_TUNE] - 64.0f) * (1.0f / 64.0f));       /* +-1 octave */
+    {                                            /* SWEEP: the model's sweep x1/4 .. x4, and more above the middle */
+        float sw = ((float)p[DP_SWEEP] - 64.0f) * (1.0f / 32.0f);
+        v->sweep = m->sweep * ex2(sw) + (sw > 0.0f ? sw : 0.0f);
+    }
+    v->pk = decay_k(m->pdecay * ex2(((float)p[DP_STIME] - 64.0f) * (1.0f / 32.0f)));   /* SWP TIME x1/4 .. x4 */
+    v->penv = 1.0f;
+    v->ph = 0.0f;
+    v->ak = decay_k(m->adecay * ex2(((float)p[DP_DECAY] - 64.0f) * (1.0f / 32.0f)));   /* x1/4 .. x4 */
+    v->amp = 1.0f;
+    v->nmix = clampf(m->noise + ((float)p[DP_SNAP] - 40.0f) * (1.0f / 160.0f), 0.0f, 1.0f);
+    v->nk = clampf((m->nlp * 0.5f + tone * 0.5f) * ex2(((float)p[DP_NCOL] - 64.0f) * (1.0f / 40.0f)), 0.02f, 0.98f);
+    v->t2 = (float)p[DP_T2LVL] * (0.8f / 127.0f);   /* TONE 2: a second sine, a fifth up (T2 PITCH: x1/4 .. x4) */
+    v->t2inc = (m->hz > 0.0f ? v->hz : 400.0f * ex2(((float)p[DP_TUNE] - 64.0f) * (1.0f / 64.0f))) * 1.5f *
+               ex2(((float)p[DP_T2PITCH] - 64.0f) * (1.0f / 32.0f)) * (1.0f / (float)FS);
+    v->ph2 = 0.0f;
+    v->hp = m->hp;
+    v->gain = vg * (float)p[DP_LEVEL] * (1.0f / 100.0f);
+    v->drive = 1.0f + (float)p[DP_DRIVE] * (4.0f / 127.0f);
+    v->l = clampf(2.0f - 2.0f * pan, 0.0f, 1.0f);
+    v->r = clampf(2.0f * pan, 0.0f, 1.0f);
+    v->bt = 441u;
+    v->bursts = m->bursts;
+    v->on = 1;
+    if (p[DP_CHOKE]) {                           /* a choke group: the others in it fade out in ~4 ms */
+        uint32_t e;
+        for (e = 0; e < NDRUM; e++)
+            if (e != d && dv[e].on && snd.drum[e][DP_CHOKE] == p[DP_CHOKE]) {
+                dv[e].ak = decay_k(0.004f);
+                dv[e].bursts = 0;
+            }
+    }
+}
+
+/* ---------------------------------------------------------------- synths --- */
+/* One voice per lane, an engine before the filter (ANALOG: two oscillators, a sub, sync, ring; FM: a carrier and a
+ * modulator with feedback, its index swept by the filter envelope; PLUCK: a Karplus-Strong string in the pool;
+ * SUPERSAW: seven detuned saws and a sub; ORGAN: four drawbars, a percussion click, vibrato), then the state variable
+ * filter (2-pole low, high, band, or 4-pole low, with drive in front), the amp envelope. Modulation once a block: the
+ * LFOs, the mod envelope (attack, decay), glide. */
+#define NSTACK 8u
+#define PK_N 2048u               /* a pluck's string: up to 2048 samples (down to ~22 Hz) */
+static float pk_buf[NSYN][PK_N] __attribute__((section(".pool")));
+static const float RATIO_VAL[NRATIO] = {0.5f, 1.0f, 1.5f, 2.0f, 2.5f, 3.0f, 3.5f, 4.0f,
+                                        5.0f, 6.0f, 7.0f, 8.0f, 9.0f, 10.0f, 12.0f, 14.0f};
+static const float SAW_DET[7] = {-1.0f, -0.68f, -0.34f, 0.0f, 0.34f, 0.68f, 1.0f};
+typedef struct {
+    float ph1, ph2, ph3, hz, hz_to;  /* oscillator phases (ph3: the sub), pitch now and gliding to */
+    float sph[7];                    /* the supersaw's phases */
+    float env, fenv, menv;           /* amp, filter and mod envelopes 0..1 */
+    float ic1, ic2, ic3, ic4;        /* the filter's integrators (3, 4: the 4-pole's second stage) */
+    float lfo_ph, lfo, sh, lfo2_ph, lfo2, sh2, vib_ph;
+    float fbm, perc, plast;          /* FM feedback, the organ's percussion, the string's last sample */
+    float vel;
+    uint32_t pw;                     /* the string's write index */
+    uint8_t ast, fst, mst;           /* envelope stage: 0 idle, 1 attack, 2 decay/sustain, 3 release */
+    uint8_t note, n;                 /* the sounding note; notes held (the stack) */
+    uint8_t stack[NSTACK];           /* held notes, the newest last: mono plays the top one */
+    uint8_t stack_vel[NSTACK];
+} syn_voice_t;
+static syn_voice_t sv[NSYN];
+
+static FM1_FPU inline float frac1(float x)      /* x mod 1, into 0..1 */
+{
+    float f = x - (float)(int32_t)x;
+    return f < 0.0f ? f + 1.0f : f;
+}
+
+/* a pluck: the string filled with a burst of noise, low-passed (BRIGHT) and combed (PICK: the picking point) */
+static FM1_FPU __attribute__((noinline)) void pluck_excite(uint32_t s, const uint8_t *p, float hz)
+{
+    syn_voice_t *v = &sv[s];
+    float *b = pk_buf[s], a = 0.08f + (float)p[SP_E2] * (0.92f / 127.0f), y = 0.0f, len = (float)FS / hz;
+    float g = 1.0f + 2.0f * (1.0f - a);
+    uint32_t n, i, d, at;
+    if (len > (float)(PK_N - 4u))
+        len = (float)(PK_N - 4u);
+    n = (uint32_t)len + 2u;
+    at = v->pw + PK_N - n;
+    for (i = 0; i < n; i++) {
+        y += (noise() - y) * a;
+        b[(at + i) & (PK_N - 1u)] = y * g;
+    }
+    d = (uint32_t)(len * (float)p[SP_E3] * (0.5f / 127.0f));
+    if (d)
+        for (i = n - 1u; i >= d; i--)
+            b[(at + i) & (PK_N - 1u)] -= b[(at + i - d) & (PK_N - 1u)];
+    {   /* no DC: the string's loop keeps whatever average the burst had (its filter passes DC), and a low-passed burst
+         * of one period can average a good part of its swing: an offset that eats headroom, thumps at the note's end
+         * and, filtered down to the fundamental, can drown the tone (no zero crossings at all). Once a note, not a
+         * sample: the divide is fine here */
+        float m = 0.0f;
+        for (i = 0; i < n; i++)
+            m += b[(at + i) & (PK_N - 1u)];
+        m *= 1.0f / (float)n;
+        for (i = 0; i < n; i++)
+            b[(at + i) & (PK_N - 1u)] -= m;
+    }
+    v->plast = 0.0f;
+}
+
+static FM1_FPU void syn_gate(uint32_t s, uint32_t note, uint32_t vel, int legato)
+{
+    syn_voice_t *v = &sv[s];
+    const uint8_t *p = snd.syn[s];
+    uint32_t j;
+    v->hz_to = note_hz((float)note);
+    if (!legato || !p[SP_GLIDE] || v->ast == 0u)
+        v->hz = v->hz_to;
+    v->note = (uint8_t)note;
+    if (!legato || v->ast == 0u || v->ast == 3u) {
+        v->ast = v->fst = v->mst = 1;
+        v->perc = 1.0f;
+        v->vel = (float)vel * (1.0f / 127.0f);
+        if (v->env < SILENT) {                   /* from silence: the filter and oscillators from rest */
+            v->ic1 = v->ic2 = v->ic3 = v->ic4 = 0.0f;
+            v->ph1 = v->ph2 = v->ph3 = 0.0f;
+            v->fbm = 0.0f;
+            v->menv = 0.0f;
+            for (j = 0; j < 7u; j++)
+                v->sph[j] = 0.5f + 0.5f * noise();
+        }
+    }
+    if (p[SP_ENGINE] == EN_PLUCK)                /* a string is plucked by every note, legato too */
+        pluck_excite(s, p, v->hz_to);
+}
+
+static FM1_FPU __attribute__((noinline)) void syn_note_on(uint32_t s, uint32_t note, uint32_t vel)
+{
+    syn_voice_t *v = &sv[s];
+    uint32_t i, j;
+    for (i = 0; i < v->n; i++)                   /* again: to the top */
+        if (v->stack[i] == note) {
+            for (j = i; j + 1u < v->n; j++) {
+                v->stack[j] = v->stack[j + 1u];
+                v->stack_vel[j] = v->stack_vel[j + 1u];
+            }
+            v->n--;
+            break;
+        }
+    if (v->n == NSTACK) {                        /* full: the oldest goes */
+        for (j = 0; j + 1u < NSTACK; j++) {
+            v->stack[j] = v->stack[j + 1u];
+            v->stack_vel[j] = v->stack_vel[j + 1u];
+        }
+        v->n--;
+    }
+    v->stack[v->n] = (uint8_t)note;
+    v->stack_vel[v->n] = (uint8_t)vel;
+    v->n++;
+    syn_gate(s, note, vel, v->n > 1u);
+}
+
+static FM1_FPU __attribute__((noinline)) void syn_note_off(uint32_t s, uint32_t note)
+{
+    syn_voice_t *v = &sv[s];
+    uint32_t i, j;
+    for (i = 0; i < v->n; i++)
+        if (v->stack[i] == note) {
+            for (j = i; j + 1u < v->n; j++) {
+                v->stack[j] = v->stack[j + 1u];
+                v->stack_vel[j] = v->stack_vel[j + 1u];
+            }
+            v->n--;
+            break;
+        }
+    if (!v->n) {
+        if (v->ast && v->ast != 3u)
+            v->ast = v->fst = 3;                 /* release */
+    } else if (v->stack[v->n - 1u] != v->note)   /* back to the note still held, legato */
+        syn_gate(s, v->stack[v->n - 1u], v->stack_vel[v->n - 1u], 1);
+}
+
+static FM1_FPU void syn_release_all(uint32_t s)
+{
+    sv[s].n = 0;
+    if (sv[s].ast && sv[s].ast != 3u)
+        sv[s].ast = sv[s].fst = 3;
+}
+
+/* one envelope sample: attack linear, decay and release exponential */
+static FM1_FPU inline float env_step(float e, uint8_t *st, float a_inc, float d_k, float sus, float r_k)
+{
+    switch (*st) {
+    case 1:
+        e += a_inc;
+        if (e >= 1.0f) {
+            e = 1.0f;
+            *st = 2;
+        }
+        return e;
+    case 2:
+        return sus + (e - sus) * d_k;
+    case 3:
+        e *= r_k;
+        if (e < SILENT) {
+            e = 0.0f;
+            *st = 0;
+        }
+        return e;
+    default:
+        return 0.0f;
+    }
+}
+
+static FM1_FPU inline float osc(uint32_t wave, float ph, float pw)
+{
+    switch (wave) {
+    case 0: return 2.0f * ph - 1.0f;
+    case 1: return ph < pw ? 1.0f : -1.0f;
+    case 2: return ph < 0.5f ? 4.0f * ph - 1.0f : 3.0f - 4.0f * ph;
+    default: return psine(ph);
+    }
+}
+
+static FM1_FPU inline float lfo_shape(uint32_t shape, float ph, float sh)
+{
+    return shape == 0u ? (ph < 0.5f ? 4.0f * ph - 1.0f : 3.0f - 4.0f * ph) : shape == 1u ? (ph < 0.5f ? 1.0f : -1.0f)
+                                                                                          : sh;
+}
+
+static FM1_FPU inline float pow32(float k)      /* k^32 (a block of the per-sample factor) without a pow */
+{
+    k *= k;
+    k *= k;
+    k *= k;
+    k *= k;
+    return k * k;
+}
+
+/* one synth lane's block into the float bus (l, r) */
+static FM1_FPU __attribute__((noinline)) void syn_render(uint32_t s, float *bl, float *br, uint32_t n, float lg,
+                                                          float rg)
+{
+    syn_voice_t *v = &sv[s];
+    const uint8_t *p = snd.syn[s];
+    float a_inc, d_k, sus, r_k, fa_inc, fd_k, fsus, fr_k, semis, f1, f2, inc1, inc2, pw, cut, g, k, a1, a2, a3, mix,
+        nz, amp, keyt, mamt, l2, tmb = 0.0f, cutmod = 0.0f, pwmod = 0.0f, lvlmod = 1.0f, drive = 1.0f, idrive = 1.0f;
+    float e_a = 0.0f, e_b = 0.0f, e_c = 0.0f, e_d = 0.0f, incs[7], db[4];
+    uint32_t i, j, eng = p[SP_ENGINE] % NENG, w1 = p[SP_WAVE1], w2 = p[SP_WAVE2], ft = p[SP_FTYPE] & 3u, hmax = 8u;
+    if (!v->ast)
+        return;
+    a_inc = 1.0f / (ptime(p[SP_A]) * (float)FS);
+    d_k = decay_k(ptime(p[SP_D]));
+    sus = (float)p[SP_S] * (1.0f / 127.0f);
+    r_k = decay_k(ptime(p[SP_R]));
+    fa_inc = 1.0f / (ptime(p[SP_FA]) * (float)FS);
+    fd_k = decay_k(ptime(p[SP_FD]));
+    fsus = (float)p[SP_FS] * (1.0f / 127.0f);
+    fr_k = decay_k(ptime(p[SP_FR]));
+    /* the LFOs, once a block: 0.05 .. 20 Hz */
+    v->lfo_ph += 0.05f * ex2((float)p[SP_LRATE] * (8.64f / 127.0f)) * (float)n * (1.0f / (float)FS);
+    if (v->lfo_ph >= 1.0f) {
+        v->lfo_ph -= 1.0f;
+        v->sh = noise();
+    }
+    v->lfo = lfo_shape(p[SP_LSHAPE], v->lfo_ph, v->sh);
+    v->lfo2_ph += 0.05f * ex2((float)p[SP_L2RATE] * (8.64f / 127.0f)) * (float)n * (1.0f / (float)FS);
+    if (v->lfo2_ph >= 1.0f) {
+        v->lfo2_ph -= 1.0f;
+        v->sh2 = noise();
+    }
+    v->lfo2 = lfo_shape(p[SP_L2SHAPE], v->lfo2_ph, v->sh2);
+    /* the mod envelope, once a block: a linear attack, an exponential decay to nothing */
+    if (v->mst == 1u) {
+        v->menv += (float)n / (ptime(p[SP_MA]) * (float)FS);
+        if (v->menv >= 1.0f) {
+            v->menv = 1.0f;
+            v->mst = 2;
+        }
+    } else if (v->mst == 2u) {
+        v->menv *= pow32(decay_k(ptime(p[SP_MD])));
+        if (v->menv < SILENT) {
+            v->menv = 0.0f;
+            v->mst = 0;
+        }
+    }
+    /* where the mod envelope and LFO 2 go */
+    mamt = ((float)p[SP_MAMT] - 64.0f) * (1.0f / 64.0f) * v->menv;
+    l2 = v->lfo2 * (float)p[SP_L2AMT] * (1.0f / 127.0f);
+    semis = v->lfo * (float)p[SP_LPITCH] * (12.0f / 127.0f);
+    switch (p[SP_MDEST]) {
+    case 0: semis += mamt * 24.0f; break;
+    case 1: cutmod += mamt * 6.0f; break;
+    case 2: pwmod += mamt * 0.45f; break;
+    default: tmb += mamt; break;
+    }
+    switch (p[SP_L2DEST]) {
+    case 0: semis += l2 * 12.0f; break;
+    case 1: cutmod += l2 * 3.0f; break;
+    case 2: pwmod += l2 * 0.4f; break;
+    case 3: lvlmod = 1.0f - (float)p[SP_L2AMT] * (1.0f / 127.0f) * (0.5f + 0.5f * v->lfo2); break;
+    default: tmb += l2; break;
+    }
+    if (eng == EN_ORGAN && p[SP_E6]) {           /* the organ's vibrato: 6.5 Hz, up to a third of a semitone */
+        v->vib_ph += 6.5f * (float)n * (1.0f / (float)FS);
+        if (v->vib_ph >= 1.0f)
+            v->vib_ph -= 1.0f;
+        semis += psine(v->vib_ph) * (float)p[SP_E6] * (0.35f / 127.0f);
+    }
+    /* glide: a time constant from the parameter, per block */
+    if (v->hz != v->hz_to) {
+        float bk = p[SP_GLIDE] ? pow32(decay_k(ptime(p[SP_GLIDE]) * 0.5f)) : 0.0f;
+        v->hz = v->hz_to + (v->hz - v->hz_to) * bk;
+        if (v->hz - v->hz_to < 0.01f && v->hz_to - v->hz < 0.01f)
+            v->hz = v->hz_to;
+    }
+    f1 = v->hz * ex2(semis * (1.0f / 12.0f));
+    if (eng == EN_FM)
+        f2 = f1 * RATIO_VAL[p[SP_E1] % NRATIO] * (1.0f + ((float)p[SP_E5] - 64.0f) * (0.03f / 64.0f));
+    else
+        f2 = f1 * ex2(((float)p[SP_COARSE] - 24.0f) * (1.0f / 12.0f) + ((float)p[SP_DETUNE] - 64.0f) * (1.0f / 1536.0f));
+    inc1 = clampf(f1 * (1.0f / (float)FS), 0.0f, 0.45f);
+    inc2 = clampf(f2 * (1.0f / (float)FS), 0.0f, 0.45f);
+    pw = clampf(0.5f + ((float)p[SP_PW] - 64.0f) * (0.45f / 64.0f) + v->lfo * (float)p[SP_LPW] * (0.4f / 127.0f) + pwmod,
+                0.05f, 0.95f);
+    /* the cutoff, once a block: 20 Hz .. 16 kHz, plus the filter envelope (+-7 octaves), the LFOs and the mod envelope,
+     * key tracking, velocity */
+    keyt = ((float)v->note - 60.0f) * (1.0f / 12.0f) * (float)p[SP_KEYTRK] * (1.0f / 127.0f);
+    cut = (float)p[SP_CUT] * (9.64f / 127.0f) + ((float)p[SP_FENV] - 64.0f) * (7.0f / 64.0f) * v->fenv +
+          v->lfo * (float)p[SP_LCUT] * (3.0f / 127.0f) + keyt + cutmod + v->vel * (float)p[SP_VCUT] * (4.0f / 127.0f);
+    cut = clampf(20.0f * ex2(cut), 20.0f, 16000.0f);
+    g = cut * (3.14159265f / (float)FS);
+    g = g * (15.0f - g * g) / (15.0f - 6.0f * g * g);          /* tan(), Pade, < 0.3 % up to 16 kHz */
+    k = 2.0f - 1.96f * (float)p[SP_RES] * (1.0f / 127.0f);     /* damping: 2 (none) .. 0.04 (near self-osc.) */
+    a1 = 1.0f / (1.0f + g * (g + k));
+    a2 = g * a1;
+    a3 = g * a2;
+    mix = (float)p[SP_MIX] * (1.0f / 127.0f);
+    nz = (float)p[SP_NOISE] * (1.0f / 127.0f);
+    if (p[SP_FDRIVE]) {
+        drive = 1.0f + (float)p[SP_FDRIVE] * (4.0f / 127.0f);
+        idrive = 1.0f / (1.0f + (float)p[SP_FDRIVE] * (1.5f / 127.0f));
+    }
+    {
+        float vs = (float)p[SP_VELO] * (1.0f / 127.0f);
+        amp = (1.0f - vs + vs * v->vel) * (float)p[SP_LEVEL] * (1.0f / 100.0f) * 0.7f * lvlmod;
+    }
+    /* the engine's own, once a block */
+    switch (eng) {
+    case EN_ANALOG:
+        mix = clampf(mix + tmb * 0.5f, 0.0f, 1.0f);
+        e_a = (float)p[SP_E1] * (0.8f / 127.0f);                 /* sub level */
+        e_b = inc1 * (p[SP_E2] ? 0.25f : 0.5f);                    /* its increment */
+        e_c = inc1 > 0.0f ? inc2 / inc1 : 1.0f;                    /* osc 2 against osc 1 (sync) */
+        e_d = (float)p[SP_E4] * (1.0f / 127.0f);                 /* ring */
+        break;
+    case EN_FM:
+        e_a = clampf((float)p[SP_E2] * (6.0f / 127.0f) + ((float)p[SP_E3] - 64.0f) * (6.0f / 64.0f) * v->fenv +
+                     tmb * 6.0f, 0.0f, 12.0f) * (1.0f / 6.2831853f);   /* the index, in cycles */
+        e_b = (float)p[SP_E4] * (0.8f / 127.0f);                 /* feedback */
+        break;
+    case EN_PLUCK:
+        e_a = clampf((float)FS / (f1 > 20.0f ? f1 : 20.0f) - 0.5f, 2.0f, (float)(PK_N - 4u));   /* the string's
+                                                                * length (the loop's averaging adds half a sample) */
+        {                                        /* DAMP: the ring to -40 dB in 0.05 .. 10 s at any pitch (the
+                                                  * loop's gain is per trip round the string) */
+            float t = 0.05f * ex2(clampf((float)p[SP_E1] + tmb * 40.0f, 0.0f, 127.0f) * (7.6f / 127.0f));
+            e_b = ex2(-6.644f * e_a / (t * (float)FS));
+        }
+        e_c = 0.2f + (float)p[SP_E4] * (0.6f / 127.0f);          /* body */
+        break;
+    case EN_SUPER:
+        e_a = clampf((float)p[SP_E1] * (0.6f / 127.0f) + tmb * 0.6f, 0.0f, 1.2f);   /* the spread, semitones */
+        for (j = 0; j < 7u; j++)
+            incs[j] = clampf(inc1 * ex2(SAW_DET[j] * e_a * (1.0f / 12.0f)), 0.0f, 0.45f);
+        e_b = 0.25f + (float)p[SP_E2] * (0.75f / 127.0f);        /* the centre saw */
+        e_c = (1.0f - (float)p[SP_E2] * (0.6f / 127.0f)) * 0.3f; /* the six around it */
+        e_d = (float)p[SP_E3] * (0.6f / 127.0f);                 /* sub */
+        break;
+    default:                                     /* ORGAN: drawbars 16' 8' 4' 2' of a phase at half the pitch */
+        for (j = 0; j < 4u; j++)
+            db[j] = (float)p[SP_E1 + j] * (0.32f / 127.0f);
+        db[2] = clampf(db[2] + tmb * 0.32f, 0.0f, 0.32f);
+        e_a = (float)p[SP_E5] * (0.6f / 127.0f) * v->perc;       /* the percussion (the 3rd harmonic of 8') */
+        while (hmax > 1u && inc1 * 0.5f * (float)hmax > 0.45f)
+            hmax >>= 1;                          /* no harmonic past Nyquist */
+        break;
+    }
+    for (i = 0; i < n; i++) {
+        float x, v1, v2, v3, y, o;
+        v->env = env_step(v->env, &v->ast, a_inc, d_k, sus, r_k);
+        v->fenv = env_step(v->fenv, &v->fst, fa_inc, fd_k, fsus, fr_k);
+        switch (eng) {
+        case EN_ANALOG: {
+            float o1, o2;
+            v->ph1 += inc1;
+            v->ph2 += inc2;
+            if (v->ph1 >= 1.0f) {
+                v->ph1 -= 1.0f;
+                if (p[SP_E3])                    /* hard sync: osc 2 restarts with osc 1 */
+                    v->ph2 = v->ph1 * e_c;
+            }
+            if (v->ph2 >= 1.0f)
+                v->ph2 -= 1.0f;
+            o1 = osc(w1, v->ph1, pw);
+            o2 = osc(w2, v->ph2, pw);
+            x = o1 * (1.0f - mix) + o2 * mix;
+            if (e_d > 0.0f)
+                x += (o1 * o2 - x) * e_d;
+            if (e_a > 0.0f) {
+                v->ph3 += e_b;
+                if (v->ph3 >= 1.0f)
+                    v->ph3 -= 1.0f;
+                x += (v->ph3 < 0.5f ? e_a : -e_a);
+            }
+            break;
+        }
+        case EN_FM: {
+            float mo;
+            v->ph1 += inc1;
+            if (v->ph1 >= 1.0f)
+                v->ph1 -= 1.0f;
+            v->ph2 += inc2;
+            if (v->ph2 >= 1.0f)
+                v->ph2 -= 1.0f;
+            mo = psine(frac1(v->ph2 + v->fbm * e_b));
+            v->fbm = mo;
+            x = psine(frac1(v->ph1 + e_a * mo));
+            break;
+        }
+        case EN_PLUCK: {
+            float *b = pk_buf[s], pos = (float)(v->pw + PK_N) - e_a, fr, s0, s1;
+            uint32_t ip = (uint32_t)pos;
+            fr = pos - (float)ip;
+            s0 = b[ip & (PK_N - 1u)];
+            s1 = b[(ip + 1u) & (PK_N - 1u)];
+            x = s0 + (s1 - s0) * fr;
+            b[v->pw] = e_b * (e_c * x + (1.0f - e_c) * v->plast);
+            v->plast = x;
+            v->pw = (v->pw + 1u) & (PK_N - 1u);
+            x *= 1.6f;
+            break;
+        }
+        case EN_SUPER: {
+            float side = 0.0f;
+            for (j = 0; j < 7u; j++) {
+                v->sph[j] += incs[j];
+                if (v->sph[j] >= 1.0f)
+                    v->sph[j] -= 1.0f;
+                if (j != 3u)
+                    side += 2.0f * v->sph[j] - 1.0f;
+            }
+            x = (2.0f * v->sph[3] - 1.0f) * e_b + side * e_c;
+            if (e_d > 0.0f) {
+                v->ph3 += inc1 * 0.5f;
+                if (v->ph3 >= 1.0f)
+                    v->ph3 -= 1.0f;
+                x += (v->ph3 < 0.5f ? e_d : -e_d);
+            }
+            break;
+        }
+        default: {
+            float ph;
+            v->ph1 += inc1 * 0.5f;
+            if (v->ph1 >= 1.0f)
+                v->ph1 -= 1.0f;
+            ph = v->ph1;
+            x = db[0] * psine(ph) + db[1] * psine(frac1(ph * 2.0f));
+            if (hmax >= 4u)
+                x += db[2] * psine(frac1(ph * 4.0f));
+            if (hmax >= 8u) {
+                x += db[3] * psine(frac1(ph * 8.0f));
+                if (e_a > 0.0f)
+                    x += e_a * psine(frac1(ph * 6.0f));
+            }
+            break;
+        }
+        }
+        if (nz > 0.0f)
+            x += noise() * nz;
+        if (drive > 1.0f)
+            x = softclip(x * drive) * idrive;
+        v3 = x - v->ic2;                         /* the ZDF state variable filter (Simper) */
+        v1 = a1 * v->ic1 + a2 * v3;
+        v2 = v->ic2 + a2 * v->ic1 + a3 * v3;
+        v->ic1 = 2.0f * v1 - v->ic1;
+        v->ic2 = 2.0f * v2 - v->ic2;
+        switch (ft) {
+        case 1: y = x - k * v1 - v2; break;      /* high-pass */
+        case 2: y = v1; break;                   /* band-pass */
+        case 3: {                                /* 4-pole: a second low-pass stage */
+            float u1, u2, u3 = v2 - v->ic4;
+            u1 = a1 * v->ic3 + a2 * u3;
+            u2 = v->ic4 + a2 * v->ic3 + a3 * u3;
+            v->ic3 = 2.0f * u1 - v->ic3;
+            v->ic4 = 2.0f * u2 - v->ic4;
+            y = u2;
+            break;
+        }
+        default: y = v2; break;
+        }
+        o = y * v->env * amp;
+        bl[i] += o * lg;
+        br[i] += o * rg;
+    }
+    if (eng == EN_ORGAN)                         /* the percussion fades (0.22 s) */
+        v->perc *= pow32(decay_k(0.22f));
+    if (!v->ast) {                               /* released to silence: rest, so the next note starts clean */
+        v->env = v->fenv = v->menv = 0.0f;
+        v->ic1 = v->ic2 = v->ic3 = v->ic4 = 0.0f;
+        v->fbm = 0.0f;
+        v->fst = v->mst = 0;
+    }
+}
+
+/* ------------------------------------------------------------ the click --- */
+static struct {
+    float ph, inc, amp, k;
+} click;
+
+static FM1_FPU __attribute__((noinline)) void click_trig(int accent)
+{
+    click.ph = 0.0f;
+    click.inc = (accent ? 1600.0f : 1000.0f) * (1.0f / (float)FS);
+    click.amp = accent ? 0.5f : 0.32f;
+    click.k = decay_k(0.025f);
+}
+
+/* ------------------------------------------------------------ the mixer --- */
+static FM1_FPU inline void pan_gains(uint32_t pan, uint32_t lvl, float *l, float *r)
+{
+    float p = (float)pan * (1.0f / 127.0f), g = (float)lvl * (1.0f / 100.0f);
+    *l = clampf(2.0f - 2.0f * p, 0.0f, 1.0f) * g;
+    *r = clampf(2.0f * p, 0.0f, 1.0f) * g;
+}
+
+static uint8_t dsp_mute_mask;    /* lanes silenced by mute or solo (the ISR computes it once a block) */
+
+/* ------------------------------------------------------------- the FX --- */
+/* Each lane renders into a bus of its own, which takes its drive, crush and lo-fi (set.lfx, all off at 0) and sends
+ * to a tempo-synced ping-pong delay. The delay keeps 16-bit samples in the pool (2 x 32768: 0.74 s; longer times are
+ * held at that); its feedback path runs through a one-pole low-pass (TONE) and crosses over between the sides
+ * (WIDTH). A stored sample is truncated towards zero, so a tail decays to exact zeros, and the delay stops running
+ * once a whole buffer has read back silent with nothing sent to it. */
+#define DLY_N 32768u
+static int16_t dly_buf[2][DLY_N] __attribute__((section(".pool")));
+static struct {
+    uint32_t w, len, zero_run;
+    float lp_l, lp_r;
+    uint8_t bpm, time;           /* what len was worked out for */
+} dly = {0, 0, DLY_N, 0.0f, 0.0f, 0, 0xFF};
+static struct {
+    uint32_t cnt;
+    float hl, hr;
+} lofi[NLANES];
+
+static FM1_FPU __attribute__((noinline)) void dly_set_len(void)   /* (a divide: only when the tempo or time moves) */
+{
+    uint32_t len = (uint32_t)((float)FS * 15.0f / (float)set.bpm * (float)DT_SIXTEENTHS[set.dly[0] % NDT]);
+    dly.len = len < 64u ? 64u : len > DLY_N - 1u ? DLY_N - 1u : len;
+    dly.bpm = set.bpm;
+    dly.time = set.dly[0];
+}
+
+static FM1_FPU __attribute__((noinline)) void lane_fx(uint32_t l, float *xl, float *xr, float *sl, float *sr,
+                                                      uint32_t n)
+{
+    const uint8_t *f = set.lfx[l];
+    uint32_t i;
+    if (f[1]) {                                  /* drive: up to x7 into the soft clip, the level kept */
+        float g = 1.0f + (float)f[1] * (6.0f / 127.0f), back = 1.0f / (1.0f + (float)f[1] * (0.6f / 127.0f));
+        for (i = 0; i < n; i++) {
+            xl[i] = softclip(xl[i] * g) * back;
+            xr[i] = softclip(xr[i] * g) * back;
+        }
+    }
+    if (f[2]) {                                  /* crush: 16 .. 3 bits */
+        float q = ex2(15.0f - (float)f[2] * (13.0f / 127.0f)), iq = 1.0f / q;
+        for (i = 0; i < n; i++) {
+            xl[i] = (float)(int32_t)(xl[i] * q) * iq;
+            xr[i] = (float)(int32_t)(xr[i] * q) * iq;
+        }
+    }
+    if (f[3]) {                                  /* lo-fi: each sample held 1 .. 32 times */
+        uint32_t hold = 1u + (uint32_t)f[3] / 4u;
+        for (i = 0; i < n; i++) {
+            if (lofi[l].cnt == 0u) {
+                lofi[l].hl = xl[i];
+                lofi[l].hr = xr[i];
+                lofi[l].cnt = hold;
+            }
+            lofi[l].cnt--;
+            xl[i] = lofi[l].hl;
+            xr[i] = lofi[l].hr;
+        }
+    }
+    if (f[0]) {                                  /* the delay send */
+        float s = (float)f[0] * (1.0f / 127.0f);
+        for (i = 0; i < n; i++) {
+            sl[i] += xl[i] * s;
+            sr[i] += xr[i] * s;
+        }
+    }
+}
+
+static FM1_FPU __attribute__((noinline)) void dly_run(const float *sl, const float *sr, float *ml, float *mr,
+                                                      uint32_t n, int fed)
+{
+    float fb = (float)set.dly[1] * (0.9f / 127.0f), tone = 0.08f + (float)set.dly[2] * (0.92f / 127.0f),
+          w = (float)set.dly[3] * (1.0f / 127.0f);
+    uint32_t i, quiet = 1;
+    if (dly.bpm != set.bpm || dly.time != set.dly[0])
+        dly_set_len();
+    for (i = 0; i < n; i++) {
+        uint32_t r = (dly.w + DLY_N - dly.len) & (DLY_N - 1u);
+        float dl = (float)dly_buf[0][r] * (1.0f / 32768.0f), dr = (float)dly_buf[1][r] * (1.0f / 32768.0f), nl, nr;
+        if (dly_buf[0][r] | dly_buf[1][r])
+            quiet = 0;
+        dly.lp_l += (dl - dly.lp_l) * tone;
+        dly.lp_r += (dr - dly.lp_r) * tone;
+        nl = sl[i] + fb * (dly.lp_r * w + dly.lp_l * (1.0f - w));   /* ping-pong: each side feeds the other */
+        nr = sr[i] + fb * (dly.lp_l * w + dly.lp_r * (1.0f - w));
+        dly_buf[0][dly.w] = (int16_t)clampf(nl * 32768.0f, -32767.0f, 32767.0f);
+        dly_buf[1][dly.w] = (int16_t)clampf(nr * 32768.0f, -32767.0f, 32767.0f);
+        dly.w = (dly.w + 1u) & (DLY_N - 1u);
+        ml[i] += dl * 0.8f;
+        mr[i] += dr * 0.8f;
+    }
+    dly.zero_run = quiet && !fed ? dly.zero_run + n : 0u;
+    if (dly.zero_run >= DLY_N)                   /* silent all the way round: rest, the filters too */
+        dly.lp_l = dly.lp_r = 0.0f;
+}
+
+/* everything that sounds, n frames into out (Q15 stereo) */
+static FM1_FPU __attribute__((noinline)) void dsp_render(int32_t *out, uint32_t n)
+{
+    float ml[CTL], mr[CTL], xl[CTL], xr[CTL], sl[CTL], sr[CTL], lg, rg;
+    uint32_t i, d, s;
+    int fed = 0, any = 0;
+    for (i = 0; i < n; i++)
+        ml[i] = mr[i] = sl[i] = sr[i] = xl[i] = xr[i] = 0.0f;
+    /* drums: their own bus, then the lane's level and pan, its FX */
+    pan_gains(set.pan[L_DRUMS], set.lvl[L_DRUMS], &lg, &rg);
+    if (dsp_mute_mask & 1u)
+        lg = rg = 0.0f;
+    for (d = 0; d < NDRUM; d++) {
+        drum_voice_t *v = &dv[d];
+        float l, r;
+        if (!v->on)
+            continue;
+        any = 1;
+        l = v->l * lg * v->gain;
+        r = v->r * rg * v->gain;
+        for (i = 0; i < n; i++) {
+            float x = 0.0f, nz;
+            if (v->hz > 0.0f) {
+                v->ph += v->hz * (1.0f + v->sweep * v->penv) * (1.0f / (float)FS);
+                if (v->ph >= 1.0f)
+                    v->ph -= 1.0f;
+                x = psine(v->ph) * (1.0f - v->nmix);
+                v->penv *= v->pk;
+            }
+            if (v->t2 > 0.0f) {
+                v->ph2 += v->t2inc * (1.0f + v->sweep * v->penv);
+                if (v->ph2 >= 1.0f)
+                    v->ph2 -= 1.0f;
+                x += psine(v->ph2) * v->t2;
+            }
+            nz = noise();
+            v->nlp += (nz - v->nlp) * v->nk;
+            x += (v->hp ? nz - v->nlp : v->nlp) * v->nmix * 1.6f;
+            if (v->bursts && --v->bt == 0u) {    /* the clap's three hands, 10 ms (441 samples) apart */
+                v->bt = 441u;
+                v->amp = 1.0f;
+                v->bursts--;
+            }
+            x = softclip(x * v->drive) * v->amp;
+            v->amp *= v->ak;
+            xl[i] += x * l;
+            xr[i] += x * r;
+        }
+        if (v->amp < SILENT && !v->bursts) {
+            v->on = 0;
+            v->nlp = 0.0f;
+        }
+    }
+    if (any) {
+        lane_fx(L_DRUMS, xl, xr, sl, sr, n);
+        fed |= set.lfx[L_DRUMS][0] != 0u;
+        for (i = 0; i < n; i++) {
+            ml[i] += xl[i];
+            mr[i] += xr[i];
+        }
+    }
+    for (s = 0; s < NSYN; s++) {
+        if (!sv[s].ast)
+            continue;
+        pan_gains(set.pan[s + 1u], set.lvl[s + 1u], &lg, &rg);
+        if (dsp_mute_mask & (2u << s))
+            lg = rg = 0.0f;
+        for (i = 0; i < n; i++)
+            xl[i] = xr[i] = 0.0f;
+        syn_render(s, xl, xr, n, lg, rg);
+        lane_fx(s + 1u, xl, xr, sl, sr, n);
+        fed |= set.lfx[s + 1u][0] != 0u;
+        for (i = 0; i < n; i++) {
+            ml[i] += xl[i];
+            mr[i] += xr[i];
+        }
+    }
+    if (fed || dly.zero_run < DLY_N)
+        dly_run(sl, sr, ml, mr, n, fed);
+    if (click.amp > SILENT) {
+        for (i = 0; i < n; i++) {
+            float x = psine(click.ph) * click.amp;
+            click.ph += click.inc;
+            if (click.ph >= 1.0f)
+                click.ph -= 1.0f;
+            click.amp *= click.k;
+            ml[i] += x;
+            mr[i] += x;
+        }
+        if (click.amp <= SILENT)
+            click.amp = 0.0f;
+    }
+    {   /* MASTER: a linear ramp to the pot's level over the block (n is CTL: a constant, no divide) */
+        float gt = (float)dsp_master_q12 * (1.0f / 4096.0f), g = dsp_master_g < 0.0f ? gt : dsp_master_g,
+              dg = (gt - g) * (1.0f / (float)CTL);
+        for (i = 0; i < n; i++) {
+            float k = MIX_GAIN * g, l = clampf(ml[i] * k, -32767.0f, 32767.0f), r = clampf(mr[i] * k, -32767.0f, 32767.0f);
+            out[2u * i] = (int32_t)l;
+            out[2u * i + 1u] = (int32_t)r;
+            g += dg;
+        }
+        dsp_master_g = gt;                       /* exact, so a held pot does not drift */
+    }
+}
+
+static FM1_FPU __attribute__((noinline)) void dsp_silence(void)   /* app_audio_stop, MIDI lost: every voice off */
+{
+    uint32_t i;
+    for (i = 0; i < NDRUM; i++) {
+        dv[i].on = 0;
+        dv[i].amp = 0.0f;
+        dv[i].nlp = 0.0f;
+    }
+    for (i = 0; i < NSYN; i++) {
+        sv[i].n = 0;
+        sv[i].ast = sv[i].fst = 0;
+        sv[i].env = sv[i].fenv = 0.0f;
+        sv[i].ic1 = sv[i].ic2 = sv[i].ic3 = sv[i].ic4 = 0.0f;
+        sv[i].mst = 0;
+        sv[i].menv = 0.0f;
+    }
+    click.amp = 0.0f;
+    memset(dly_buf, 0, sizeof dly_buf);          /* (the delay's tail too) */
+    dly.zero_run = DLY_N;
+    dly.lp_l = dly.lp_r = 0.0f;
+}

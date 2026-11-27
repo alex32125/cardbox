@@ -1,0 +1,351 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: GPL-3.0-only
+     Copyright (C) 2026 M-Vave-OP1 contributors
+     The browser emulator follows X0X's (charlesvestal/fm1-x0x, GPL-3.0), as M-Vave-OP1's did. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>@NAME@ Emulator</title>
+<style>
+:root { --bg: #e9e9ec; --fg: #111; --dim: #5a5a60; --body: #1d1d1f; --part: #2c2c30; --edge: #45454a;
+        --label: #d6d6d8; --lit: #fff4d6; --ink-lit: #1d1d1f; color-scheme: light; }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) { --bg: #0d0d0f; --fg: #eee; --dim: #9a9aa0; color-scheme: dark; }
+}
+:root[data-theme="dark"] { --bg: #0d0d0f; --fg: #eee; --dim: #9a9aa0; color-scheme: dark; }
+html, body { background: var(--bg); }
+body { margin: 0; color: var(--fg); font: 13px/1.5 -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif; }
+main { max-width: 760px; margin: 0 auto; padding: 24px 16px 32px; }
+.device { position: relative; background: var(--body); border-radius: 18px; padding: 16px; display: grid; gap: 14px;
+          grid-template-columns: 1fr auto 1fr; align-items: start; user-select: none; -webkit-user-select: none; }
+canvas { grid-column: 2; width: min(60vw, 300px); aspect-ratio: 1; image-rendering: pixelated; background: #000;
+         border-radius: 4px; }
+.knobs { display: grid; grid-template-columns: repeat(2, auto); gap: 10px; justify-content: center; }
+.knobs.right { grid-template-columns: repeat(2, auto); }
+.knob { display: grid; justify-items: center; gap: 2px; color: var(--label); font-size: 10px; }
+.knob span { width: 44px; height: 44px; border-radius: 50%; background: var(--part); border: 2px solid var(--edge);
+             cursor: ns-resize; touch-action: none; }
+.btns { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(7, 1fr); gap: 8px; }
+button.b { font: 600 11px/1 inherit; color: var(--label); background: var(--part); border: 1px solid var(--edge);
+           border-radius: 8px; padding: 12px 0; cursor: pointer; touch-action: none; }
+button.b.lit { background: var(--lit); color: var(--ink-lit); }
+.keys { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(27, 1fr); gap: 3px; height: 96px; }
+.keys button { border: 1px solid var(--edge); border-radius: 4px; background: #0c0c0d; cursor: pointer; padding: 0;
+               touch-action: none; }
+.keys button.sharp { background: #232326; height: 70%; }
+.keys button.lit { background: var(--lit); }
+.start { position: absolute; inset: 0; display: grid; place-content: center; background: rgba(0, 0, 0, .55);
+         border-radius: 18px; }
+.start[hidden] { display: none; }
+.start button { font: inherit; font-size: 17px; padding: 12px 28px; background: #fff; color: #000; border: 0;
+                border-radius: 8px; cursor: pointer; }
+.midi { margin: 16px 0 0; padding: 12px 14px; border: 1px solid var(--dim); border-radius: 12px; display: grid;
+        gap: 8px; }
+.midi h2 { font-size: 13px; margin: 0; }
+.midi .row { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; }
+.midi label { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+.midi select, .midi button { font: inherit; max-width: 100%; }
+.midi .mon { font: 12px ui-monospace, Menlo, monospace; color: var(--dim); min-height: 1.5em; overflow-wrap: anywhere; }
+.midi .hint { color: var(--dim); margin: 0; }
+.learning .knob span, .learning button.b { outline: 2px dashed #e0b84a; outline-offset: 2px; }
+.knob span.target, button.b.target { outline: 3px solid #f0c040 !important; }
+.badge { font: 600 9px ui-monospace, Menlo, monospace; font-style: normal; color: #f0c040; min-height: 11px; }
+button.b .badge { display: block; margin-top: 3px; }
+p.help, footer { color: var(--dim); text-align: center; margin: 14px 0 0; }
+kbd { font: 600 11px ui-monospace, Menlo, monospace; border: 1px solid var(--dim); border-radius: 3px; padding: 0 4px; }
+@media (max-width: 560px) {
+  .device { grid-template-columns: 1fr; }
+  canvas { grid-column: 1; justify-self: center; width: 100%; max-width: 300px; }
+  .btns { grid-template-columns: repeat(4, 1fr); }
+  .keys { grid-template-columns: repeat(14, 1fr); height: auto; grid-auto-rows: 52px; }
+}
+</style>
+</head>
+<body>
+<main>
+  <div class="device" id="device">
+    <div class="knobs" id="kl"></div>
+    <canvas id="screen" width="240" height="240" role="img" aria-label="The FM-1 screen"></canvas>
+    <div class="knobs right" id="kr"></div>
+    <div class="btns" id="btns"></div>
+    <div class="keys" id="keys"></div>
+    <div class="start" id="start"><button id="go" type="button">Switch on</button></div>
+  </div>
+  <section class="midi" aria-label="MIDI">
+    <h2>MIDI</h2>
+    <div class="row">
+      <label>In <select id="min"><option value="">All inputs</option></select></label>
+      <label>Out <select id="mout"><option value="">None</option></select></label>
+      <label>Keyboard notes <select id="mkeys">
+        <option value="midi">to MIDI IN (play, record)</option>
+        <option value="keys">as the FM-1's keys (step input too)</option></select></label>
+    </div>
+    <div class="row">
+      <button id="learn" type="button" aria-pressed="false">Learn</button>
+      <button id="unlearn" type="button">Clear mappings</button>
+      <span id="mstate" class="hint">Switch on to connect MIDI.</span>
+    </div>
+    <p class="hint" id="lhint" hidden>Click a knob or button on the emulator, then move a knob, pad or button on your
+      controller. Click Done learning when finished.</p>
+    <div class="mon" id="mon">No MIDI yet.</div>
+  </section>
+  <p class="help"><kbd>Z</kbd>–<kbd>/</kbd> <kbd>Q</kbd>–<kbd>P</kbd> keys · knobs: drag up / down or scroll ·
+    <kbd>Shift</kbd>-click holds a button · MIDI: see below</p>
+  <footer>@NAME@ @VERSION@ · <a href="https://www.gnu.org/licenses/gpl-3.0.html">GPL-3.0</a> · built on Felucca
+    (Leo Kuroshita, Hügelton Instruments) and M-Vave-OP1 · browser build after charlesvestal's X0X ·
+    M-VAVE and FM-1 are trademarks of their respective owners.</footer>
+</main>
+<script type="module">
+// panel.c's labels (bit = label) and encoder roles
+const LABELS = ["FX", "SCL", "ENV", "LFO", "EDIT", "GLO", "HOME", "SAVE", "ARP", "SEQ", "PLAY", "REC", "OCT-", "OCT+"];
+const ROLES = ["SELECT", "ALGORITHM", "PRESETS", "KNOB 1", "KNOB 2", "KNOB 3", "KNOB 4"];
+const SHARP = new Set([1, 3, 5, 8, 10, 13, 15, 17, 20, 22, 25]);   // key k = k semitones above F3
+const KEYMAP = "zsxdcfvbhnjm,l.;/q2w3e4rt6y7u8i9op";              // computer keys -> note keys 0..
+const $ = (id) => document.getElementById(id);
+let node = null, ids = [], buttons = 0, held = 0, keys = 0;
+
+function send(m) { if (node) node.port.postMessage(m); }
+function setButtons() { send({ type: "buttons", mask: buttons | held }); }
+function setKeys() { send({ type: "keys", mask: keys }); }
+
+// ------------------------------------------------------------------ controls
+for (const [box, roles] of [[$("kl"), [0, 1, 2]], [$("kr"), [3, 4, 5, 6]]])
+  for (const r of roles) {
+    const k = document.createElement("label");
+    k.className = "knob";
+    k.innerHTML = `<span role="slider" tabindex="0" aria-label="${ROLES[r]}" data-enc="${r}"></span>${ROLES[r]}` +
+      `<i class="badge" data-badge="enc:${r}"></i>`;
+    const s = k.firstChild;
+    let y0 = null, acc = 0;
+    s.addEventListener("pointerdown", (e) => { y0 = e.clientY; acc = 0; s.setPointerCapture(e.pointerId); });
+    s.addEventListener("pointermove", (e) => {
+      if (y0 === null) return;
+      acc += (y0 - e.clientY) / 8; y0 = e.clientY;
+      const n = Math.trunc(acc);
+      if (n) { acc -= n; send({ type: "enc", role: r, n }); }
+    });
+    s.addEventListener("pointerup", () => { y0 = null; });
+    // the wheel: a mouse notch is one detent; a trackpad swipe adds up (it fires dozens of small events)
+    let wacc = 0;
+    s.addEventListener("wheel", (e) => {
+      e.preventDefault();
+      wacc -= e.deltaY * (e.deltaMode === 1 ? 33 : e.deltaMode === 2 ? 400 : 1);
+      const n = Math.trunc(wacc / 90);
+      if (n) { wacc -= n * 90; send({ type: "enc", role: r, n: Math.sign(n) }); }
+    });
+    s.addEventListener("keydown", (e) => {
+      if (e.key === "ArrowUp" || e.key === "ArrowRight") send({ type: "enc", role: r, n: 1 });
+      if (e.key === "ArrowDown" || e.key === "ArrowLeft") send({ type: "enc", role: r, n: -1 });
+    });
+    box.append(k);
+  }
+const btnEls = LABELS.map((name, b) => {
+  const e = document.createElement("button");
+  e.className = "b"; e.type = "button"; e.dataset.btn = b;
+  e.innerHTML = `${name}<i class="badge" data-badge="btn:${b}"></i>`;
+  e.addEventListener("pointerdown", (ev) => {
+    if (ev.shiftKey) held ^= 1 << b; else buttons |= 1 << b;
+    setButtons();
+  });
+  const up = () => { buttons &= ~(1 << b); setButtons(); };
+  e.addEventListener("pointerup", up);
+  e.addEventListener("pointerleave", up);
+  $("btns").append(e);
+  return e;
+});
+const keyEls = Array.from({ length: 27 }, (_, k) => {
+  const e = document.createElement("button");
+  e.type = "button"; e.setAttribute("aria-label", `key ${k}`);
+  if (SHARP.has(k)) e.className = "sharp";
+  e.addEventListener("pointerdown", () => { keys |= 1 << k; setKeys(); });
+  const up = () => { keys &= ~(1 << k); setKeys(); };
+  e.addEventListener("pointerup", up);
+  e.addEventListener("pointerleave", up);
+  $("keys").append(e);
+  return e;
+});
+addEventListener("keydown", (e) => {
+  const k = KEYMAP.indexOf(e.key.toLowerCase());
+  if (k >= 0 && k < 27 && !e.repeat && !e.metaKey && !e.ctrlKey) { keys |= 1 << k; setKeys(); }
+});
+addEventListener("keyup", (e) => {
+  const k = KEYMAP.indexOf(e.key.toLowerCase());
+  if (k >= 0 && k < 27) { keys &= ~(1 << k); setKeys(); }
+});
+
+// ------------------------------------------------------------------ screen, LEDs
+const ctx = $("screen").getContext("2d"), img = ctx.createImageData(240, 240);
+function draw(fb) {
+  const d = img.data;
+  for (let i = 0; i < fb.length; i++) {
+    const c = fb[i];
+    d[4 * i] = ((c >> 11) * 255) / 31; d[4 * i + 1] = (((c >> 5) & 63) * 255) / 63; d[4 * i + 2] = ((c & 31) * 255) / 31;
+    d[4 * i + 3] = 255;
+  }
+  ctx.putImageData(img, 0, 0);
+}
+function lights(leds) {
+  btnEls.forEach((e, b) => e.classList.toggle("lit", !!leds[ids[b]]));
+  keyEls.forEach((e, k) => e.classList.toggle("lit", !!leds[14 + k]));
+}
+
+// ------------------------------------------------------------------ start
+$("go").addEventListener("click", async () => {
+  $("go").disabled = true;
+  const ac = new AudioContext({ sampleRate: 44100 });
+  await ac.audioWorklet.addModule("worklet.js");
+  node = new AudioWorkletNode(ac, "fm1-emu", { outputChannelCount: [2] });
+  node.connect(ac.destination);
+  node.port.onmessage = (e) => {
+    const m = e.data;
+    if (m.type === "ready") { ids = m.ids; $("start").hidden = true; }
+    else if (m.type === "error") $("go").textContent = "Error: " + m.message;
+    else if (m.type === "frame") { if (m.fb) draw(m.fb); if (m.leds) lights(m.leds); }
+    else if (m.type === "midiout") midiOut(m.pkts);
+  };
+  const wasm = await (await fetch("emu.wasm")).arrayBuffer();
+  node.port.postMessage({ type: "load", wasm }, [wasm]);
+  document.addEventListener("visibilitychange", () => send({ type: "visible", on: !document.hidden }));
+  midiStart();
+});
+
+// ------------------------------------------------------------------ MIDI: devices, learn, out
+// Messages from the chosen input go to the app's MIDI IN, except those mapped (Learn) onto a knob or a button.
+// A mapped CC turns a knob: an absolute CC by its change (two values a detent), a relative one (the same value
+// again and again: 65/63 around 64, or 1/127) by its value. A note or a CC (>= 64 down) holds a button.
+const NAMES = { 8: "NOTE OFF", 9: "NOTE ON", 10: "AFTERTOUCH", 11: "CC", 12: "PROGRAM", 13: "PRESSURE", 14: "BEND" };
+let access = null, learning = false, target = null, map = {}, state = {};
+try { map = JSON.parse(localStorage.getItem("cardbox-midi-map") || localStorage.getItem("dreambox-midi-map") || "{}") || {}; } catch { map = {}; }
+function saveMap() { try { localStorage.setItem("cardbox-midi-map", JSON.stringify(map)); } catch {} }
+function badges() {
+  document.querySelectorAll("[data-badge]").forEach((e) => { e.textContent = ""; });
+  for (const [src, t] of Object.entries(map)) {
+    const e = document.querySelector(`[data-badge="${t.kind}:${t.n}"]`);
+    if (e) { const [ty, ch, num] = src.split(":"); e.textContent = `${ty === "cc" ? "CC" : "N"}${num}/${+ch + 1}`; }
+  }
+}
+function monitor(text) { $("mon").textContent = text; }
+function describe(d) {
+  const ty = d[0] >> 4, ch = (d[0] & 15) + 1;
+  if (d[0] >= 0xF0) return { 0xF8: "CLOCK", 0xFA: "START", 0xFB: "CONTINUE", 0xFC: "STOP" }[d[0]] || "SYSTEM";
+  return `${NAMES[ty] || "?"} ch ${ch} ${d[1] ?? ""} ${d[2] ?? ""}`.trim();
+}
+function encFromCC(src, v) {                    // steps for a knob from a CC value
+  const s = state[src] || (state[src] = { last: null, mode: null, acc: 0 });
+  let steps = 0;
+  if (s.mode === null && s.last === v) s.mode = Math.abs(v - 64) < 16 ? "off" : "2c";   // the same value again
+  if (s.mode === "off") steps = v - 64;
+  else if (s.mode === "2c") steps = v < 64 ? v : v - 128;
+  else if (s.last !== null) {
+    s.acc += v - s.last;
+    steps = Math.trunc(s.acc / 2);
+    s.acc -= steps * 2;
+  }
+  s.last = v;
+  return steps;
+}
+function onMidi(e) {
+  const d = Array.from(e.data), ty = d[0] >> 4, ch = d[0] & 15;
+  if (d[0] === 0xF8 || d[0] === 0xFE) return;   // clock, active sensing: too many to show
+  if (d[0] >= 0xF0) {
+    if (d[0] >= 0xFA && d[0] <= 0xFC) send({ type: "midi", data: [d[0], 0, 0] });
+    monitor(describe(d));
+    return;
+  }
+  const src = ty === 11 ? `cc:${ch}:${d[1]}` : ty === 9 || ty === 8 ? `note:${ch}:${d[1]}` : null;
+  const press = ty === 11 || (ty === 9 && d[2] > 0);
+  let what = "";
+  if (learning && target && src && press) {     // Learn: this control -> the target
+    for (const k of Object.keys(map)) if (map[k].kind === target.kind && map[k].n === target.n) delete map[k];
+    map[src] = target;
+    delete state[src];
+    saveMap(); badges();
+    what = `  -> mapped to ${target.kind === "enc" ? ROLES[target.n] : LABELS[target.n]}`;
+    document.querySelectorAll(".target").forEach((x) => x.classList.remove("target"));
+    target = null;
+  } else if (src && map[src]) {                  // a mapped control
+    const t = map[src];
+    if (t.kind === "enc" && ty === 11) {
+      const n = encFromCC(src, d[2]);
+      if (n) send({ type: "enc", role: t.n, n });
+      what = `  -> ${ROLES[t.n]} ${n > 0 ? "+" : ""}${n}`;
+    } else if (t.kind === "btn") {
+      const down = ty === 9 ? d[2] > 0 : ty === 11 ? d[2] >= 64 : false;
+      if (down) buttons |= 1 << t.n; else buttons &= ~(1 << t.n);
+      setButtons();
+      what = `  -> ${LABELS[t.n]} ${down ? "down" : "up"}`;
+    }
+  } else if ((ty === 8 || ty === 9) && $("mkeys").value === "keys") {   // notes as the FM-1's keys (F3 = key 0)
+    const k = d[1] - 53;
+    if (k >= 0 && k < 27) {
+      if (ty === 9 && d[2] > 0) keys |= 1 << k; else keys &= ~(1 << k);
+      setKeys();
+      what = `  -> key ${k}`;
+    } else what = "  (outside the FM-1's 27 keys, F3 .. G5)";
+  } else {
+    send({ type: "midi", data: [d[0], d[1] | 0, d[2] | 0] });
+    what = "  -> MIDI IN";
+  }
+  monitor(`${(e.target && e.target.name) || "MIDI"}: ${describe(d)}${what}`);
+}
+function hookInputs() {
+  const pick = $("min").value;
+  access.inputs.forEach((i) => { i.onmidimessage = !pick || i.id === pick ? onMidi : null; });
+}
+function ports() {
+  if (!access) return;
+  const fill = (sel, list, none) => {
+    const was = sel.value;
+    sel.innerHTML = "";
+    const o0 = document.createElement("option"); o0.value = ""; o0.textContent = none; sel.append(o0);
+    list.forEach((p) => { const o = document.createElement("option"); o.value = p.id; o.textContent = p.name; sel.append(o); });
+    sel.value = list.some((p) => p.id === was) ? was : "";
+  };
+  fill($("min"), [...access.inputs.values()], "All inputs");
+  fill($("mout"), [...access.outputs.values()], "None");
+  hookInputs();
+  $("mstate").textContent = `${access.inputs.size} in, ${access.outputs.size} out`;
+}
+const CIN_LEN = { 2: 2, 3: 3, 5: 1, 8: 3, 9: 3, 10: 3, 11: 3, 12: 2, 13: 2, 14: 3, 15: 1 };
+function midiOut(pkts) {                         // USB-MIDI packets from the app -> the chosen output
+  const id = $("mout").value, out = id && access ? access.outputs.get(id) : null;
+  if (!out) return;
+  for (const p of pkts) {
+    const n = CIN_LEN[p & 15];
+    if (n) out.send([(p >>> 8) & 255, (p >>> 16) & 255, (p >>> 24) & 255].slice(0, n));
+  }
+}
+function midiStart() {
+  if (!navigator.requestMIDIAccess) { $("mstate").textContent = "This browser has no Web MIDI (use Chrome or Edge)."; return; }
+  navigator.requestMIDIAccess().then((a) => {
+    access = a;
+    a.onstatechange = ports;
+    ports();
+  }).catch(() => { $("mstate").textContent = "MIDI access was not allowed."; });
+}
+$("min").addEventListener("change", () => { if (access) hookInputs(); });
+$("learn").addEventListener("click", () => {
+  learning = !learning;
+  target = null;
+  $("learn").setAttribute("aria-pressed", String(learning));
+  $("learn").textContent = learning ? "Done learning" : "Learn";
+  $("lhint").hidden = !learning;
+  $("device").classList.toggle("learning", learning);
+  document.querySelectorAll(".target").forEach((x) => x.classList.remove("target"));
+});
+$("unlearn").addEventListener("click", () => { map = {}; state = {}; saveMap(); badges(); monitor("Mappings cleared."); });
+$("device").addEventListener("pointerdown", (e) => {   // Learn: a click picks the target, nothing is played
+  if (!learning) return;
+  const el = e.target.closest("[data-enc], [data-btn]");
+  if (!el) return;
+  e.stopPropagation(); e.preventDefault();
+  document.querySelectorAll(".target").forEach((x) => x.classList.remove("target"));
+  el.classList.add("target");
+  target = el.dataset.enc !== undefined ? { kind: "enc", n: +el.dataset.enc } : { kind: "btn", n: +el.dataset.btn };
+  monitor(`Now move a control for ${target.kind === "enc" ? ROLES[target.n] : LABELS[target.n]}.`);
+}, true);
+badges();
+</script>
+</body>
+</html>

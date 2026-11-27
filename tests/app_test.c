@@ -1,0 +1,1630 @@
+/* SPDX-License-Identifier: GPL-3.0-only
+ * Copyright (C) 2026 M-Vave-OP1 contributors
+ * Copyright (C) 2026 Alex Wang */
+/* Host test of Cardbox (firmware/app/) on the host platform (tests/host_platform.h): the splash and every view
+ * (drawn, lazy, redrawn after the platform drew over it, the layout lint at the widest values), the controls of
+ * docs/SPEC.md's table, the LEDs, the project in flash (SAVE, power-on, another app's data, values out of range, no
+ * flash), the sound (drums from the pads, a synth's pitch, exact silence after a release, MIDI in, a lost MIDI stream,
+ * app_audio_stop) and the arrangement (playback, MIDI clock and notes out, a recorded take quantized into a clip, a
+ * synth note's length). Screens in build/shots/. Prove each new check can fail (break the code once, watch it go red).
+ *   cc -O1 -Ibuild/gen -Ifirmware/src -Ifirmware/app -Itests -o build/host/app_test tests/app_test.c -lm
+ *   build/host/app_test */
+#include "host_platform.h"
+#include <math.h>
+
+static int failed;
+static void check(const char *what, int ok)
+{
+    printf("%-64s %s\n", what, ok ? "ok" : "FAIL");
+    failed += !ok;
+}
+
+/* ---------------------------------------------------------------- helpers --- */
+static uint32_t ink_rows(uint32_t y0, uint32_t y1)   /* rows in y0..y1 with anything but the background */
+{
+    uint32_t x, y, n = 0;
+    for (y = y0; y < y1; y++)
+        for (x = 0; x < 240u; x++)
+            if (host_fb[y * 240u + x] != T_BG) {
+                n++;
+                break;
+            }
+    return n;
+}
+
+static void frames(uint32_t n)
+{
+    while (n--)
+        host_frame();
+}
+
+static void press(uint32_t b)
+{
+    host_press(b, 1);
+    host_frame();
+    host_press(b, 0);
+    host_frame();
+}
+
+static void settle(void)                         /* until the zoom's glide is over */
+{
+    uint32_t n;
+    for (n = 0; n < 60u && (ui.azx >= 0 || ui.czx >= 0 || ui.avis16 != ARR_VIS16[set.zoom % NZA] ||
+                            ui.csp16 != span_goal() * 16u); n++)
+        host_frame();
+}
+
+static void zoom(int32_t n)                      /* PRESETS, n detents, one a frame, then the glide settles */
+{
+    while (n) {
+        host_turn(EN_PRESET, n > 0 ? 1 : -1);
+        n -= n > 0 ? 1 : -1;
+        host_frame();
+    }
+    settle();
+}
+
+static void tap_key(uint32_t k)                  /* a note key, for the main loop (steps, selections) */
+{
+    fm1_in.notes |= 1u << k;
+    host_frame();
+    fm1_in.notes &= ~(1u << k);
+    host_frame();
+}
+
+static void lint(const char *what, const char *png)
+{
+    char b[96];
+    settle();
+    host_clipped = 0;
+    app_redraw = 1;
+    host_frame();
+    host_png(png);
+    snprintf(b, sizeof b, "layout: %s, nothing cut or outside its canvas", what);
+    check(b, host_clipped == 0u);
+    if (host_clipped)
+        printf("  (%u, the last: %s)\n", host_clipped, host_clip_what);
+}
+
+#define SECS 2u
+static int32_t buf[2u * FS * SECS];
+
+static double pitch(const int32_t *b, uint32_t frames_)   /* rising zero crossings per second, left channel */
+{
+    uint32_t i, n = 0, first = 0, last = 0;
+    for (i = 1; i < frames_; i++)
+        if (b[2u * (i - 1u)] < 0 && b[2u * i] >= 0) {
+            if (!n)
+                first = i;
+            last = i;
+            n++;
+        }
+    return n > 1u ? (double)(n - 1u) * FS / (double)(last - first) : 0.0;
+}
+
+static int32_t peak(const int32_t *b, uint32_t frames_)
+{
+    int32_t m = 0;
+    uint32_t i;
+    for (i = 0; i < 2u * frames_; i++)
+        m = abs(b[i]) > m ? abs(b[i]) : m;
+    return m;
+}
+
+static double rms(const int32_t *b, uint32_t frames_)   /* left channel */
+{
+    double s = 0.0;
+    uint32_t i;
+    for (i = 0; i < frames_; i++)
+        s += (double)b[2u * i] * (double)b[2u * i];
+    return frames_ ? sqrt(s / frames_) : 0.0;
+}
+
+static void render(uint32_t frames_)             /* frames_ (a multiple of CTL) into buf, a main loop pass per ~16 ms */
+{
+    uint32_t done = 0;
+    while (done < frames_) {
+        uint32_t n = frames_ - done > 704u ? 704u : frames_ - done;   /* 704 = 22 blocks ~ 16 ms */
+        host_render(buf + 2u * done, n);
+        done += n;
+        host_frame();
+    }
+}
+
+static void fresh(void)                          /* a fresh unit, booted past the splash, Arrangement view */
+{
+    host_nor_erase();
+    memset((void *)fm1_in.enc_steps, 0, sizeof fm1_in.enc_steps);
+    fm1_in.notes = fm1_in.buttons = 0;
+    host_boot();
+    frames(230);                                 /* past the opening (3.4 s) */
+    while (host_midi_out(&(uint32_t){0}))
+        ;
+}
+
+static int out_has(uint32_t want)                /* drain MIDI out: was a packet with these status/d1 bytes sent */
+{
+    uint32_t pkt;
+    int seen = 0;
+    while (host_midi_out(&pkt))
+        if ((pkt & 0xFFFF00u) == (want & 0xFFFF00u))
+            seen = 1;
+    return seen;
+}
+#define PKT(st, d1) ((uint32_t)(st) << 8 | (uint32_t)(d1) << 16)
+
+/* ---------------------------------------------------------------- screens --- */
+static void screens(void)
+{
+    host_nor_erase();
+    host_boot();
+    host_frame();
+    check("boot: the splash shows the name and the lanes' tracks", ink_rows(40, 150) > 60u && ui.splash);
+    {
+        const char *c = APP_NAME;
+        int all = 1;
+        for (; *c; c++)
+            all &= glyph_at(&AF_L, (uint8_t)*c) >= 0;
+        check("boot: every character of APP_NAME is in the large font", all);
+    }
+    frames(60);                                  /* 1 s in: the lanes rising */
+    host_png("build/shots/splash_deal.png");
+    frames(60);
+    host_png("build/shots/splash.png");
+    frames(110);
+    check("after 3.4 s: the Arrangement view", !ui.splash && ui.view == V_ARR && ink_rows(0, 21) > 5u);
+    check("arrangement: five lanes drawn", ink_rows(48, 238) > 150u);
+    host_png("build/shots/arrange_empty.png");
+    host_frame();
+    check("lazy: nothing changed, nothing sent to the panel", host_blits == 0u);
+
+    host_turn(EN_ALGO, 1);
+    host_frame();
+    check("ALGORITHM: the next lane (SYN 1)", set.lane == 1u && host_blits > 0u);
+    host_turn(EN_ALGO, -5);
+    host_turn(EN_SELECT, 3);
+    host_frame();
+    check("SELECT: the cursor moves along the bars", set.cursor == 3u && set.lane == 0u);
+    check("boot: the Arrangement 4 bars across", arr_vis() == 4u);
+    {
+        uint32_t w0 = ui.avis16, mid;
+        host_turn(EN_PRESET, 1);
+        host_frame();
+        mid = ui.avis16;
+        check("PRESETS: one soft step (5 bars), no dialog box; the view glides", set.zoom == 9u && arr_vis() == 5u &&
+              fm1_ms >= ui.pop_until && mid > w0 && mid < ARR_VIS16[9]);
+        check("the zoom's gauge in the bar", gauge_on());
+        host_png("build/shots/zoom_gauge.png");
+    }
+    host_clipped = 0;
+    zoom(3);
+    check("four detents: twice as wide (8 bars)", arr_vis() == 8u);
+    host_clipped = 0;
+    zoom(-6);
+    zoom(6);
+    check("the Arrangement's glides: nothing cut or outside its canvas", host_clipped == 0u);
+    frames(70);
+    check("a second later the gauge is gone", !gauge_on());
+    host_turn(EN_PRESET, 4);                     /* a fast spin */
+    host_frame();
+    check("PRESETS spun fast: at most two steps a frame", set.zoom == 14u);
+    settle();
+    zoom(-14);
+    check("PRESETS: zoom in down to 1 bar across, the cursor on screen",
+          arr_vis() == 1u && arr_first() <= set.cursor && set.cursor < arr_first() + arr_vis());
+    host_png("build/shots/arrange_zoom1.png");
+    {
+        int32_t x = arr_x(set.cursor), x1;
+        zoom(5);
+        x1 = arr_x(set.cursor);
+        check("zooming out: the cursor stays where it was on the screen", x1 >= x - 1 && x1 <= x + 1);
+        zoom(3);
+    }
+    host_turn(EN_SELECT, -3);
+    host_frame();
+
+    press(B_SEQ);
+    check("SEQ: the Clip view", ui.view == V_CLIP);
+    host_png("build/shots/clip_empty.png");
+    tap_key(0);                                  /* F3: the kick pad, written at the cursor */
+    check("a pad on an empty bar: a one-bar clip with the kick at 1.1.1", cur_clip() >= 0 &&
+                                                                         clips[cur_clip()].n == 1u &&
+                                                                         clips[cur_clip()].ev[0].tick == 0u);
+    check("the pad released: the cursor on by a 1/16", ui.ccur == T16);
+    tap_key(2);                                  /* G3: the snare at 1.1.2 */
+    tap_key(0);                                  /* the kick at 1.1.3 */
+    check("step record: snare then kick, the cursor at 1.1.4", ui.ccur == 3u * T16 &&
+                                                                  clip_find((uint32_t)cur_clip(), T16, 2u * T16, 1) >= 0 &&
+                                                                  clip_find((uint32_t)cur_clip(), 2u * T16, 3u * T16, 0) >= 0);
+    host_turn(EN_SELECT, -1);
+    host_frame();
+    tap_key(0);
+    check("the same pad at the cursor again: removed, the cursor stays",
+          clip_find((uint32_t)cur_clip(), 2u * T16, 3u * T16, 0) < 0 && ui.ccur == 2u * T16);
+    host_turn(EN_ALGO, -1);                      /* grid 1/8 */
+    host_turn(EN_K3, 3);                         /* entry length: 4 eighths */
+    host_frame();
+    check("ALGORITHM: the grid (1/8); KNOB 3: the entry length (4)", grid_t() == 48u && ui.clen == 4u);
+    host_turn(EN_SELECT, 10);                    /* to the last 1/8 of the bar */
+    host_frame();
+    tap_key(0);
+    check("past the clip's end: the clip grows a bar", clips[cur_clip()].bars == 2u && ui.ccur == TPB + 3u * 48u);
+    host_turn(EN_K2, -10);
+    host_turn(EN_SELECT, -4);
+    host_frame();
+    check("SELECT moves back by the grid", ui.ccur == TPB - 48u);
+    zoom(12);                                    /* 8 bars across */
+    check("PRESETS: the view zooms out to 8 bars", span_t() == 8u * TPB);
+    host_png("build/shots/clip_drums.png");
+
+    press(B_EDIT);
+    check("EDIT: the Sound view", ui.view == V_SOUND);
+    host_turn(EN_K1, 5);
+    host_frame();
+    check("KNOB 1: the selected drum's TUNE (the kick, last pad played)", set.drum == 0u && snd.drum[0][DP_TUNE] == 69u && (dirty & DIRTY_SND));
+    host_png("build/shots/sound_drums.png");
+    press(B_LFO);
+    check("LFO on the drum lane: its second page", ui.dpage == 1u);
+
+    press(B_GLO);
+    check("GLO tapped: the Mixer", ui.view == V_MIX && !ui.global);
+    host_turn(EN_K3, 1);
+    host_frame();
+    check("KNOB 3 in the Mixer: the drums muted", set.mute[0] == 1u);
+    host_turn(EN_K3, -1);
+    host_frame();
+    host_png("build/shots/mixer.png");
+    host_press(B_GLO, 1);
+    frames(30);
+    check("GLO held: Global", ui.global);
+    host_turn(EN_K1, 10);
+    host_frame();
+    check("Global: KNOB on TEMPO", set.bpm == 130u);
+    host_png("build/shots/global.png");
+    host_press(B_GLO, 0);
+    host_frame();
+    check("GLO released: Global gone, the Mixer stays", !ui.global && ui.view == V_MIX);
+    press(B_HOME);
+    check("HOME: the Arrangement", ui.view == V_ARR);
+    host_png("build/shots/arrange_clip.png");
+    frames(120);
+    press(B_OCTUP);
+    check("OCT+: the octave up, its LED lit", set.oct == 4u && host_led[panel.btn[B_OCTUP]]);
+    press(B_OCTDN);
+
+    {   /* the platform drew over the screen (UBOOT countdown): a blank screen in our background colour */
+        uint32_t i;
+        for (i = 0; i < 240u * 240u; i++)
+            host_fb[i] = T_BG;
+    }
+    frames(120);                                 /* (any dialog box gone) */
+    app_redraw = 1;
+    host_frame();
+    check("app_redraw: the whole screen drawn again", ink_rows(48, 238) > 150u && !app_redraw);
+
+    press(B_SEQ);                                /* hold HOME: this view's help, its release goes back to it */
+    host_press(B_HOME, 1);
+    frames(40);
+    check("HOME held: the Clip view's help", ui.help && ui.view == V_CLIP);
+    lint("help", "build/shots/help.png");
+    host_press(B_HOME, 0);
+    host_frame();
+    check("HOME released after help: still the Clip view", !ui.help && ui.view == V_CLIP);
+    press(B_HOME);
+    check("HOME tapped: the Arrangement", ui.view == V_ARR);
+
+    /* everything at its widest */
+    {
+        uint32_t l, i, c;
+        set.bpm = 240;
+        set.cursor = 127;
+        set.loop_a = 120;
+        set.loop_b = 128;
+        for (l = 0; l < NLANES; l++) {
+            c = (uint32_t)clip_new(l, 8);
+            for (i = 0; i < CLIPEV; i++)
+                clip_add(c, i * 24u, l == L_DRUMS ? i % NDRUM : 30u + i % 90u, 127, 48);
+            pl_new(l, c, 120, 8);
+            set.mute[l] = set.solo[l] = 1;
+            set.pan[l] = 0;
+        }
+        set.lane = 1;
+        toast("ALL 64 CLIPS USED - A LONG MESSAGE THAT MUST BE CUT");
+        lint("Arrangement", "build/shots/wide_arrange.png");
+        set.zoom = 13;
+        lint("Arrangement zoomed out", "build/shots/wide_arrange_zoom.png");
+        set.zoom = 0;
+        set_view(V_CLIP);
+        ui.roll_base = 40;
+        ui.ccur = 8u * TPB - 6u;
+        ui.cgrid = 4;
+        ui.cspan = 0;
+        lint("Clip, note cards", "build/shots/wide_clip_cards.png");
+        ui.roll = 1;
+        lint("Clip, piano roll", "build/shots/wide_clip_roll.png");
+        ui.roll = 0;
+        set.lane = 0;
+        set.drum = 7;
+        lint("Clip, drums", "build/shots/wide_clip_drums.png");
+        ui.cspan = 20;
+        ui.ccur = 0;
+        lint("Clip, drums, 8 bars", "build/shots/wide_clip_drums8.png");
+        set.zoom = 0;
+        set_view(V_ARR);
+        lint("Arrangement, 1 bar across", "build/shots/wide_arrange_zoom1.png");
+        set_view(V_CLIP);
+        set_view(V_SOUND);
+        set.lane = 1;
+        for (ui.spage = 0; ui.spage < NSPAGE; ui.spage++)
+            lint("Sound, every synth page", "build/shots/wide_sound.png");
+        ui.spage = 0;
+        set_view(V_MIX);
+        ui.msel = 12;
+        lint("Mixer", "build/shots/wide_mixer.png");
+        ui.global = 1;
+        set.clock = CLK_TRS;
+        set.countin = 1;
+        lint("Global", "build/shots/wide_global.png");
+        ui.global = 0;
+    }
+}
+
+/* ---------------------------------------------------------------- sound --- */
+static void sound(void)
+{
+    uint8_t *p;
+    double f;
+    fresh();
+    set.metro = 0;
+    host_render(buf, 1024);
+    check("silence with nothing held", peak(buf, 1024) == 0);
+
+    fm1_in.notes = 1u;                           /* F3: the kick pad */
+    render(4096);
+    check("drum lane: F3 plays the kick", peak(buf, 4096) > 3000);
+    check("the pad selects the drum", set.drum == 0u);
+    fm1_in.notes = 0;
+    render(FS);
+    render(2048);
+    check("the kick ends in exact silence, the voice off", peak(buf, 2048) == 0 && !dv[0].on);
+    fm1_in.notes = 1u << 4;                      /* A3: the clap */
+    render(4096);
+    check("A3 plays the clap", peak(buf, 4096) > 2000 && set.drum == 2u);
+    fm1_in.notes = 0;
+    render(FS);
+    host_midi(0x90, 36, 100);                    /* MIDI on the drum lane: GM 36 */
+    render(512);
+    check("drum lane: MIDI GM 36 plays the kick", dv[0].on && peak(buf, 512) > 2000);
+    host_midi(0x90, 40, 100);                    /* GM 40 (electric snare): the nearest, the snare */
+    render(512);
+    check("drum lane: MIDI GM 40 plays the snare", dv[1].on);
+    host_midi(0x90, 60, 100);                    /* C4: the FM-1's own key layout, the 5th white key: open hat */
+    render(512);
+    check("drum lane: MIDI C4 plays the pad under the C4 key (open hat)", dv[4].on);
+    render(FS);
+    render(FS);
+
+    host_turn(EN_ALGO, 1);                       /* SYN 1, a test tone: a sine, filter open, no modulation */
+    host_frame();
+    p = snd.syn[0];
+    p[SP_WAVE1] = 3;
+    p[SP_MIX] = 0;
+    p[SP_NOISE] = 0;
+    p[SP_CUT] = 127;
+    p[SP_RES] = 0;
+    p[SP_FENV] = 64;
+    p[SP_LPITCH] = p[SP_LCUT] = p[SP_LPW] = 0;
+    p[SP_A] = 0;
+    p[SP_S] = 127;
+    p[SP_R] = 0;
+    p[SP_GLIDE] = 0;
+    fm1_in.notes = 1u << 16;                     /* A4 */
+    render(FS);
+    f = pitch(buf + 2u * 4096u, FS - 4096u);
+    printf("  (A4 measured %.3f Hz)\n", f);
+    check("SYN 1: the A4 key sounds 440 Hz (+-0.5)", fabs(f - 440.0) < 0.5);
+    check("SYN 1: a healthy level", peak(buf, FS) > 3000 && peak(buf, FS) <= 32767);
+    {   /* the MASTER pot is the output level: down is silence, half way ~ -12 dB (the square), up is full again,
+         * and a turn ramps (no sample-to-sample step bigger than the note's own) */
+        int32_t full = peak(buf + 2u * (FS / 2u), FS / 2u), half, step = 0, step0 = 0;
+        uint32_t i;
+        for (i = 1; i < FS / 2u; i++)            /* the note's own largest step, the pot still */
+            step0 = abs(buf[2u * (FS / 2u + i)] - buf[2u * (FS / 2u + i - 1u)]) > step0
+                        ? abs(buf[2u * (FS / 2u + i)] - buf[2u * (FS / 2u + i - 1u)]) : step0;
+        host_adc[FM1_ADC_MASTER] = 0;
+        render(FS);
+        for (i = 1; i < FS / 4u; i++)            /* the turn down: the level falls in small steps */
+            step = abs(buf[2u * i] - buf[2u * (i - 1u)]) > step ? abs(buf[2u * i] - buf[2u * (i - 1u)]) : step;
+        check("MASTER down: exact silence", peak(buf + 2u * (FS / 2u), FS / 2u) == 0);
+        check("MASTER: turning it ramps, no click", step <= step0);
+        host_adc[FM1_ADC_MASTER] = 512;
+        render(FS);
+        half = peak(buf + 2u * (FS / 2u), FS / 2u);
+        printf("  (MASTER: full %d, half way %d)\n", (int)full, (int)half);
+        check("MASTER half way: ~ -12 dB", half > full * 22 / 100 && half < full * 28 / 100);
+        host_adc[FM1_ADC_MASTER] = 1023;
+        render(FS);
+        check("MASTER up: full level again", abs(peak(buf + 2u * (FS / 2u), FS / 2u) - full) <= full / 100);
+        fm1_in.notes = 0;
+        frames(70);                              /* the gauge's second over */
+        check("MASTER held still: no gauge", !master_on());
+        host_adc[FM1_ADC_MASTER] = 1022;         /* the converter's last bit: not a turn */
+        frames(20);
+        check("MASTER: a jitter of one step shows nothing", !master_on());
+        host_adc[FM1_ADC_MASTER] = 700;
+        frames(40);                              /* (the smoothing settles: ~0.6 s) */
+        check("MASTER turned: its gauge in the bar", master_on() && master_shown > 2700 && master_shown < 2900);
+        lint("the MASTER gauge", "build/shots/master_gauge.png");
+        frames(90);
+        check("MASTER: the gauge goes after a second", !master_on());
+        host_adc[FM1_ADC_MASTER] = 1023;
+        frames(70);
+        fm1_in.notes = 1u << 16;
+    }
+    fm1_in.notes = 0;
+    render(4096);
+    render(1024);
+    check("released: exact silence, the voice idle", peak(buf, 1024) == 0 && sv[0].ast == 0u);
+
+    host_midi(0x90, 57, 100);                    /* A3 over USB-MIDI: the selected lane plays it */
+    render(FS / 2u);
+    f = pitch(buf + 2u * 4096u, FS / 2u - 4096u);
+    check("MIDI A3 on the selected lane: 220 Hz (+-1)", fabs(f - 220.0) < 1.0);
+    host_midi(0x80, 60, 0);
+    render(2048);
+    check("another note's off: A3 goes on", peak(buf + 2u * 1024u, 1024) > 3000);
+    host_midi(0x90, 57, 0);
+    render(4096);
+    render(1024);
+    check("note-on velocity 0: off, silence", peak(buf, 1024) == 0);
+    host_midi(0x99, 38, 100);                    /* ch 10 with SYN 1 selected: the drums, not a low synth note */
+    render(512);
+    check("MIDI ch 10 plays the drums whatever lane is selected", dv[1].on && sv[0].ast == 0u);
+    host_midi(0x89, 38, 0);
+    render(FS);
+    render(1024);
+    check("after the ch 10 snare: silence again", peak(buf, 1024) == 0);
+    host_midi(0x90, 64, 100);
+    render(2048);
+    midi_in_overflow = 1;
+    render(8192);
+    render(1024);
+    check("MIDI ring overflow: every note released", peak(buf, 1024) == 0 && !midi_in_overflow);
+    fm1_in.notes = 1u << 16;
+    render(2048);
+    app_audio_stop();
+    host_render(buf, 1024);
+    check("app_audio_stop: silent at once", peak(buf, 1024) == 0);
+    fm1_in.notes = 0;
+    render(1024);
+}
+
+/* --------------------------------------------------------- arrangement --- */
+static void arrangement(void)
+{
+    int c;
+    uint32_t i, tick;
+    fresh();
+    set.metro = 0;
+    c = clip_new(L_DRUMS, 1);
+    clip_add((uint32_t)c, 0, 0, 120, 0);         /* a kick on the one */
+    pl_new(L_DRUMS, (uint32_t)c, 0, 1);
+    press(B_PLAY);
+    render(4096);
+    check("PLAY: the transport runs, the kick on bar 1 sounds", sq.playing && peak(buf, 4096) > 3000);
+    check("MIDI out: start, then clock", out_has(PKT(0xFA, 0)) && sq.clock_out > 0u);
+    sq.clock_out = 0;
+    render(FS / 4u);
+    check("MIDI out: 24 clocks a quarter (0.25 s at 120 BPM: ~12)", sq.clock_out >= 11u && sq.clock_out <= 14u);
+    check("the playhead moved", sq.pos > TPQ / 2u);
+    press(B_PLAY);
+    render(1024);
+    check("PLAY again: stopped", !sq.playing);
+    host_turn(EN_SELECT, 2);                     /* the cursor on bar 3 */
+    host_frame();
+    press(B_PLAY);
+    render(CTL);
+    check("PLAY starts from the cursor (bar 3)", sq.playing && sq.pos / TPB == 2u);
+    for (i = 0; i < 4u; i++)                     /* 4.5 s: bars 3-4, the loop's end, then bars 1-2 again */
+        render(FS);
+    render(FS / 2u);
+    check("the loop (bars 1-4) wraps at its end: back in bar 1 or 2", sq.playing && sq.pos < 2u * TPB);
+    press(B_PLAY);
+    render(1024);
+    host_turn(EN_SELECT, 4);                     /* bar 7: after the loop */
+    host_frame();
+    press(B_PLAY);
+    for (i = 0; i < 2u; i++)
+        render(FS);
+    check("started after the loop: plays on (bar 8), no jump back", sq.playing && sq.pos / TPB == 7u);
+    press(B_PLAY);
+    render(1024);
+    host_turn(EN_SELECT, -4);
+    host_frame();
+
+    /* a take: REC armed, PLAY, the snare pad in the middle of beat 2 */
+    host_turn(EN_SELECT, -2);
+    host_frame();
+    while (host_midi_out(&(uint32_t){0}))
+        ;
+    press(B_REC);
+    check("REC: armed, its LED lit", sq.rec && host_led[panel.btn[B_REC]]);
+    press(B_PLAY);
+    render(CTL);                                 /* the transport starts in the next block */
+    while (sq.pos < TPQ + 30u)                   /* beat 2 + 30 ticks: quantized to the 1/16 at +24 */
+        render(CTL);
+    tick = sq.pos;
+    fm1_in.notes = 1u << 2;                      /* G3: the snare */
+    render(2048);
+    fm1_in.notes = 0;
+    render(2048);
+    check("MIDI out: the snare on channel 10 (GM 38)", out_has(PKT(0x99, 38)));
+    {
+        int e = clip_find((uint32_t)c, 0, TPB, 1);
+        check("the take: the snare written into the clip", e >= 0);
+        if (e >= 0)
+            check("the take: quantized to the nearest 1/16", clips[c].ev[e].tick % T16 == 0u &&
+                                                                 (int)clips[c].ev[e].tick - (int)tick <= (int)T16 / 2 &&
+                                                                 (int)tick - (int)clips[c].ev[e].tick <= (int)T16 / 2);
+    }
+    /* a synth take on SYN 2 in bar 2: a new clip there, the note's length as held */
+    host_turn(EN_ALGO, 2);
+    host_frame();
+    while (sq.pos / TPB != 1u)
+        render(CTL);
+    fm1_in.notes = 1u << 7;                      /* C4 */
+    render(FS / 2u);                             /* half a second: a quarter at 120 BPM = 96 ticks */
+    fm1_in.notes = 0;
+    render(2048);
+    {
+        int p = pl_at(2, 1);
+        check("SYN 2 take: a new clip in bar 2", p >= 0);
+        if (p >= 0) {
+            const clip_t *k = &clips[arr.pl[2][p].clip - 1u];
+            check("SYN 2 take: the note C4, held ~a quarter (96 +-8 ticks)", k->n == 1u && k->ev[0].key == 60u &&
+                                                                                abs((int)k->ev[0].len - 96) <= 8);
+        }
+    }
+    press(B_PLAY);
+    press(B_REC);
+    render(1024);
+    for (i = 0; i < NSYN; i++)
+        check("stopped: no synth note left hanging", i > 0u || (sv[0].n == 0u && sv[1].n == 0u));
+
+    /* copy, paste linked, make unique, delete */
+    host_turn(EN_ALGO, -2);                      /* the drums, the cursor on bar 1 */
+    host_frame();
+    host_press(B_HOME, 1);
+    host_frame();
+    press(B_SEQ);
+    host_press(B_HOME, 0);
+    host_frame();
+    host_turn(EN_SELECT, 5);
+    host_frame();
+    host_press(B_HOME, 1);
+    host_frame();
+    press(B_PLAY);
+    host_press(B_HOME, 0);
+    host_frame();
+    check("HOME+SEQ, HOME+PLAY: pasted at bar 6, linked", pl_at(0, 5) >= 0 && clip_users((uint32_t)c) == 2);
+    host_press(B_HOME, 1);
+    host_frame();
+    press(B_REC);
+    host_press(B_HOME, 0);
+    host_frame();
+    check("HOME+REC: made unique", clip_users((uint32_t)c) == 1 && cur_clip() != c && cur_clip() >= 0);
+    host_press(B_HOME, 1);
+    host_frame();
+    press(B_SAVE);
+    check("HOME+SAVE once: asks to confirm, nothing deleted", pl_at(0, 5) >= 0 && ui.del_armed);
+    press(B_SAVE);
+    host_press(B_HOME, 0);
+    host_frame();
+    check("HOME+SAVE twice: deleted, its clip free again", pl_at(0, 5) < 0);
+    host_png("build/shots/arrange_take.png");
+}
+
+/* the tick a hit on the second 16th (tick 24) sounds at, with this swing */
+static double swung_tick(uint32_t swing)
+{
+    int c;
+    uint32_t i;
+    fresh();
+    set.metro = 0;
+    set.swing = (uint8_t)swing;
+    c = clip_new(L_DRUMS, 1);
+    clip_add((uint32_t)c, T16, 1, 120, 0);
+    pl_new(L_DRUMS, (uint32_t)c, 0, 1);
+    press(B_PLAY);
+    render(FS / 2u);                             /* half a second: a quarter at 120 BPM */
+    press(B_PLAY);
+    for (i = 0; i < FS / 2u; i++)
+        if (buf[2u * i] || buf[2u * i + 1u])
+            return (double)i * 120.0 * TPQ / (FS * 60.0);
+    return -1.0;
+}
+
+/* a take is as long as the recording: rests at its end and between notes kept, a note held over bar lines and
+ * through STOP kept whole, STOP just after a downbeat adding no empty bar */
+static void play_to(uint32_t tick)               /* the transport on until the song reaches tick (at most ~30 s) */
+{
+    uint32_t i;
+    for (i = 0; sq.pos < tick && i < 6000u; i++)
+        render(CTL * 8u);
+}
+static void rec_length(void)
+{
+    int p, p3;
+    fresh();
+    set.metro = 0;
+    set.loop_a = set.loop_b = 0;                 /* no loop: the song runs on */
+    host_turn(EN_ALGO, 1);                       /* SYN 1 */
+    host_frame();
+    press(B_REC);
+    press(B_PLAY);
+    play_to(TPQ / 2u);
+    fm1_in.notes = 1u << 7;                      /* C4 for an eighth, then four bars of rest */
+    play_to(TPQ);
+    fm1_in.notes = 0;
+    play_to(2u * TPB + TPQ);                     /* (a note in bar 3, after a bar of rest) */
+    fm1_in.notes = 1u << 9;
+    play_to(2u * TPB + 2u * TPQ);
+    fm1_in.notes = 0;
+    play_to(4u * TPB + TPQ / 3u);                /* STOP a moment after bar 5's downbeat */
+    press(B_PLAY);
+    render(2048);
+    p = pl_at(1, 0);
+    p3 = pl_at(1, 2);
+    check("take: the rest bar in the middle kept (one clip, bars 1..3)", p >= 0 && p == p3);
+    check("take: the rests at the end kept (4 bars, not 3)", p >= 0 && arr.pl[1][p].len == 4u &&
+                                                               clips[arr.pl[1][p].clip - 1u].bars == 4u);
+    check("take: STOP just after a downbeat adds no empty bar", pl_at(1, 4) < 0);
+    press(B_REC);
+    host_frame();
+
+    fresh();                                     /* a note held over two bar lines and through STOP */
+    set.metro = 0;
+    set.loop_a = set.loop_b = 0;
+    host_turn(EN_ALGO, 1);
+    host_frame();
+    press(B_REC);
+    press(B_PLAY);
+    play_to(TPQ);
+    fm1_in.notes = 1u << 7;
+    play_to(2u * TPB + 2u * TPQ);                /* held to the middle of bar 3 */
+    press(B_PLAY);                               /* STOP, still held */
+    render(2048);
+    fm1_in.notes = 0;
+    render(2048);
+    p = pl_at(1, 0);
+    {
+        const clip_t *k = p >= 0 ? &clips[arr.pl[1][p].clip - 1u] : 0;
+        uint32_t want = 2u * TPB + TPQ;          /* from beat 2 of bar 1 to the middle of bar 3 */
+        if (k && k->n)
+            printf("  (held note: %u ticks, the clip %u bars)\n", (unsigned)k->ev[0].len, (unsigned)k->bars);
+        check("take: a note held through STOP is recorded", k && k->n == 1u && k->ev[0].key == 60u);
+        check("take: ... its whole length, the clip long enough (3 bars)",
+              k && k->n == 1u && k->bars == 3u && abs((int)k->ev[0].len - (int)want) <= (int)TPQ / 4);
+    }
+    press(B_REC);
+    host_frame();
+
+    fresh();                                     /* the loop (bars 1..4, the default): a note in bar 1, rests after */
+    set.metro = 0;
+    host_turn(EN_ALGO, 1);
+    host_frame();
+    press(B_REC);
+    press(B_PLAY);
+    play_to(TPQ / 2u);
+    fm1_in.notes = 1u << 7;
+    play_to(TPQ);
+    fm1_in.notes = 0;
+    play_to(4u * TPB - TPQ);                     /* into bar 4's last beat; the loop then wraps */
+    while (sq.pos > TPB)
+        render(CTL * 8u);
+    play_to(TPB + TPQ);                          /* a beat into the second pass */
+    press(B_PLAY);
+    render(2048);
+    p = pl_at(1, 0);
+    check("take in a loop: the whole loop (4 bars, one clip), not just the bar played",
+          p >= 0 && arr.pl[1][p].len == 4u && clips[arr.pl[1][p].clip - 1u].bars == 4u && pl_at(1, 3) == p);
+    press(B_REC);
+    host_frame();
+}
+
+static void swing(void)
+{
+    double straight = swung_tick(50), swung = swung_tick(75);
+    printf("  (second 16th sounds at tick %.1f straight, %.1f at 75 %% swing)\n", straight, swung);
+    check("swing 50 %: the second 16th on tick 24 (+-1)", fabs(straight - 24.0) <= 1.0);
+    check("swing 75 %: the second 16th 12 ticks later (36 +-1)", fabs(swung - 36.0) <= 1.0);
+}
+
+/* ------------------------------------------------------ split and glue --- */
+static void combo_press(uint32_t b)              /* HOME held + b */
+{
+    host_press(B_HOME, 1);
+    host_frame();
+    press(b);
+    host_press(B_HOME, 0);
+    host_frame();
+}
+
+static void split_glue(void)
+{
+    int c, p, q;
+    fresh();
+    c = clip_new(L_DRUMS, 2);                    /* two bars: a kick on bar 1's one, a snare on bar 2's one */
+    clip_add((uint32_t)c, 0, 0, 100, 0);
+    clip_add((uint32_t)c, TPB, 1, 100, 0);
+    pl_new(L_DRUMS, (uint32_t)c, 0, 2);
+    host_turn(EN_SELECT, 1);                     /* the cursor on bar 2 */
+    host_frame();
+    combo_press(B_OCTDN);
+    p = pl_at(0, 0);
+    q = pl_at(0, 1);
+    check("HOME+OCT-: split at the cursor into two placements", p >= 0 && q >= 0 && p != q &&
+                                                                    arr.pl[0][p].len == 1u && arr.pl[0][q].len == 1u);
+    if (p >= 0 && q >= 0 && p != q) {
+        const clip_t *a = &clips[arr.pl[0][p].clip - 1u], *b = &clips[arr.pl[0][q].clip - 1u];
+        check("split: the left part keeps bar 1 (the kick), one bar long",
+              a->bars == 1u && clip_find(arr.pl[0][p].clip - 1u, 0, TPB, 0) >= 0);
+        check("split: the right part starts at the cut (the snare on its one)",
+              b->bars == 1u && clip_find(arr.pl[0][q].clip - 1u, 0, T16, 1) >= 0 &&
+                  clip_find(arr.pl[0][q].clip - 1u, 0, TPB, 0) < 0);
+    }
+    check("split: a sparkle in the dialog box", str_eq(ui.pop_t, "SPLIT IN TWO") && ui.spark_t0);
+    lint("the dialog box with sparkles", "build/shots/sparkle.png");
+    host_turn(EN_SELECT, -1);                    /* back on bar 1: glue it to the next */
+    host_frame();
+    combo_press(B_OCTUP);
+    p = pl_at(0, 0);
+    check("HOME+OCT+: glued back into one two-bar clip", p >= 0 && pl_at(0, 1) == p && arr.pl[0][p].len == 2u &&
+                                                          clips[arr.pl[0][p].clip - 1u].bars == 2u);
+    if (p >= 0)
+        check("glue: both hits where they played", clip_find(arr.pl[0][p].clip - 1u, 0, T16, 0) >= 0 &&
+                                                       clip_find(arr.pl[0][p].clip - 1u, TPB, TPB + T16, 1) >= 0);
+    combo_press(B_OCTUP);
+    check("glue with nothing after it: a message, nothing changed", str_eq(ui.pop_t, "NO CLIP RIGHT AFTER THIS ONE"));
+    combo_press(B_OCTDN);
+    check("split at a clip's first bar: refused", pl_at(0, 0) == pl_at(0, 1));
+}
+
+/* a piano roll and a drum page with something in them, for the eye (build/shots/roll.png, drums.png) */
+static void editor_shots(void)
+{
+    int c;
+    uint32_t i;
+    static const uint8_t MEL[8] = {60, 62, 64, 67, 64, 62, 60, 59};
+    fresh();
+    host_turn(EN_ALGO, 1);                       /* SYN 1 */
+    host_frame();
+    c = clip_new(1, 1);
+    for (i = 0; i < 8u; i++)
+        clip_add((uint32_t)c, i * 2u * T16, MEL[i], 40u + i * 11u, i == 3u ? 3u * T16 : T16);
+    clip_add((uint32_t)c, 12u * T16, 55, 110, 4u * T16);   /* and a chord at the end */
+    clip_add((uint32_t)c, 12u * T16, 59, 110, 4u * T16);
+    pl_new(1, (uint32_t)c, 0, 1);
+    press(B_SEQ);
+    check("a synth clip opens on the note cards", cards_on());
+    ui.ccur = 6u * T16;
+    lint("note cards with notes", "build/shots/cards.png");
+    ui.ccur = 12u * T16;
+    lint("note cards on a chord", "build/shots/cards_chord.png");
+    zoom(1);
+    check("PRESETS out of the cards: the piano roll, 1 beat across", !cards_on() && span_t() == TPQ);
+    zoom(8);
+    ui.pop_until = 0;
+    lint("piano roll with notes", "build/shots/roll.png");
+    host_clipped = 0;
+    zoom(-4);
+    zoom(9);
+    check("the piano roll's glides: nothing cut or outside its canvas", host_clipped == 0u);
+    zoom(-30);
+    check("PRESETS all the way in: the note cards again", cards_on());
+    press(B_HOME);
+    host_turn(EN_ALGO, -1);
+    host_frame();
+    c = clip_new(0, 1);
+    for (i = 0; i < 16u; i++) {
+        if (i % 4u == 0u)
+            clip_add((uint32_t)c, i * T16, 0, 120, 0);
+        if (i % 8u == 4u)
+            clip_add((uint32_t)c, i * T16, 1, 100, 0);
+    }
+    pl_new(0, (uint32_t)c, 0, 1);
+    press(B_SEQ);
+    lint("drum page with a beat", "build/shots/drums.png");
+    press(B_HOME);
+    lint("arrangement with clips", "build/shots/arrange_map.png");
+}
+
+/* ------------------------------------------------------------ FX, scale --- */
+static void fx_scale(void)
+{
+    uint32_t i, s1 = 0;
+    int echo = 0;
+    fresh();
+    set.metro = 0;
+    press(B_FX);
+    check("FX: the FX view, its LED lit", ui.view == V_FX && host_led[panel.btn[B_FX]]);
+    lint("FX delay page", "build/shots/fx_delay.png");
+    host_turn(EN_SELECT, 1);
+    host_turn(EN_K1, 127);                       /* the drums' delay send all the way */
+    host_frame();
+    check("FX page 2: the lane's send", ui.fpage == 1u && set.lfx[0][0] == 127u);
+    lint("FX lane page", "build/shots/fx_lane.png");
+    fm1_in.notes = 1u;                           /* a kick, then listen for its echo after it has died away */
+    render(2048);
+    fm1_in.notes = 0;
+    for (i = 0; i < 4u; i++) {                   /* 1/8 dotted at 120 BPM = 0.375 s: echoes in each half second */
+        render(FS / 2u);
+        if (i >= 1u && peak(buf, FS / 2u) > 200)
+            echo = 1;
+    }
+    check("delay: the kick echoes after it has died away", echo);
+    for (i = 0; i < 12u; i++)
+        render(FS);
+    check("delay: the tail ends in exact silence", peak(buf, FS) == 0);
+    set.lfx[0][0] = 0;
+    set.lfx[0][2] = 120;                         /* crush: the kick in a few bits */
+    fm1_in.notes = 1u;
+    render(4096);
+    for (i = 1; i < 4096u; i++)
+        s1 += buf[2u * i] != buf[2u * (i - 1u)];
+    fm1_in.notes = 0;
+    check("crush: the kick comes out in steps (few distinct changes)", s1 > 0u && s1 < 1500u);
+    set.lfx[0][2] = 0;
+    render(FS);
+
+    press(B_SCL);
+    check("SCL: the Scale view", ui.view == V_SCL);
+    host_turn(EN_K2, 1);                         /* C major */
+    host_frame();
+    check("SCL: C major, FOLD", set.scale == SC_MAJOR && set.smode == SM_FOLD);
+    lint("Scale view", "build/shots/scale.png");
+    check("FOLD: key 0 F3, key 1 G3, key 2 A3 (every key in C major)",
+          key_map[0] == 53u && key_map[1] == 55u && key_map[2] == 57u && key_map[3] == 59u && key_map[4] == 60u);
+    host_turn(EN_K3, -1);                        /* SNAP */
+    host_frame();
+    check("SNAP: F#3 plays F3, G3 plays G3", key_map[1] == 53u && key_map[2] == 55u);
+    host_turn(EN_K1, 2);                         /* D major: F#3 is in it */
+    host_frame();
+    check("SNAP in D major: F#3 plays F#3, F3 plays E3", key_map[1] == 54u && key_map[0] == 52u);
+    host_turn(EN_ALGO, 1);                       /* SYN 1 sounds the mapped note */
+    host_frame();
+    fm1_in.notes = 1u;
+    render(2048);
+    check("a synth lane plays the scale's note (E3 for F3)", sv[0].note == 52u);
+    fm1_in.notes = 0;
+    render(FS);
+    host_turn(EN_K2, -1);
+    host_frame();
+    check("SCALE OFF: chromatic again", key_map[1] == 54u && key_map[0] == 53u);
+}
+
+/* ---------------------------------------------------------------- flash --- */
+static void power_cycle(void)                    /* the app's RAM gone, the flash kept */
+{
+    memset(&set, 0, sizeof set);
+    memset(&snd, 0, sizeof snd);
+    memset(&arr, 0, sizeof arr);
+    memset(clips, 0, sizeof clips);
+    host_boot();
+    frames(230);                                 /* past the opening */
+}
+
+static void persistence(void)
+{
+    int c;
+    fresh();
+    host_erases = 0;                             /* (other tests saved before) */
+    set.bpm = 133;
+    dirty |= DIRTY_SET;
+    snd.syn[2][SP_CUT] = 11;
+    dirty |= DIRTY_SND;
+    c = clip_new(3, 2);
+    clip_add((uint32_t)c, 100, 64, 90, 30);
+    pl_new(3, (uint32_t)c, 7, 4);
+    power_cycle();
+    check("not saved: power-on starts from the defaults", set.bpm == 120u && pl_at(3, 7) < 0);
+    set.bpm = 133;
+    dirty |= DIRTY_SET;
+    snd.syn[2][SP_CUT] = 11;
+    dirty |= DIRTY_SND;
+    c = clip_new(3, 2);
+    clip_add((uint32_t)c, 100, 64, 90, 30);
+    pl_new(3, (uint32_t)c, 7, 4);
+    press(B_SAVE);
+    check("SAVE once: asks again, nothing written", host_erases == 0u && dirty);
+    press(B_SAVE);
+    check("SAVE twice: stored, SAVED shown", host_erases > 0u && !dirty && str_eq(ui.pop_t, "SAVED"));
+    power_cycle();
+    {
+        int p = pl_at(3, 8);
+        check("power-on: tempo and sound back", set.bpm == 133u && snd.syn[2][SP_CUT] == 11u);
+        check("power-on: the clip and its placement back", p >= 0 && arr.pl[3][p].len == 4u &&
+                                                               clips[arr.pl[3][p].clip - 1u].n == 1u &&
+                                                               clips[arr.pl[3][p].clip - 1u].ev[0].len == 30u);
+    }
+    {   /* the unit ran another firmware since: its records in the same slots read as empty */
+        uint8_t other[64];
+        memset(other, 0x55, sizeof other);
+        host_nor_erase();
+        store_save(SLOT_SET, 0x12345678u, other, sizeof other);
+        power_cycle();
+        check("another app's record: ignored (defaults)", set.bpm == 120u && set.quant == Q_16);
+    }
+    {   /* settings of version 2: one zoom level to each doubling, now four */
+        set_t s = set;
+        host_nor_erase();
+        s.ver = 2;
+        s.zoom = 3;                              /* 8 bars across */
+        store_save(SLOT_SET, APP_ID, &s, sizeof s);
+        power_cycle();
+        check("version 2 settings: the zoom kept (8 bars across, level 12)", set.zoom == 12u && arr_vis() == 8u);
+    }
+    {   /* records of ours with values out of range: clamped, bad events dropped */
+        set_t s = set;
+        clip_t k[CLIPS_PER_SLOT];
+        s.bpm = 250;
+        s.lane = 9;
+        s.quant = 77;
+        store_save(SLOT_SET, APP_ID, &s, sizeof s);
+        memset(k, 0, sizeof k);
+        k[0].used = 1;
+        k[0].lane = 0;
+        k[0].bars = 1;
+        k[0].n = 2;
+        k[0].ev[0] = (ev_t){10, 3, 100, 0, 0};
+        k[0].ev[1] = (ev_t){5000, 9, 100, 0, 0};  /* a tick past the clip, a drum that does not exist */
+        store_save(SLOT_CLIP0, APP_ID, k, sizeof k);
+        memset(&arr, 0, sizeof arr);
+        arr.pl[0][0] = (place_t){1, 2, 1};
+        arr.pl[1][0] = (place_t){1, 0, 1};       /* the drum clip on a synth lane: dropped */
+        store_save(SLOT_ARR, APP_ID, &arr, sizeof arr);
+        power_cycle();
+        check("stored values out of range: clamped", set.bpm == 120u && set.lane == 0u && set.quant == Q_16);
+        check("a damaged clip: the bad event dropped, the good one kept",
+              clips[0].used && clips[0].ev[0].vel == 100u && clips[0].ev[1].vel == 0u);
+        check("a placement on the wrong lane: dropped", pl_at(0, 2) >= 0 && pl_at(1, 0) < 0);
+    }
+    flash_ok = 0;
+    set.bpm = 99;
+    dirty |= DIRTY_SET;
+    press(B_SAVE);
+    press(B_SAVE);
+    check("no flash: SAVE fails visibly", str_eq(ui.pop_t, "SAVE FAILED") && dirty);
+    flash_ok = 1;
+}
+
+/* ------------------------------------------------------- engines, drums --- */
+static void play_a4(uint32_t frames_)            /* SYN 1's A4 key held for frames_, into buf */
+{
+    fm1_in.notes = 1u << 16;
+    render(frames_);
+}
+static int to_silence(void)                      /* released: exact zeros within 4 s, the voice idle */
+{
+    uint32_t t;
+    fm1_in.notes = 0;
+    for (t = 0; t < 4u * FS; t += FS / 2u) {
+        render(FS / 2u);
+        if (peak(buf, FS / 2u) == 0 && sv[0].ast == 0u)
+            return 1;
+    }
+    return 0;
+}
+
+static void engines(void)
+{
+    uint32_t i;
+    uint8_t *p;
+    char b[96];
+    double f;
+    fresh();
+    set.metro = 0;
+    set.loop_a = set.loop_b = 0;                 /* no loop: the song runs on */
+    host_turn(EN_ALGO, 1);                       /* SYN 1 */
+    host_frame();
+    for (i = 0; i < NSPRESET; i++) {             /* every preset (every engine) sounds and ends in silence */
+        int32_t pk;
+        snd_load_preset(1, i);
+        play_a4(FS / 2u);
+        pk = peak(buf, FS / 2u);
+        snprintf(b, sizeof b, "preset %-8s (%s): sounds (peak %d), released to exact silence", SPRESET_NAME[i],
+                 ENG_NAME[snd.syn[0][SP_ENGINE]], (int)pk);
+        check(b, pk > 1500 && pk <= 32767 && to_silence());
+    }
+    p = snd.syn[0];
+    snd_load_preset(1, 5);                       /* FM, the index at nothing: a plain sine at the carrier */
+    p[SP_E2] = 0;
+    p[SP_E3] = 64;
+    p[SP_S] = 127;
+    p[SP_LPITCH] = 0;                            /* (the preset's vibrato off) */
+    play_a4(FS);
+    f = pitch(buf + 2u * 4096u, FS - 4096u);
+    printf("  (FM, index 0: %.2f Hz)\n", f);
+    check("FM: the carrier at the note (440 Hz +-0.5)", fabs(f - 440.0) < 0.5);
+    p[SP_E2] = 80;
+    play_a4(FS / 4u);
+    check("FM: an index adds partials (more zero crossings)", pitch(buf, FS / 4u) > 600.0);
+    to_silence();
+    snd_load_preset(1, 9);                       /* PLUCK, filtered down to its fundamental */
+    p[SP_CUT] = 58;                              /* ~420 Hz, 4-pole, no key tracking: the overtones gone */
+    p[SP_FTYPE] = 3;
+    p[SP_KEYTRK] = 0;
+    p[SP_FENV] = 64;
+    p[SP_RES] = 0;
+    p[SP_LPITCH] = 0;
+    p[SP_E1] = 60;                               /* RING: ~0.6 s */
+    play_a4(FS / 2u);
+    f = pitch(buf + 2u * 2048u, FS / 2u - 2048u);
+    printf("  (PLUCK: %.2f Hz)\n", f);
+    check("PLUCK: the string in tune (440 Hz +-2)", fabs(f - 440.0) < 2.0);
+    check("PLUCK: a plucked string dies away while held", peak(buf + 2u * (FS / 2u - 2048u), 2048) <
+                                                              peak(buf + 2u * 2048u, 2048) / 2);
+    to_silence();
+
+    snd_load_preset(1, 0);                       /* the filter's types on a low saw: high-pass thins it */
+    p[SP_CUT] = 90;
+    p[SP_RES] = 0;
+    p[SP_FENV] = 64;
+    p[SP_S] = 127;
+    fm1_in.notes = 1u;                           /* F3 */
+    render(FS / 4u);
+    {
+        double lp = rms(buf + 2u * 4096u, FS / 4u - 4096u), hp, l4;   /* (a saw's edge spikes through a
+                                                                        * high-pass: its level, not its peak) */
+        p[SP_FTYPE] = 1;
+        render(FS / 4u);
+        hp = rms(buf + 2u * 4096u, FS / 4u - 4096u);
+        p[SP_FTYPE] = 3;
+        render(FS / 4u);
+        l4 = rms(buf + 2u * 4096u, FS / 4u - 4096u);
+        printf("  (rms: low 2P %.0f, high %.0f, low 4P %.0f)\n", lp, hp, l4);
+        check("FILTER TYPE: high-pass quieter than low-pass on a low note", hp < lp && hp > 0);
+        check("FILTER TYPE: the 4-pole low-pass sounds", l4 > 300.0);
+    }
+    p[SP_FTYPE] = 0;
+    p[SP_MDEST] = 0;                             /* the mod envelope on pitch: a fast drop at the start */
+    p[SP_MAMT] = 127;
+    p[SP_MA] = 0;
+    p[SP_MD] = 60;
+    fm1_in.notes = 0;
+    to_silence();
+    p[SP_WAVE1] = 3;
+    p[SP_MIX] = 0;
+    p[SP_CUT] = 127;
+    play_a4(FS / 8u);
+    f = pitch(buf, 1024);
+    play_a4(FS / 2u);
+    printf("  (mod env on pitch: %.0f Hz, then %.1f Hz)\n", f, pitch(buf + 2u * 8192u, FS / 2u - 8192u));
+    check("MOD ENV on pitch: high at the start, the note after its decay", f > 550.0 &&
+                                                       fabs(pitch(buf + 2u * 8192u, FS / 2u - 8192u) - 440.0) < 1.0);
+    to_silence();
+
+    /* the Sound view follows the engine: ENGINE on KNOB 1, its own parameters, the pages it shows */
+    snd_load_preset(1, 0);
+    press(B_EDIT);
+    ui.spage = PG_ENGINE;
+    check("ANALOG: 12 pages (OSC, ENGINE 2 with RING)", npages() == 12u);
+    host_turn(EN_K1, 1);
+    host_frame();
+    check("KNOB 1 on ENGINE: FM, its RATIO at x1, the OSC page gone", p[SP_ENGINE] == EN_FM && p[SP_E1] == 1u &&
+                                                                          npages() == 11u);
+    lint("Sound view, FM engine", "build/shots/sound_fm.png");
+    host_turn(EN_K1, 2);
+    host_frame();
+    check("SUPERSAW: three of its own, 10 pages", p[SP_ENGINE] == EN_SUPER && npages() == 10u);
+    host_turn(EN_SELECT, 1);
+    host_frame();
+    check("SELECT from ENGINE: over the hidden pages to MIX", ui.spage == PG_MIX);
+    host_turn(EN_K1, 1);
+    for (i = 0; i < NSPAGE; i++) {
+        ui.spage = (uint8_t)i;
+        if (spage_ok(i))
+            lint(SPAGE_NAME[i], "build/shots/sound_page.png");
+    }
+    ui.spage = PG_ENGINE;
+    p[SP_ENGINE] = EN_ORGAN;
+    snd_engine(p, EN_ORGAN);
+    lint("Sound view, ORGAN", "build/shots/sound_organ.png");
+    press(B_ENV);
+    press(B_ENV);
+    press(B_ENV);
+    check("ENV three times: AMP, FILT, MOD ENV", ui.spage == PG_MENV);
+    press(B_LFO);
+    press(B_LFO);
+    check("LFO twice: LFO, LFO 2", ui.spage == PG_LFO2);
+    press(B_EDIT);
+
+    /* the drums: choke groups, the second tone, the sweep */
+    host_turn(EN_ALGO, -1);
+    host_frame();
+    drum_trig(4, 100);                           /* the open hat .. */
+    render(2048);
+    drum_trig(3, 100);                           /* .. choked by the closed one (both in group A) */
+    render(1024);
+    check("CHOKE: the closed hat fades the open hat out (group A)", !dv[4].on && dv[3].on);
+    render(FS);
+    snd.drum[3][DP_CHOKE] = 0;
+    drum_trig(4, 100);
+    render(1024);
+    drum_trig(3, 100);
+    render(1024);
+    check("CHOKE OFF: both ring", dv[4].on && dv[3].on);
+    render(FS);
+    render(FS);
+    snd.drum[0][DP_T2LVL] = 0;
+    drum_trig(0, 100);
+    render(2048);
+    {
+        int32_t a = peak(buf, 2048);
+        render(FS);
+        snd.drum[0][DP_T2LVL] = 127;
+        drum_trig(0, 100);
+        render(2048);
+        check("TONE 2: a second tone adds to the kick", peak(buf, 2048) > a);
+    }
+    render(FS);
+    render(FS);
+    check("drums: back to exact silence", peak(buf, FS) == 0);
+}
+
+/* Cardbox's sounds as they were before the 128 presets (dbx_model.c then): presets 0..12 and kits 0..1 must load
+ * exactly so, since songs store their numbers */
+static const uint8_t OLD_SPRESET[5][NSP_OLD] = {
+    {0, 1, 66, 12, 50, 0, 0, 10, 50, 50, 100, 64, 0, 50, 70, 30, 0, 45, 20, 30, 0, 60, 0, 0, 110, 70, 64, 0},
+    {0, 0, 74, 24, 64, 0, 0, 30, 85, 40, 80, 80, 2, 60, 100, 50, 0, 60, 60, 50, 0, 70, 6, 0, 95, 64, 64, 0},
+    {0, 0, 76, 24, 64, 8, 0, 0, 60, 20, 72, 64, 70, 80, 110, 85, 70, 90, 80, 85, 0, 30, 0, 20, 90, 40, 64, 0},
+    {1, 0, 64, 36, 40, 0, 0, 0, 45, 60, 110, 90, 0, 45, 0, 40, 0, 40, 0, 40, 0, 60, 0, 0, 105, 90, 50, 0},
+    {2, 3, 68, 36, 50, 0, 0, 0, 70, 20, 80, 90, 1, 70, 60, 55, 0, 65, 40, 55, 0, 75, 3, 0, 100, 80, 64, 0},
+};
+static const struct {
+    uint8_t base, engine, ch[14][2];
+} OLD_SPRESET_X[8] = {
+    {4, EN_FM, {{SP_E1, 1}, {SP_E2, 30}, {SP_E3, 110}, {SP_CUT, 115}, {SP_RES, 0}, {SP_FENV, 64}, {SP_FA, 0},
+                {SP_FD, 60}, {SP_FS, 0}, {SP_A, 0}, {SP_D, 78}, {SP_S, 40}, {SP_R, 62}, {0xFF, 0}}},
+    {4, EN_FM, {{SP_E1, 6}, {SP_E2, 50}, {SP_E3, 90}, {SP_CUT, 127}, {SP_RES, 0}, {SP_FENV, 64}, {SP_FD, 85},
+                {SP_FS, 0}, {SP_D, 98}, {SP_S, 0}, {SP_R, 88}, {0xFF, 0}}},
+    {0, EN_FM, {{SP_E1, 1}, {SP_E2, 45}, {SP_E3, 100}, {SP_E4, 30}, {SP_CUT, 100}, {SP_RES, 10}, {SP_FENV, 64},
+                {SP_FD, 42}, {SP_FS, 10}, {SP_S, 110}, {SP_R, 30}, {0xFF, 0}}},
+    {3, EN_PLUCK, {{SP_E1, 84}, {SP_E2, 70}, {SP_E3, 30}, {SP_E4, 64}, {SP_CUT, 112}, {SP_RES, 0}, {SP_FENV, 64},
+                   {SP_D, 0}, {SP_S, 127}, {SP_R, 40}, {0xFF, 0}}},
+    {3, EN_PLUCK, {{SP_E1, 98}, {SP_E2, 46}, {SP_E3, 14}, {SP_E4, 84}, {SP_CUT, 100}, {SP_RES, 0}, {SP_FENV, 64},
+                   {SP_D, 0}, {SP_S, 127}, {SP_R, 82}, {0xFF, 0}}},
+    {1, EN_SUPER, {{SP_E1, 60}, {SP_E2, 64}, {SP_E3, 0}, {SP_CUT, 96}, {SP_RES, 20}, {SP_FENV, 74}, {SP_A, 4},
+                   {SP_S, 110}, {SP_R, 60}, {SP_L2RATE, 40}, {SP_L2AMT, 10}, {SP_L2DEST, 1}, {0xFF, 0}}},
+    {4, EN_ORGAN, {{SP_E1, 90}, {SP_E2, 127}, {SP_E3, 60}, {SP_E4, 30}, {SP_E5, 50}, {SP_E6, 30}, {SP_A, 0},
+                   {SP_D, 0}, {SP_S, 127}, {SP_R, 12}, {SP_CUT, 127}, {SP_RES, 0}, {SP_FENV, 64}, {0xFF, 0}}},
+    {4, EN_ORGAN, {{SP_E1, 127}, {SP_E2, 127}, {SP_E3, 0}, {SP_E4, 0}, {SP_E5, 84}, {SP_E6, 64}, {SP_A, 0},
+                   {SP_D, 0}, {SP_S, 127}, {SP_R, 16}, {SP_CUT, 120}, {SP_RES, 0}, {SP_FENV, 64}, {0xFF, 0}}},
+};
+static void old_preset(uint32_t idx, uint8_t *s)   /* the old snd_load_preset's synth half */
+{
+    uint32_t p, x = idx >= 5u, b = x ? OLD_SPRESET_X[idx - 5u].base : idx;
+    for (p = 0; p < NSP; p++)
+        s[p] = SPAR[p].def;
+    for (p = 0; p < NSP_OLD; p++)
+        s[p] = OLD_SPRESET[b][p];
+    snd_engine(s, x ? OLD_SPRESET_X[idx - 5u].engine : EN_ANALOG);
+    if (x)
+        for (p = 0; p < 14u && OLD_SPRESET_X[idx - 5u].ch[p][0] != 0xFFu; p++)
+            s[OLD_SPRESET_X[idx - 5u].ch[p][0]] = OLD_SPRESET_X[idx - 5u].ch[p][1];
+}
+
+/* the presets: the old ones unchanged, every one in range, every kit sounds, every name fits */
+static void presets(void)
+{
+    static const char *const OLD_NAME[13] = {"BASS", "LEAD", "PAD", "PLUCK", "KEYS", "E.PIANO", "BELL", "FM BASS",
+                                             "GUITAR", "HARP", "SUPER", "ORGAN", "JAZZ ORG"};
+    uint8_t want[NSP_STORED], got[NSP_STORED];
+    uint32_t i, d, p, bad = 0, kits_ok = 1;
+    char b[96];
+    fresh();
+    check("128 synth presets and 10 drum kits", NSPRESET == 128u && NKIT == 10u && NSPRESET_OLD == 13u);
+    for (i = 0; i < NSPRESET_OLD; i++) {
+        memset(want, 0, sizeof want);
+        old_preset(i, want);
+        snd_load_preset(1, i);
+        if (memcmp(want, snd.syn[0], NSP) || strcmp(SPRESET_NAME[i], OLD_NAME[i]))
+            bad++, printf("  (preset %u %s differs from before)\n", (unsigned)i, SPRESET_NAME[i]);
+    }
+    check("presets 0..12: exactly the sounds they were (songs store the number)", bad == 0u);
+    snd_load_preset(L_DRUMS, 0);
+    for (d = 0; d < NDRUM; d++)
+        for (p = 0; p < NDP; p++)
+            kits_ok &= snd.drum[d][p] == drum_def(d, p);
+    snd_load_preset(L_DRUMS, 1);
+    for (d = 0; d < NDRUM; d++)
+        for (p = 0; p < NDP; p++)
+            kits_ok &= snd.drum[d][p] == (p == DP_DECAY ? 40u : drum_def(d, p));
+    check("kits ANALOG and TIGHT: exactly as before", kits_ok && !strcmp(KIT_NAME[0], "ANALOG") &&
+                                                       !strcmp(KIT_NAME[1], "TIGHT"));
+    for (i = 0, bad = 0; i < NSPRESET; i++) {     /* in range: a load check changes nothing */
+        snd_load_preset(1, i);
+        memcpy(got, snd.syn[0], sizeof got);
+        snd_check();
+        bad += memcmp(got, snd.syn[0], sizeof got) != 0 || snd.preset[1] != i;
+    }
+    check("every synth preset in range (the load check keeps it)", bad == 0u);
+    for (i = 0, bad = 0; i < NKIT; i++) {        /* every kit: in range, and its kick and snare sound */
+        int32_t k, sn;
+        snd_load_preset(L_DRUMS, i);
+        snd_check();
+        bad += snd.preset[L_DRUMS] != i;
+        set.lane = L_DRUMS;
+        host_midi(0x99, 36, 110);
+        render(4096);
+        k = peak(buf, 4096);
+        host_midi(0x99, 38, 110);
+        render(4096);
+        sn = peak(buf, 4096);
+        snprintf(b, sizeof b, "kit %-8s: kick %d, snare %d", KIT_NAME[i], (int)k, (int)sn);
+        check(b, k > 2000 && sn > 1000 && k <= 32767 && sn <= 32767);
+        render(FS);                              /* (the tails away) */
+    }
+    check("every kit in range", bad == 0u);
+    set.lane = 1;                                /* SYN 1's Sound view: every preset's name on screen and in the box */
+    snd_load_preset(1, 0);
+    press(B_EDIT);
+    frames(2);
+    for (i = 0, bad = 0; i < NSPRESET; i++) {
+        host_clipped = 0;
+        host_turn(EN_PRESET, 1);
+        host_frame();
+        app_redraw = 1;
+        host_frame();
+        bad += host_clipped != 0u;
+        if (host_clipped)
+            printf("  (preset %s: %s)\n", SPRESET_NAME[snd.preset[1]], host_clip_what);
+    }
+    check("PRESETS: all 128 in turn, round to the first again", snd.preset[1] == 0u);
+    check("layout: every preset's name in the Sound view and the box, nothing cut", bad == 0u);
+    host_turn(EN_PRESET, 14);
+    frames(2);
+    lint("a new preset in the Sound view", "build/shots/preset_new.png");
+}
+
+/* a sounds record from version 1 (8 drum and 32 synth bytes) loads into today's, the new parameters at defaults */
+static void snd_migration(void)
+{
+    static snd_v1_t o;
+    uint32_t i, l;
+    fresh();
+    memset(&o, 0, sizeof o);
+    o.ver = 1;
+    for (i = 0; i < NDRUM; i++)
+        for (l = 0; l < 8u; l++)
+            o.drum[i][l] = DPAR[l].def;
+    o.drum[2][DP_TUNE] = 77;
+    for (i = 0; i < NSYN; i++)
+        for (l = 0; l < NSP_OLD; l++)
+            o.syn[i][l] = OLD_SPRESET[i][l];
+    o.syn[2][SP_CUT] = 11;
+    o.preset[3] = 2;
+    store_save(SLOT_SND, APP_ID, &o, sizeof o);
+    model_load();
+    check("sounds v1: loaded and converted (v2, the cut and tune kept)", snd.ver == SND_VER &&
+                                                                          snd.syn[2][SP_CUT] == 11u &&
+                                                                          snd.drum[2][DP_TUNE] == 77u);
+    check("sounds v1: the new ones at defaults (ANALOG, hats choke, no tone 2)",
+          snd.syn[2][SP_ENGINE] == EN_ANALOG && snd.drum[4][DP_CHOKE] == 1u && snd.drum[0][DP_T2LVL] == 0u &&
+          snd.syn[0][SP_MDEST] == SPAR[SP_MDEST].def && snd.preset[3] == 2u);
+}
+
+/* ------------------------------------------------------------------- arp --- */
+static uint32_t arp_seq(uint8_t *got, uint32_t n)   /* the next n notes SYN 1's arp plays (a block at a time) */
+{
+    uint32_t i = 0, step = arp[0].step, blocks;
+    for (blocks = 0; i < n && blocks < 40000u; blocks++) {
+        host_render(buf, CTL);
+        if ((blocks & 15u) == 15u)
+            host_frame();
+        if (arp[0].step != step && arp[0].step) {   /* (0: the arp restarted, nothing played yet) */
+            step = arp[0].step;
+            got[i++] = arp[0].cur;
+        }
+    }
+    for (; i < n; i++)
+        got[i] = 0;
+    return n;
+}
+static int seq_is(const uint8_t *got, const uint8_t *want, uint32_t n)
+{
+    uint32_t i;
+    for (i = 0; i < n; i++)
+        if (got[i] != want[i])
+            return 0;
+    return 1;
+}
+static void show_seq(const char *what, const uint8_t *got, uint32_t n)
+{
+    uint32_t i;
+    printf("  (%s:", what);
+    for (i = 0; i < n; i++)
+        printf(" %u", got[i]);
+    printf(")\n");
+}
+static void chord(int on)                        /* C4 E4 G4 over MIDI */
+{
+    host_midi(on ? 0x90 : 0x80, 60, on ? 100 : 0);
+    host_midi(on ? 0x90 : 0x80, 64, on ? 100 : 0);
+    host_midi(on ? 0x90 : 0x80, 67, on ? 100 : 0);
+}
+
+static void arp_test(void)
+{
+    static const uint8_t UP[6] = {60, 64, 67, 60, 64, 67}, DOWN[6] = {67, 64, 60, 67, 64, 60},
+                         UPDN[6] = {60, 64, 67, 64, 60, 64}, OCT2[6] = {60, 64, 67, 72, 76, 79};
+    uint8_t got[8], *a;
+    fresh();
+    set.metro = 0;
+    set.loop_a = set.loop_b = 0;                 /* no loop: the song runs on */
+    host_turn(EN_ALGO, 1);                       /* SYN 1 */
+    host_frame();
+    snd_load_preset(1, 3);                       /* a short PLUCK-ish analog sound */
+    snd.syn[0][SP_LPITCH] = 0;
+    press(B_ARP);
+    check("ARP: the ARP view, its LED lit", ui.view == V_ARP && host_led[panel.btn[B_ARP]]);
+    lint("ARP view", "build/shots/arp.png");
+    host_turn(EN_K1, 1);
+    host_frame();
+    a = set.arp[1];
+    check("KNOB 1: SYN 1's arp on (1/16, UP, 1 octave by default)", a[ARP_ON] == 1u && a[ARP_RATE] == 3u &&
+                                                                       a[ARP_MODE] == ARP_UP && a[ARP_OCT] == 0u);
+    chord(1);
+    arp_seq(got, 6);
+    show_seq("UP", got, 6);
+    check("a chord held, stopped: UP plays C E G C E G, a 16th each", seq_is(got, UP, 6));
+    host_turn(EN_K2, 1);                         /* DOWN */
+    host_frame();
+    arp_seq(got, 6);
+    show_seq("DOWN", got, 6);
+    check("MODE DOWN: G E C ..", got[0] == 67u || got[0] == 64u || got[0] == 60u);
+    check("MODE DOWN: each step a note lower (round again from the top)",
+          (got[1] == 67u && got[2] == 64u && got[3] == 60u) || (got[1] == 64u && got[2] == 60u && got[3] == 67u) ||
+              (got[1] == 60u && got[2] == 67u && got[3] == 64u));
+    (void)DOWN;
+    a[ARP_MODE] = ARP_UPDN;
+    chord(0);
+    render(4096);
+    check("all let go: the arp stops, the voice releases", sv[0].ast == 0u || sv[0].ast == 3u);
+    chord(1);
+    arp_seq(got, 6);
+    show_seq("UP+DOWN", got, 6);
+    check("UP+DOWN: C E G E C E", seq_is(got, UPDN, 6));
+    chord(0);
+    render(4096);
+    a[ARP_MODE] = ARP_UP;
+    a[ARP_OCT] = 1;
+    chord(1);
+    arp_seq(got, 6);
+    show_seq("2 octaves", got, 6);
+    check("OCTAVES 2: C E G and an octave up", seq_is(got, OCT2, 6));
+    chord(0);
+    render(4096);
+    a[ARP_OCT] = 0;
+    a[ARP_LATCH] = 1;                            /* LATCH: the chord stays after the keys let go */
+    chord(1);
+    render(2048);
+    chord(0);
+    arp_seq(got, 3);
+    check("LATCH: it plays on with the keys up", got[0] && got[1] && got[2] && arp[0].n == 3u);
+    host_midi(0x90, 62, 100);                    /* a new note after all were up: a new set */
+    arp_seq(got, 3);
+    check("LATCH: a new note replaces the chord", got[0] == 62u && got[1] == 62u && arp[0].n == 1u);
+    host_midi(0x80, 62, 0);
+    a[ARP_LATCH] = 0;
+    render(4096);
+    host_midi(0x90, 62, 100);
+    host_midi(0x80, 62, 0);
+    render(4096);
+
+    /* with the transport: on the song's grid, and what it plays goes out on MIDI */
+    while (host_midi_out(&(uint32_t){0}))
+        ;
+    press(B_PLAY);
+    chord(1);
+    render(FS / 2u);
+    check("playing: the arp plays (and sends its notes on MIDI out)", out_has(PKT(0x90 | set.ch[1], 64)));
+    chord(0);
+    press(B_PLAY);
+    render(FS / 2u);
+    host_turn(EN_SELECT, 1);
+    host_frame();
+    lint("ARP view, page 2 (gate, latch, the pattern)", "build/shots/arp2.png");
+    host_turn(EN_K1, -1);                        /* ARP off: the keys play the voice again */
+    host_turn(EN_SELECT, -1);
+    host_frame();
+    host_turn(EN_K1, -1);
+    host_frame();
+    host_midi(0x90, 69, 100);
+    render(4096);
+    check("ARP off: a note plays straight", a[ARP_ON] == 0u && sv[0].note == 69u &&
+                                                (sv[0].ast == 1u || sv[0].ast == 2u));
+    host_midi(0x80, 69, 0);
+    render(FS);
+    render(FS);
+    check("the arp and the voice: exact silence at the end", peak(buf, FS) == 0);
+    press(B_ARP);
+}
+
+/* ------------------------------------------------------------------ demo --- */
+/* a short song in every lane, then each screen of it, for docs/screenshots/ (the README's gallery) */
+static void demo_shot(const char *name)
+{
+    char b[96];
+    snprintf(b, sizeof b, "docs/screenshots/%s.png", name);
+    app_redraw = 1;
+    host_frame();
+    host_png(b);
+}
+
+static void demo(void)
+{
+    uint32_t i;
+    if (system("mkdir -p docs/screenshots"))
+        return;
+    host_nor_erase();
+    memset((void *)fm1_in.enc_steps, 0, sizeof fm1_in.enc_steps);
+    fm1_in.notes = fm1_in.buttons = 0;
+    host_boot();
+    frames(58);                                  /* the opening: cards in the air */
+    host_png("docs/screenshots/01_opening_deal.png");
+    frames(110);
+    host_png("docs/screenshots/02_opening.png");
+    frames(80);
+
+    /* the demo song, as HOME+ARP twice loads it */
+    press(B_HOME);                               /* (a tap: the Arrangement) */
+    host_press(B_HOME, 1);
+    host_frame();
+    press(B_ARP);
+    check("HOME+ARP: asks first", str_eq(ui.pop_t, "LOAD THE DEMO SONG?") && pl_at(1, 0) < 0);
+    press(B_ARP);
+    host_press(B_HOME, 0);
+    host_frame();
+    check("HOME+ARP again: the demo song (112 BPM, five lanes, SYN 2's arp on), to SAVE",
+          set.bpm == 112u && pl_at(0, 0) >= 0 && pl_at(1, 0) >= 0 && pl_at(2, 4) >= 0 && pl_at(3, 0) >= 0 &&
+              pl_at(4, 2) >= 0 && set.arp[2][ARP_ON] && dirty && ui.view == V_ARR);
+    /* the Arrangement: 8 bars across, playing, the playhead on the ruler */
+    set.lane = 4;
+    set.cursor = 2;
+    frames(60);
+    demo_shot("03_arrangement");
+    press(B_PLAY);
+    for (i = 0; i < 4u; i++)
+        render(FS);
+    demo_shot("04_arrangement_playing");
+    press(B_PLAY);
+    render(FS / 2u);
+
+    /* the Clip view: the E.PIANO's note cards, the piano roll, the drums */
+    set.lane = 4;
+    set.cursor = 2;
+    set_view(V_CLIP);
+    ui.ccur = 4u * T16;
+    frames(20);
+    demo_shot("05_note_cards");
+    ui.ccur = 0;
+    set.lane = 3;
+    set.cursor = 0;
+    set_view(V_CLIP);
+    frames(20);
+    demo_shot("06_note_cards_chord");
+    set.lane = 4;
+    set.cursor = 2;
+    set_view(V_CLIP);
+    zoom(13);                                    /* out of the cards: the roll, 2 bars */
+    frames(30);
+    ui.pop_until = 0;
+    ui.ccur = 4u * T16;
+    demo_shot("07_piano_roll");
+    zoom(-13);
+    frames(20);
+    set.lane = L_DRUMS;
+    set.cursor = 0;
+    set_view(V_CLIP);
+    zoom(8);                                     /* one bar across */
+    frames(30);
+    ui.pop_until = 0;
+    demo_shot("08_drum_editor");
+
+    /* the Sound view: engines and the deeper pages */
+    set.lane = 1;
+    set_view(V_SOUND);
+    ui.spage = PG_ENGINE;
+    demo_shot("09_sound_fm_engine");
+    set.lane = 2;
+    ui.spage = PG_ENGINE;
+    demo_shot("10_sound_supersaw");
+    set.lane = 4;
+    ui.spage = PG_FILTER2;
+    snd.syn[3][SP_FTYPE] = 3;
+    snd.syn[3][SP_FDRIVE] = 40;
+    snd.syn[3][SP_VCUT] = 50;
+    demo_shot("11_sound_filter_modes");
+    ui.spage = PG_MENV;
+    snd.syn[3][SP_MAMT] = 96;
+    demo_shot("12_sound_mod_env");
+    set.lane = 3;
+    snd_engine(snd.syn[2], EN_ORGAN);
+    ui.spage = PG_ENGINE2;
+    demo_shot("13_sound_organ");
+    snd_load_preset(3, 2);
+    set.lane = L_DRUMS;
+    set.drum = 0;
+    ui.dpage = 2;
+    snd.drum[0][DP_SWEEP] = 92;
+    snd.drum[0][DP_STIME] = 80;
+    snd.drum[0][DP_NCOL] = 40;
+    demo_shot("14_drum_sweep_choke");
+
+    /* the arpeggiator */
+    set.lane = 2;
+    set_view(V_ARP);
+    ui.apage = 0;
+    demo_shot("15_arp");
+    host_midi(0x90 | set.ch[2], 69, 100);
+    host_midi(0x90 | set.ch[2], 72, 100);
+    host_midi(0x90 | set.ch[2], 76, 100);
+    render(8192);
+    ui.apage = 1;
+    demo_shot("16_arp_pattern");
+    host_midi(0x80 | set.ch[2], 69, 0);
+    host_midi(0x80 | set.ch[2], 72, 0);
+    host_midi(0x80 | set.ch[2], 76, 0);
+    render(FS);
+
+    /* mixing, effects, scale, global, help, a dialog */
+    set_view(V_MIX);
+    set.lvl[3] = 80;
+    set.pan[4] = 90;
+    set.mute[2] = 0;
+    ui.msel = 1;
+    demo_shot("17_mixer");
+    set_view(V_FX);
+    set.lfx[2][0] = 70;
+    ui.fpage = 0;
+    demo_shot("18_fx_delay");
+    set.root = 9;
+    set.scale = SC_MINOR;
+    set_view(V_SCL);
+    demo_shot("19_scale_lock");
+    set_view(V_ARR);
+    ui.global = 1;
+    demo_shot("20_global");
+    ui.global = 0;
+    set_view(V_CLIP);
+    ui.help = 1;
+    demo_shot("21_help");
+    ui.help = 0;
+    set_view(V_ARR);
+    sparkle("SAVED");
+    host_frame();
+    demo_shot("22_saved");
+}
+
+int main(void)
+{
+    if (system("mkdir -p build/shots"))
+        return 1;
+    screens();
+    sound();
+    arrangement();
+    swing();
+    rec_length();
+    split_glue();
+    editor_shots();
+    fx_scale();
+    engines();
+    arp_test();
+    snd_migration();
+    presets();
+    persistence();
+    demo();
+    puts(failed ? "APP TEST FAILED" : "app test passed");
+    return failed ? 1 : 0;
+}

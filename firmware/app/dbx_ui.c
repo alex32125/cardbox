@@ -1,0 +1,2783 @@
+/* SPDX-License-Identifier: GPL-3.0-only
+ * Copyright (C) 2026 Alex Wang */
+/* Cardbox's main loop side: the views (Arrangement, Clip, Sound, FX, Scale, Mixer, and Global while GLO is held),
+ * the panel's controls, the takes written into clips, the LEDs. docs/SPEC.md has the controls table this follows.
+ *
+ * The look is modern and flat: a near-black graphite night, rounded surfaces with no borders (a hairline where two
+ * must part), soft white type, teal for values and what is on, yellow for the cursor, coral for the playhead and
+ * recording, and the five lanes in clean saturated hues (dbx_model.c LANE_COL). Motion is quiet: steps that pop when
+ * written, cards that flip, the zoom gliding, good news lighting the dialog's accent bar. The 15 px face for every
+ * label, 28 px for the values that matter.
+ *
+ * Drawing is lazy (platform.md): the screen is cut into areas, each with a signature of everything it shows; a frame
+ * draws only the areas whose signature changed, all of them after app_redraw or a change of view. Animations are
+ * signatures that change with time for a moment. The playhead lives in thin areas of its own (the rulers), so playing
+ * redraws a few thousand pixels, not the screen (a full one costs ~75 ms). While the dialog box shows, the body
+ * under it waits and is drawn whole when the box goes. */
+
+enum { V_ARR, V_CLIP, V_SOUND, V_MIX, V_FX, V_SCL, V_ARP, NV };
+static const char *const VIEW_NAME[NV] = {"ARRANGE", "CLIP", "SOUND", "MIXER", "FX", "SCALE", "ARP"};
+enum { A_HEAD, A_B0, A_B1, A_B2, A_B3, A_POP, NA };
+#define HEAD_H 26u
+#define BODY_Y 28u
+#define GRID_X 42                /* the Clip view's timeline: x 42 .. 234 */
+#define CLIP_W 192
+#define ARR_X 46                 /* the Arrangement's first bar */
+#define ARR_W 192
+#define LANE_H 38
+#define NGROWS 8u                /* Global's rows */
+#define HOLD_MS 400u
+#define HELP_MS 500u
+#define DTAP_MS 300u
+#define POP_Y 150u               /* the dialog box: rows 150 .. 237 */
+#define POP_H 88u
+
+/* the theme: modern graphite (flat dark surfaces, soft white type, one teal accent, the lanes in clean saturated
+ * hues); the ux tokens are set from it in ui_theme. The names are the roles' (TEAL: the brand colour) */
+#define C_NIGHT RGB(15, 16, 20)          /* the background */
+#define C_BAR RGB(15, 16, 20)            /* the title bar (a hairline under it sets it apart) */
+#define C_CARD RGB(29, 31, 38)           /* surfaces */
+#define C_CARD_HI RGB(44, 47, 57)        /* a selected surface, slider tracks */
+#define C_BORDER RGB(40, 43, 52)         /* hairlines, surface edges */
+#define C_TEXT RGB(226, 229, 236)
+#define C_TEXT_HI RGB(248, 249, 252)
+#define C_MUTED RGB(146, 152, 166)
+#define C_DIM RGB(86, 91, 104)
+#define C_TEAL RGB(45, 212, 191)         /* values, on, the brand colour */
+#define C_TEAL_LT RGB(153, 246, 228)
+#define C_TEAL_DK RGB(17, 120, 110)
+#define C_CORAL RGB(255, 77, 94)         /* the playhead, REC */
+#define C_YELLOW RGB(255, 210, 63)       /* the cursor */
+#define C_WHITE RGB(255, 255, 255)
+#define C_INK RGB(12, 13, 16)            /* dark text on the bright colours */
+/* the grid: 2 px for bars and beats (a 1 px dark line vanishes when the screen is shown scaled down, as the
+ * emulator does), and a line between rows */
+#define C_GRID_BAR RGB(84, 89, 102)      /* a bar line (every 4th bar in the Arrangement) */
+#define C_GRID_BEAT RGB(52, 55, 66)      /* a beat (a bar in the Arrangement) */
+#define C_GRID_SUB RGB(36, 38, 46)       /* a grid step (a beat in the zoomed Arrangement) */
+#define C_GRID_ROW RGB(30, 32, 39)       /* between rows */
+#define C_BAND RGB(21, 22, 27)           /* every other beat in the Clip view, the lanes' bands */
+
+static struct {
+    uint8_t apage;               /* the ARP view's page */
+    uint8_t view, global, help, splash, spage, dpage, fpage, gsel, msel, roll_base, save_armed;
+    uint8_t last_note;
+    uint8_t cgrid, cspan, clen;  /* Clip view: grid (GRID_TICKS), zoom level (SPANQ), entry length in grid steps */
+    uint8_t roll;                /* Clip view, a synth lane: the piano roll (0: the note cards) */
+    uint8_t entry_pending;       /* a note was written: the cursor moves on when every key is up */
+    uint8_t del_armed;           /* HOME+SAVE pressed once: a second time deletes the clip */
+    uint8_t demo_armed;          /* HOME+ARP pressed once: a second time loads the demo song */
+    uint32_t demo_t;
+    uint8_t pop_shown;           /* the dialog box is on the screen */
+    uint8_t anim_key;            /* the step that pops: its key, its tick, since when */
+    uint16_t anim_tick;
+    uint16_t ccur;               /* Clip view: the cursor, a tick in the clip */
+    uint16_t cv0;                /* Clip view: the tick at its left edge (it scrolls with the cursor) */
+    uint16_t csp16;              /* Clip view: its width now, ticks x16 (it glides to the zoom level's) */
+    uint16_t a0t;                /* Arrangement: the tick at its left edge */
+    uint16_t avis16;             /* Arrangement: bars across now, x16 (it glides to the zoom level's) */
+    int16_t azx, czx;            /* gliding: the x the cursor is held at (-1: not gliding) */
+    int16_t copy_clip, copy_len;
+    int16_t take_pl[NLANES];     /* the placement the current take made on each lane (extended as it goes on) */
+    uint8_t rec_was;             /* recording at the last frame (a new pass starts new takes) */
+    uint32_t zoom_t;             /* the zoom's last turn (the gauge shows for a second) */
+    uint32_t splash_t0, splash_f; /* the opening: since when, the frame drawn last */
+    uint32_t del_t, save_t, glo_t, home_t, rec_tap_t, pop_until, spark_t0, anim_t0, last_buttons, last_notes;
+    uint32_t sig[NA];
+    uint32_t combo_used;         /* HOME held: a combination used, so its release does nothing more */
+    char pop_t[40], pop_v[24];   /* the dialog box: a title (or a message) and a value ("" for a message) */
+} ui;
+
+static uint32_t hsh(uint32_t h, uint32_t v) { return (h ^ v) * 16777619u; }
+#define H0 2166136261u
+
+static void popup(const char *title, const char *val)   /* a value (or, val 0, a message) in the dialog box */
+{
+    str_cpy(ui.pop_t, title, sizeof ui.pop_t);
+    str_cpy(ui.pop_v, val ? val : "", sizeof ui.pop_v);
+    ui.pop_until = fm1_ms + (val ? 1000u : 1600u);
+}
+static void toast(const char *s) { popup(s, 0); }
+static void sparkle(const char *s)               /* good news: a message, its accent bar teal for a moment */
+{
+    toast(s);
+    ui.spark_t0 = fm1_ms ? fm1_ms : 1u;
+}
+
+static uint32_t str_hash(const char *s)
+{
+    uint32_t h = H0;
+    while (*s)
+        h = hsh(h, (uint8_t)*s++);
+    return h;
+}
+
+static void sfmt(char *b, int32_t v, int plus)   /* signed decimal, "+" on request */
+{
+    if (plus && v > 0)
+        *b++ = '+';
+    fmt_int(b, v);
+}
+
+static void cat(char *d, const char *s, uint32_t n)   /* append */
+{
+    uint32_t k = str_len(d);
+    str_cpy(d + k, s, n > k ? n - k : 0);
+}
+
+static void popup_num(const char *title, int32_t v, int plus, const char *unit)
+{
+    char b[24];
+    sfmt(b, v, plus);
+    if (unit)
+        cat(b, unit, sizeof b);
+    popup(title, b);
+}
+
+static void bars_text(char *b, uint32_t n)       /* "1 BAR", "4 BARS" */
+{
+    fmt_int(b, (int32_t)n);
+    cat(b, n == 1u ? " BAR" : " BARS", 16);
+}
+
+static int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
+
+/* --------------------------------------------------------- what is where --- */
+static int cur_pl(void) { return pl_at(set.lane, set.cursor); }
+
+static int cur_clip(void)                        /* the clip under the cursor on the selected lane, -1: none */
+{
+    int p = cur_pl();
+    return p < 0 ? -1 : (int)arr.pl[set.lane][p].clip - 1;
+}
+
+/* The zoom is soft: four levels to each doubling, and the view glides to a new level over a few frames, the cursor
+ * held where it was on the screen. Arrangement: 1 .. 64 bars across (set.zoom 0..24); Clip view: 1 beat .. 8 bars
+ * (ui.cspan 0..20). Both views start where they like (a tick, not a whole bar or page) and scroll with their cursor,
+ * a quarter of the view ahead of it. */
+#define NZA 25u
+#define NZC 21u                 /* the Clip view's levels (SPANQ) */
+static const uint16_t ARR_VIS16[NZA] = {16,  19,  23,  27,  32,  38,  45,  54,  64,  76,  91,  108, 128,
+                                        152, 181, 215, 256, 304, 362, 431, 512, 609, 724, 861, 1024};   /* bars x16 */
+static uint32_t arr_vis(void) { return (ARR_VIS16[set.zoom % NZA] + 8u) / 16u; }   /* bars across (the level's) */
+static uint32_t arr_viewt(void) { return (uint32_t)ui.avis16 * TPB / 16u; }         /* ticks across now */
+static int32_t ax(uint32_t t)                    /* a tick of the song on the screen (left of ARR_X: before the view) */
+{
+    return ARR_X + ((int32_t)t - (int32_t)ui.a0t) * 16 * ARR_W / ((int32_t)ui.avis16 * (int32_t)TPB);
+}
+static int32_t arr_x(uint32_t bar) { return ax(bar * TPB); }
+static uint32_t arr_first(void) { return ui.a0t / TPB; }   /* the first bar on the screen (maybe only its end) */
+static int32_t arr_bar_w(void) { return 16 * ARR_W / (int32_t)ui.avis16; }   /* a bar's width in pixels */
+static void arr_follow(void)
+{
+    int32_t v = (int32_t)arr_viewt(), m = v / 4, a = ui.a0t, c = (int32_t)set.cursor * (int32_t)TPB;
+    if (m > v - (int32_t)TPB)
+        m = v - (int32_t)TPB;
+    if (ui.azx >= 0)                             /* gliding: the cursor stays at its x */
+        a = c - (ui.azx - ARR_X) * (int32_t)ui.avis16 * (int32_t)TPB / (16 * ARR_W);
+    if (c < a)
+        a = c - m;
+    if (c + (int32_t)TPB > a + v)
+        a = c + (int32_t)TPB + m - v;
+    ui.a0t = (uint16_t)clampi(a, 0, (int)(MAXBARS * TPB) - v);
+}
+static void arr_zoom(int32_t d)
+{
+    if (ui.azx < 0)
+        ui.azx = (int16_t)clampi(arr_x(set.cursor), ARR_X, ARR_X + ARR_W - 1);
+    set.zoom = (uint8_t)clampi(set.zoom + d, 0, NZA - 1);
+    ui.zoom_t = fm1_ms ? fm1_ms : 1u;
+}
+static uint16_t glide(uint16_t cur, uint16_t tgt)   /* a third of the way there each frame */
+{
+    int32_t d = ((int32_t)tgt - (int32_t)cur) / 3;
+    if (!d)
+        d = tgt > cur ? 1 : tgt < cur ? -1 : 0;
+    return (uint16_t)(cur + d);
+}
+/* the zoom knob: every detent, but at most two levels a frame */
+static int32_t zoom_step(int32_t d) { return clampi(d, -2, 2); }
+#define GAUGE_MS 1000u
+
+static const char *const NOTE_NAMES[12] = {"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"};
+static void note_name(char *b, uint32_t n)
+{
+    str_cpy(b, NOTE_NAMES[n % 12u], 4);
+    fmt_int(b + str_len(b), (int32_t)(n / 12u) - 1);
+}
+
+static void param_text(char *b, const pdef_t *d, uint32_t v)
+{
+    switch (d->kind) {
+    case K_BIP: sfmt(b, (int32_t)v - 64, 1); break;
+    case K_SEMI: sfmt(b, (int32_t)v - 24, 1); break;
+    case K_WAVE: str_cpy(b, WAVE_NAME[v & 3u], 12); break;
+    case K_MODE: str_cpy(b, v ? "POLY" : "MONO", 12); break;
+    case K_LFO: str_cpy(b, LFO_NAME[v % 3u], 12); break;
+    case K_SYNC: str_cpy(b, DT_NAME[v % NDT], 12); break;
+    case K_NOTE: str_cpy(b, NOTE_NAMES[v % 12u], 12); break;
+    case K_SCALE: str_cpy(b, SC_NAME[v % NSC], 12); break;
+    case K_SMODE: str_cpy(b, SM_NAME[v % NSM], 12); break;
+    case K_ENGINE: str_cpy(b, ENG_NAME[v % NENG], 12); break;
+    case K_FTYPE: str_cpy(b, FTYPE_NAME[v & 3u], 12); break;
+    case K_MDEST: str_cpy(b, MDEST_NAME[v & 3u], 12); break;
+    case K_LDEST: str_cpy(b, LDEST_NAME[v % 5u], 12); break;
+    case K_RATIO: str_cpy(b, RATIO_NAME[v % NRATIO], 12); break;
+    case K_ONOFF: str_cpy(b, v ? "ON" : "OFF", 12); break;
+    case K_SUBOCT: str_cpy(b, v ? "-2 OCT" : "-1 OCT", 12); break;
+    case K_CHOKE: str_cpy(b, CHOKE_NAME[v & 3u], 12); break;
+    case K_AMODE: str_cpy(b, ARP_MODE_NAME[v % NAMODE], 12); break;
+    case K_ARATE: str_cpy(b, ARP_RATE_NAME[v % NARATE], 12); break;
+    case K_AOCT: fmt_int(b, (int32_t)(v & 3u) + 1); cat(b, v ? " OCTS" : " OCT", 12); break;
+    default: fmt_int(b, (int32_t)v); break;
+    }
+}
+
+/* ------------------------------------------------------------- the look --- */
+static void ui_theme(void)                       /* the theme on the ux tokens (gfx.c) */
+{
+    palette_set(1u % NPALETTES);                 /* any colour palette (the GREY one is mono), then ours over it */
+    ux.bg = C_NIGHT;
+    ux.surf = C_CARD;
+    ux.text = C_TEXT;
+    ux.mid = C_MUTED;
+    ux.dim = C_DIM;
+    ux.line = C_BORDER;
+    ux.theme = C_TEAL;
+    ux.accent = C_YELLOW;
+    ux.sel = C_TEAL;
+    ux.tint = C_CARD_HI;
+    ux.ink = C_INK;
+    ux.raise = C_CARD_HI;
+    ux.key = C_CARD_HI;
+    ux.lane = C_BAND;
+    ux.grid = C_GRID_SUB;
+    ux.rec = C_CORAL;
+    ux.light = 0;
+    ux.mono = 0;
+    ux.style = ST_FLAT;
+    ux.gen++;                                    /* the text ramps follow */
+}
+
+/* a card: rounded, a t px edge */
+static void card(int32_t x, int32_t y, int32_t w, int32_t h, uint16_t fill, uint16_t edge, uint16_t under, int32_t t)
+{
+    cv_rrect(x, y, w, h, 6, edge, under);
+    cv_rrect(x + t, y + t, w - 2 * t, h - 2 * t, 6 - t, fill, edge);
+}
+
+static void pill(int32_t x, int32_t y, int32_t w, int32_t h, uint16_t c, uint16_t under)   /* a rounded block */
+{
+    int32_t r = (w < h ? w : h) / 2;
+    if (r > 4)
+        r = 4;
+    if (w >= 5 && h >= 5)
+        cv_rrect(x, y, w, h, r, c, under);
+    else if (w > 0 && h > 0)
+        cv_rect(x, y, w, h, c);
+}
+
+static int fits_large(const char *s, int32_t w)  /* drawable in AF_L (its sparse glyphs) and narrow enough */
+{
+    const char *c;
+    for (c = s; *c; c++)
+        if (glyph_at(&AF_L, (uint8_t)*c) < 0)
+            return 0;
+    return text_w(&AF_L, s) <= w;
+}
+
+/* a slider: a 4 px rounded track, the amount filled in c (from the left, or from the middle for a bipolar value)
+ * and a round thumb at the value. The thumb is 10 px, so the drawing reaches 3 px above and below the track. */
+static void slider(int32_t x, int32_t y, int32_t w, uint32_t v, uint32_t max, int bip, uint16_t c, uint16_t under)
+{
+    int32_t px = x + (int32_t)(max ? (v > max ? max : v) * (uint32_t)w / max : 0u), a = x, z = px;
+    cv_rrect(x, y, w, 4, 2, C_CARD_HI, under);
+    if (bip) {                                   /* from the middle, a tick there */
+        int32_t m = x + w / 2;
+        a = px < m ? px : m;
+        z = px < m ? m : px;
+        cv_rect(m - 1, y - 2, 2, 8, C_DIM);
+    }
+    if (z - a >= 4)
+        cv_rrect(a, y, z - a, 4, 2, c, C_CARD_HI);
+    else if (z > a)
+        cv_rect(a, y, z - a, 4, c);
+    px = px < x + 5 ? x + 5 : px > x + w - 5 ? x + w - 5 : px;
+    cv_rrect(px - 5, y - 3, 10, 10, 5, C_TEXT_HI, under);
+}
+
+/* a card's face and the lanes' marks: a flat raised surface, the lane colour as a round dot (no suits) */
+#define C_PAPER RGB(40, 43, 53)          /* a note card's face */
+static uint16_t suit_col(uint32_t l) { return ux_mix(LANE_COL[l % NLANES], C_WHITE, 25); }
+static void suit(uint32_t l, int32_t x, int32_t y, int32_t px, uint16_t c)   /* a dot, 6 px x px */
+{
+    (void)l;
+    cv_rrect(x, y, 6 * px, 6 * px, 3 * px > 8 ? 8 : 3 * px, c, C_PAPER);
+}
+
+/* -------------------------------------------------------------- header --- */
+static uint32_t pos_now(void) { return sq.playing ? sq.pos : (uint32_t)set.cursor * TPB; }
+
+/* The MASTER pot's gauge: for a second after the pot moves, in every view, in the bar's position slot (over the
+ * zoom's). master_poll (below, the hooks) sets them: the pot's position 0..4096 (linear, where the knob points, not
+ * the squared gain) and when it last moved. */
+static int32_t master_shown = -1;        /* the position the gauge shows (-1: boot, nothing yet) */
+static uint32_t master_t;                /* fm1_ms of the last move (0: never) */
+
+static int master_on(void) { return master_t && fm1_ms - master_t < GAUGE_MS; }
+
+static int gauge_on(void)                        /* for a second after a zoom: the zoom's gauge in the bar */
+{
+    return ui.zoom_t && fm1_ms - ui.zoom_t < GAUGE_MS && !ui.global && !ui.help &&
+           (ui.view == V_ARR || ui.view == V_CLIP);
+}
+static uint32_t gauge_level(uint32_t *n)         /* the level (0: zoomed in the most) of n */
+{
+    if (ui.view == V_ARR) {
+        *n = NZA;
+        return set.zoom;
+    }
+    if (set.lane != L_DRUMS) {                   /* the note cards are the first notch */
+        *n = NZC + 1u;
+        return ui.roll ? ui.cspan + 1u : 0u;
+    }
+    *n = NZC;
+    return ui.cspan;
+}
+
+static uint32_t head_sig(void)
+{
+    uint32_t p = pos_now();
+    uint32_t h = hsh(hsh(hsh(hsh(H0, ui.view), ui.global), set.lane), ui.help);
+    h = hsh(h, p / TPQ);
+    if (master_on())
+        h = hsh(hsh(h, 77u), (uint32_t)master_shown * 50u / 4096u);   /* its fill, a pixel a step */
+    else if (gauge_on()) {
+        uint32_t n;
+        h = hsh(h, gauge_level(&n) + 1u);
+    }
+    return hsh(hsh(h, sq.rec), sq.playing);
+}
+
+static void draw_head(void)                      /* the bar: view, lane, position, transport */
+{
+    char b[16];
+    uint32_t p = pos_now();
+    int32_t lw = text_w(&AF_M, LANE_SHORT[set.lane]) + 22;
+    cv_begin(240, HEAD_H, C_BAR);
+    cv_rect(0, HEAD_H - 1, 240, 1, C_BORDER);    /* a hairline, not a rule */
+    cv_text(6, CAP_IN(M, 24), &AF_M, ui.help ? "HELP" : ui.global ? "GLOBAL" : VIEW_NAME[ui.view], C_TEXT_HI);
+    cv_rrect(84, 3, lw, 18, 8, C_CARD, C_BAR);   /* the lane: a dot and its name in a soft chip */
+    cv_rrect(91, 9, 6, 6, 3, LANE_COL[set.lane], C_CARD);
+    cv_text_on(101, CAP_IN(M, 24), &AF_M, LANE_SHORT[set.lane], C_TEXT, C_CARD);
+    if (master_on()) {                           /* MASTER: a speaker, a track filled to the knob's position */
+        int32_t x = 168 + master_shown * 50 / 4096;
+        cv_rect(156, 10, 3, 5, C_TEXT);          /* the speaker: a box and a flared cone, 7 x 11 */
+        cv_line_t(159, 10, 163, 6, C_TEXT, 1);
+        cv_line_t(159, 14, 163, 18, C_TEXT, 1);
+        cv_rect(163, 6, 1, 13, C_TEXT);
+        cv_rrect(168, 9, 54, 6, 3, C_CARD_HI, C_BAR);
+        if (x > 170)
+            cv_rrect(168, 9, x - 168 + 4, 6, 3, C_TEAL, C_CARD_HI);
+    } else if (gauge_on()) {                     /* the zoom: a track, a teal marker (left: in) */
+        uint32_t n, z = gauge_level(&n);
+        int32_t x = 168 + (int32_t)z * 46 / (int32_t)(n - 1u);
+        cv_rrect(168, 9, 54, 6, 3, C_CARD_HI, C_BAR);
+        if (x > 170)
+            cv_rrect(168, 9, x - 168 + 4, 6, 3, C_TEAL_DK, C_CARD_HI);
+        if (n == NZC + 1u)                       /* the note cards' notch */
+            cv_rect(170, 17, 3, 2, LANE_COL[set.lane]);
+        pill(x, 6, 8, 12, C_TEAL, C_BAR);
+    } else {
+        fmt_int(b, (int32_t)(p / TPB + 1u));
+        cat(b, ".", sizeof b);
+        fmt_int(b + str_len(b), (int32_t)(p % TPB / TPQ + 1u));
+        cv_text_r(222, CAP_IN(M, 24), &AF_M, b, C_TEXT_HI, C_BAR);
+    }
+    if (sq.rec)                                  /* the transport: a red dot, a teal triangle, a grey square */
+        pill(227, 7, 10, 10, C_CORAL, C_BAR);
+    else if (sq.playing) {
+        uint32_t r;
+        for (r = 0; r < 10u; r++)
+            cv_rect(228, 7 + (int32_t)r, (int32_t)(r < 5u ? r + 1u : 10u - r), 1, C_TEAL);
+    } else
+        cv_rect(228, 8, 8, 8, C_DIM);
+    cv_blit(0, 0);
+}
+
+/* --------------------------------------------------------- arrangement --- */
+/* A timeline: each lane is a flat band with thin lines at the bars (brighter every four), clips are rounded blocks
+ * in a dimmed lane colour with a solid strip of it along the top and their notes sketched in light dashes. Each
+ * lane's chip has a line icon: four pads for the drums, or the synth's own waveform. The playhead is a red line with
+ * a head on the ruler; when stopped, a yellow marker sits at the cursor; the loop is a teal span with end ticks. */
+
+static void icon_drum(int32_t x, int32_t y, uint16_t c, uint16_t under)   /* four pads, 14 x 12 */
+{
+    cv_rrect(x, y, 6, 5, 2, c, under);
+    cv_rrect(x + 8, y, 6, 5, 2, c, under);
+    cv_rrect(x, y + 7, 6, 5, 2, c, under);
+    cv_rrect(x + 8, y + 7, 6, 5, 2, c, under);
+}
+
+static void icon_wave(int32_t x, int32_t y, uint32_t wave, uint16_t c)   /* a waveform, 14 x 12 */
+{
+    int32_t i;
+    switch (wave & 3u) {
+    case 0:                                      /* saw */
+        cv_line_t(x, y + 10, x + 6, y + 1, c, 2);
+        cv_line_t(x + 6, y + 1, x + 6, y + 10, c, 2);
+        cv_line_t(x + 6, y + 10, x + 13, y + 1, c, 2);
+        break;
+    case 1:                                      /* square */
+        cv_rect(x, y + 1, 6, 2, c);
+        cv_rect(x + 5, y + 1, 2, 10, c);
+        cv_rect(x + 6, y + 9, 7, 2, c);
+        cv_rect(x, y + 1, 2, 10, c);
+        break;
+    case 2:                                      /* triangle */
+        cv_line_t(x, y + 10, x + 4, y + 1, c, 2);
+        cv_line_t(x + 4, y + 1, x + 9, y + 10, c, 2);
+        cv_line_t(x + 9, y + 10, x + 13, y + 1, c, 2);
+        break;
+    default:                                     /* sine: two humps of dots */
+        for (i = 0; i < 14; i++) {
+            static const int8_t SY[14] = {5, 3, 1, 1, 3, 5, 7, 9, 10, 10, 9, 7, 5, 4};
+            cv_rect(x + i, y + SY[i], 1, 2, c);
+        }
+        break;
+    }
+}
+
+static void lane_icon(uint32_t l, int32_t x, int32_t y, uint16_t c, uint16_t under)
+{
+    if (l == L_DRUMS)
+        icon_drum(x, y, c, under);
+    else
+        icon_wave(x, y, snd.syn[l - 1u][SP_WAVE1], c);
+}
+
+static uint32_t ruler_sig(void)
+{
+    uint32_t h = hsh(hsh(hsh(H0, ui.a0t), ui.avis16), set.cursor);
+    h = hsh(hsh(h, set.loop_a), set.loop_b);
+    return hsh(hsh(h, sq.playing ? (uint32_t)(ax(sq.pos) + 1000) : 0u), sq.playing);
+}
+
+static void flag(int32_t x, uint16_t c)          /* a loop end: a tick down to the span */
+{
+    cv_rect(x, 12, 2, 8, c);
+}
+
+static void marker(int32_t x, uint16_t c)        /* a head on the ruler: a small downward wedge centred on x, a stem */
+{
+    int32_t r;
+    for (r = 0; r < 5; r++)
+        cv_rect(x - 4 + r, 13 + r, 10 - 2 * r, 1, c);
+    cv_rect(x, 18, 2, 2, c);
+}
+
+static void draw_ruler(void)                     /* bar numbers, beats, the loop, the playhead or the cursor's mark */
+{
+    uint32_t first = arr_first(), end = ui.a0t + arr_viewt(), b, n = 1, t;
+    int32_t mx, bw = arr_bar_w(), x;
+    char s[8];
+    cv_begin(240, 20, C_NIGHT);
+    if (bw >= 40)                                /* zoomed in: the beats */
+        for (t = first * TPB; t < end; t += TPQ) {
+            x = ax(t);
+            if (x >= ARR_X && x <= 236)
+                cv_rect(x, 17, 2, 3, t % TPB ? C_GRID_BEAT : C_MUTED);
+        }
+    while (n * (uint32_t)bw < 24u)               /* the bar numbers, at least 24 px apart */
+        n *= 2u;
+    for (b = first / n * n; b * TPB < end && b < MAXBARS; b += n) {
+        x = arr_x(b);
+        fmt_int(s, (int32_t)(b + 1u));
+        if (x >= ARR_X && x + 4 + text_w(&AF_M, s) <= 240)
+            cv_text(x + 4, 0, &AF_M, s, b == set.cursor ? C_YELLOW : C_DIM);
+    }
+    if (loop_on()) {
+        int32_t a = arr_x(set.loop_a), e = arr_x(set.loop_b);
+        a = a < ARR_X ? ARR_X : a;
+        e = e > ARR_X + ARR_W ? ARR_X + ARR_W : e;
+        if (a < e)
+            cv_rect(a, 18, e - a, 2, C_TEAL);
+        x = arr_x(set.loop_a);
+        if (x >= ARR_X && x <= 229)
+            flag(x, C_TEAL);
+        x = arr_x(set.loop_b) - 2;
+        if (x >= ARR_X && x <= ARR_X + ARR_W)
+            flag(x > 229 ? 229 : x, C_CORAL);
+    }
+    if (sq.playing && sq.pos >= ui.a0t && sq.pos < end)   /* the playhead's head */
+        mx = ax(sq.pos);
+    else if (!sq.playing)
+        mx = arr_x(set.cursor);
+    else
+        mx = -100;
+    if (mx >= ARR_X - 4) {
+        if (mx > 232)
+            mx = 232;
+        marker(mx < ARR_X ? ARR_X : mx, sq.playing ? C_CORAL : C_YELLOW);
+    }
+    cv_blit(0, BODY_Y);
+}
+
+static uint32_t lanes_sig(uint32_t l0, uint32_t l1)
+{
+    uint32_t h = hsh(hsh(hsh(hsh(H0, ui.a0t), ui.avis16), set.cursor), set.lane), l;
+    h = hsh(hsh(h, model_gen), dsp_mute_mask);
+    for (l = l0; l < l1; l++)
+        h = hsh(hsh(h, set.mute[l]), l ? snd.syn[l - 1u][SP_WAVE1] : 0u);
+    return hsh(h, l0);
+}
+
+/* a placement's notes as light dots: base its first tick in the song, from .. to the part on the screen (in the
+ * placement) */
+static void draw_events(const clip_t *c, uint32_t lane, uint32_t base, uint32_t from_tick, uint32_t to_tick,
+                        int32_t y, int32_t xmax, uint16_t ink)
+{
+    uint32_t i, ticks = (uint32_t)c->bars * TPB, rep;
+    for (rep = from_tick / ticks * ticks; rep < to_tick; rep += ticks)
+        for (i = 0; i < c->n; i++) {
+            const ev_t *e = &c->ev[i];
+            uint32_t at = rep + e->tick;
+            int32_t x, yy;
+            if (!e->vel || at < from_tick || at >= to_tick)
+                continue;
+            x = ax(base + at) + 4;
+            if (x >= xmax - 3)
+                continue;
+            yy = lane == L_DRUMS ? y + 12 + (int32_t)e->key * 2 : y + 29 - (int32_t)(e->key % 16u);
+            cv_rect(x, yy, 3, 1, ink);
+        }
+}
+
+static void draw_lanes(uint32_t l0, uint32_t l1, uint32_t y0)
+{
+    uint32_t first = arr_first(), end = ui.a0t + arr_viewt(), l, b, i, t;
+    int32_t bw = arr_bar_w();
+    cv_begin(240, (l1 - l0) * LANE_H, C_NIGHT);
+    for (l = l0; l < l1; l++) {
+        int32_t y = (int32_t)(l - l0) * LANE_H, x0, x1, x;
+        int sel = l == set.lane, muted = set.mute[l] || (dsp_mute_mask >> l & 1u);
+        uint16_t col = muted ? ux_mix(C_NIGHT, LANE_COL[l], 30) : LANE_COL[l];
+        uint16_t road = sel ? ux_mix(C_BAND, LANE_COL[l], 8) : C_BAND;
+        char d[4];
+        /* the chip: the lane's icon and number */
+        if (sel)
+            pill(2, y + 4, 40, LANE_H - 8, LANE_COL[l], C_NIGHT);
+        else
+            pill(2, y + 4, 40, LANE_H - 8, C_CARD, C_NIGHT);
+        lane_icon(l, 6, y + 13, sel ? C_INK : muted ? C_DIM : LANE_COL[l], sel ? LANE_COL[l] : C_CARD);
+        if (l) {
+            d[0] = (char)('0' + l);
+            d[1] = 0;
+            cv_text(26, y + CAP_IN(M, LANE_H), &AF_M, d, sel ? C_INK : muted ? C_DIM : C_TEXT);
+        }
+        /* the band, thin lines at the bars (and the beats when zoomed in) */
+        pill(ARR_X - 2, y + 4, ARR_W + 2, LANE_H - 8, road, C_NIGHT);
+        if (bw >= 40)
+            for (t = first * TPB; t < end; t += TPQ) {
+                x = ax(t);
+                if (t % TPB && x >= ARR_X && x <= 236)
+                    cv_rect(x, y + 6, 1, LANE_H - 12, C_GRID_ROW);
+            }
+        for (b = bw < 7 ? first / 4u * 4u : first; b * TPB <= end; b += bw < 7 ? 4u : 1u) {
+            x = arr_x(b);
+            if (x < ARR_X || x > 236)
+                continue;
+            cv_rect(x, y + 6, 1, LANE_H - 12, b % 4u == 0u ? C_GRID_BEAT : C_GRID_SUB);
+        }
+        for (i = 0; i < NPLACE; i++) {           /* the clips: flat rounded blocks, a strip of colour on top */
+            const place_t *p = &arr.pl[l][i];
+            uint32_t a, e, s;
+            int32_t w;
+            if (!p->clip)
+                continue;
+            s = (uint32_t)p->start * TPB;
+            a = s < ui.a0t ? ui.a0t : s;
+            e = ((uint32_t)p->start + p->len) * TPB;
+            e = e > end ? end : e;
+            if (a >= e)
+                continue;
+            x0 = ax(a) + 1;
+            x1 = ax(e) - 1;
+            if (x1 > ARR_X + ARR_W - 1)
+                x1 = ARR_X + ARR_W - 1;
+            w = x1 - x0 > 2 ? x1 - x0 : 2;
+            pill(x0, y + 7, w, LANE_H - 14, ux_mix(road, col, 34), road);   /* the body */
+            if (w > 6)
+                cv_rect(x0 + 2, y + 8, w - 4, 3, col);   /* the colour strip */
+            else
+                cv_rect(x0, y + 8, w, 3, col);
+            draw_events(&clips[p->clip - 1u], l, s, a - s, e - s, y, x1, ux_mix(col, C_WHITE, 45));
+        }
+        if (sel) {                               /* the cursor: thin yellow corners on its bar */
+            int32_t cx = arr_x(set.cursor), w = bw, yt = y + 2, yb = y + LANE_H - 4;
+            if (cx < ARR_X)
+                cx = ARR_X;
+            if (w < 9)
+                w = 9;
+            if (cx + w > 240)
+                w = 240 - cx;
+            cv_rect(cx, yt, 7, 2, C_YELLOW);
+            cv_rect(cx, yt, 2, 7, C_YELLOW);
+            cv_rect(cx + w - 7, yt, 7, 2, C_YELLOW);
+            cv_rect(cx + w - 2, yt, 2, 7, C_YELLOW);
+            cv_rect(cx, yb, 7, 2, C_YELLOW);
+            cv_rect(cx, yb - 5, 2, 7, C_YELLOW);
+            cv_rect(cx + w - 7, yb, 7, 2, C_YELLOW);
+            cv_rect(cx + w - 2, yb - 5, 2, 7, C_YELLOW);
+        }
+    }
+    cv_blit(0, y0);
+}
+
+/* ---------------------------------------------------------------- clip --- */
+/* The Clip view is a horizontal timeline of the clip under the Arrangement's cursor. Its own cursor (SELECT) moves by
+ * the grid (ALGORITHM: 1/4 .. 1/64); the view is 1 beat .. 8 bars wide (PRESETS, in soft steps) and follows the cursor. With the
+ * transport stopped, the keys write at the cursor (step record): a note, a chord, a drum pad; when every key is up the
+ * cursor moves on by the entry length (KNOB 3, in grid steps), and past the clip's end the clip grows a bar (up to 8).
+ * The same note or drum again at the cursor removes it. While playing, the keys play (and record when REC is armed).
+ * Drums show four at a time (the page of the last pad played), the piano roll eight notes (the in-key rows lighter
+ * when a scale is on). */
+#define NGRID 5u
+static const uint8_t GRID_TICKS[NGRID] = {96, 48, 24, 12, 6};
+static const char *const GRID_NAME[NGRID] = {"1/4", "1/8", "1/16", "1/32", "1/64"};
+static const uint16_t SPANQ[NZC] = {96,  114, 136, 161, 192,  228,  272,  323,  384,  457, 543,
+                                    646, 768, 913, 1086, 1292, 1536, 1827, 2172, 2583, 3072};   /* 1 beat .. 8 bars */
+#define ROLL_ROWS 8u
+#define ROLL_H 22
+#define DRUM_H 44
+#define ANIM_MS 180u
+
+static uint32_t grid_t(void) { return GRID_TICKS[ui.cgrid % NGRID]; }
+static uint32_t span_goal(void) { return SPANQ[ui.cspan % NZC]; }   /* the level's width in ticks */
+static uint32_t span_t(void) { return ui.csp16 / 16u; }             /* the width shown now (it glides) */
+static uint32_t entry_len(void) { return (uint32_t)ui.clen * grid_t(); }
+static uint32_t clip_ticks(int c) { return c < 0 ? TPB : (uint32_t)clips[c].bars * TPB; }
+static uint32_t view0(void) { return ui.cv0; }
+static uint32_t step_from(uint32_t step)         /* the first multiple of step at or after the view's left edge */
+{
+    return (ui.cv0 + step - 1u) / step * step;
+}
+static void clip_follow(void)                    /* like arr_follow: a quarter of the view ahead of the cursor */
+{
+    int32_t sp = (int32_t)span_t(), g = (int32_t)grid_t(), m = sp / 4, v = ui.cv0, c = ui.ccur;
+    int32_t ct = (int32_t)clip_ticks(cur_clip());
+    if (m > sp - g)
+        m = sp - g > 0 ? sp - g : 0;
+    if (ui.czx >= 0)                             /* gliding: the cursor stays at its x */
+        v = c - (ui.czx - GRID_X) * (int32_t)ui.csp16 / (16 * CLIP_W);
+    if (c < v)
+        v = c - m;
+    if (c + g > v + sp)
+        v = c + g + m - sp;
+    v = clampi(v, 0, ct > sp ? ct - sp : 0);
+    if (c + g > v + sp)
+        v = c + g - sp;
+    ui.cv0 = (uint16_t)clampi(v, 0, c);
+}
+static int32_t clip_x(uint32_t t)                /* a tick of the clip on the screen (left of GRID_X: before the view) */
+{
+    return GRID_X + ((int32_t)t - (int32_t)ui.cv0) * 16 * CLIP_W / (int32_t)ui.csp16;
+}
+static void clip_zoom_start(void)                /* a zoom turn: hold the cursor where it is on the screen */
+{
+    if (ui.czx < 0)
+        ui.czx = (int16_t)clampi(clip_x(ui.ccur), GRID_X, GRID_X + CLIP_W - 1);
+    ui.zoom_t = fm1_ms ? fm1_ms : 1u;
+}
+static void clip_view_reset(void)                /* a fresh look: the level's width, the cursor a quarter in */
+{
+    ui.csp16 = (uint16_t)(span_goal() * 16u);
+    ui.czx = -1;
+    ui.cv0 = (uint16_t)clampi((int32_t)ui.ccur - (int32_t)span_t() / 4, 0, ui.ccur);
+    clip_follow();
+}
+
+static int32_t anim_grow(uint32_t tick, uint32_t key)   /* the pixels a just-written step grows by: 3, 2, 1, 0 */
+{
+    uint32_t dt = fm1_ms - ui.anim_t0;
+    if (!ui.anim_t0 || dt >= ANIM_MS || tick != ui.anim_tick || key != ui.anim_key)
+        return 0;
+    return 3 - (int32_t)(dt * 3u / ANIM_MS);
+}
+static uint32_t anim_phase(void)
+{
+    return ui.anim_t0 && fm1_ms - ui.anim_t0 < ANIM_MS ? (fm1_ms - ui.anim_t0) * 3u / ANIM_MS + 1u : 0u;
+}
+
+static void roll_follow(uint32_t note)           /* keep a note on the piano roll's rows */
+{
+    if (note < ui.roll_base)
+        ui.roll_base = (uint8_t)note;
+    if (note > ui.roll_base + ROLL_ROWS - 1u)
+        ui.roll_base = (uint8_t)(note - (ROLL_ROWS - 1u));
+}
+
+static int play_tick(void)                       /* the playhead in the shown clip (a tick in it), -1: not in it */
+{
+    int p = cur_pl(), c;
+    uint32_t bar;
+    const place_t *pl;
+    if (!sq.playing || p < 0)
+        return -1;
+    pl = &arr.pl[set.lane][p];
+    c = (int)pl->clip - 1;
+    bar = sq.pos / TPB;
+    if (c < 0 || bar < pl->start || bar >= (uint32_t)pl->start + pl->len)
+        return -1;
+    return (int)(((bar - pl->start) % clips[c].bars) * TPB + sq.pos % TPB);
+}
+
+static uint32_t clip_sig(uint32_t part)
+{
+    uint32_t h = hsh(hsh(hsh(hsh(H0, part), set.lane), set.cursor), ui.ccur);
+    h = hsh(hsh(hsh(hsh(h, model_gen), ui.cgrid), ui.cspan), ui.clen);
+    h = hsh(hsh(h, ui.cv0), ui.csp16);
+    h = hsh(hsh(hsh(h, ui.roll_base), (uint32_t)(cur_clip() + 1)), set.drum);
+    return hsh(hsh(hsh(hsh(h, anim_phase()), set.scale), set.root), set.lane ? fm1_in.notes : 0u);
+}
+
+static void pos_text(char *b, uint32_t t)        /* bar.beat.16th of a tick in the clip ("+": between 16ths) */
+{
+    char n[8];
+    fmt_int(b, (int32_t)(t / TPB + 1u));
+    cat(b, ".", 16);
+    fmt_int(n, (int32_t)(t % TPB / TPQ + 1u));
+    cat(b, n, 16);
+    cat(b, ".", 16);
+    fmt_int(n, (int32_t)(t % TPQ / T16 + 1u));
+    cat(b, n, 16);
+    if (t % T16)
+        cat(b, "+", 16);
+}
+
+static void draw_clip_info(void)
+{
+    char b[40], t[16];
+    int c = cur_clip();
+    cv_begin(240, 24, C_NIGHT);
+    if (c < 0)
+        str_cpy(b, "NEW  ", sizeof b);
+    else {
+        str_cpy(b, "CLIP ", sizeof b);
+        fmt_int(t, c + 1);
+        cat(b, t, sizeof b);
+        cat(b, "  ", sizeof b);
+    }
+    pos_text(t, ui.ccur);
+    cat(b, t, sizeof b);
+    cv_text(6, CAP_IN(M, 24), &AF_M, b, C_TEXT);
+    str_cpy(b, GRID_NAME[ui.cgrid % NGRID], sizeof b);
+    cat(b, " x", sizeof b);
+    fmt_int(t, ui.clen);
+    cat(b, t, sizeof b);
+    cv_text_r(234, CAP_IN(M, 24), &AF_M, b, C_TEAL, C_NIGHT);
+    cv_blit(0, BODY_Y);
+}
+
+static uint32_t cruler_sig(void)
+{
+    int pt = play_tick();
+    uint32_t v0 = view0(), x = pt >= (int)v0 && (uint32_t)pt < v0 + span_t() ? (uint32_t)clip_x((uint32_t)pt) : 0u;
+    return hsh(hsh(hsh(hsh(hsh(H0, x), v0), ui.csp16), (uint32_t)(cur_clip() + 1)), model_gen);
+}
+
+static void draw_cruler(void)                    /* beats and bars across the view, the clip's end, the playhead */
+{
+    uint32_t v0 = view0(), sp = span_t(), t, ct = clip_ticks(cur_clip()), step = T16;
+    int pt = play_tick();
+    cv_begin(240, 10, C_NIGHT);
+    while (step * CLIP_W / sp < 5u)
+        step *= 2u;
+    for (t = step_from(step); t < v0 + sp; t += step)
+        cv_rect(clip_x(t), t % TPB == 0u ? 0 : t % TPQ == 0u ? 4 : 6, 2, t % TPB == 0u ? 10 : t % TPQ == 0u ? 6 : 4,
+                t >= ct ? C_DIM : t % TPB == 0u ? C_TEXT : C_MUTED);
+    if (pt >= (int)v0 && (uint32_t)pt < v0 + sp)
+        cv_rect(clip_x((uint32_t)pt) - 1, 0, 4, 10, C_CORAL);
+    cv_blit(0, BODY_Y + 24u);
+}
+
+/* the Clip view's time: beats as bands that take turns (light, dark), the clip's end shaded, thin lines at the grid
+ * steps where they fit and a brighter one at each bar */
+static void draw_time_grid(int32_t h, uint32_t ct, int32_t y0, int32_t rows_h)
+{
+    uint32_t v0 = view0(), sp = span_t(), t, step = grid_t();
+    (void)rows_h;
+    for (t = v0 / TPQ * TPQ; t < v0 + sp; t += TPQ)   /* the beat bands */
+        if ((t / TPQ) & 1u) {
+            uint32_t a = t < v0 ? v0 : t, z = t + TPQ > v0 + sp ? v0 + sp : t + TPQ;
+            cv_rect(clip_x(a), y0, clip_x(z) - clip_x(a), h, C_BAND);
+        }
+    while (step * CLIP_W / sp < 6u)
+        step *= 2u;
+    for (t = step_from(step); t < v0 + sp; t += step)
+        if (t % TPB == 0u)
+            cv_rect(clip_x(t), y0, 2, h, C_GRID_BAR);
+        else if (t % TPQ == 0u)
+            cv_rect(clip_x(t), y0, 1, h, C_GRID_BEAT);
+        else
+            cv_rect(clip_x(t), y0, 1, h, C_GRID_ROW);
+    if (ct < v0 + sp) {
+        int32_t x = ct > v0 ? clip_x(ct) : GRID_X;
+        cv_rect(x, y0, GRID_X + CLIP_W - x, h, ux_mix(C_NIGHT, C_INK, 60));   /* past the clip's end: shaded */
+        cv_rect(x, y0, 1, h, C_GRID_BAR);
+    }
+}
+
+static void draw_cursor(int32_t h)               /* a yellow line, the grid step's width softly tinted */
+{
+    if (ui.ccur >= view0() && ui.ccur < view0() + span_t()) {
+        int32_t x = clip_x(ui.ccur), w = (int32_t)(grid_t() * CLIP_W / span_t());
+        if (w < 4)
+            w = 4;
+        if (x + w > GRID_X + CLIP_W)
+            w = GRID_X + CLIP_W - x;
+        cv_rect(x, 0, 2, h, C_YELLOW);
+        cv_rect(x + w - 1, 0, 1, h, ux_mix(C_NIGHT, C_YELLOW, 35));
+    }
+}
+
+/* a hit: a flat round dot, its colour by velocity, a soft ring when it is big enough */
+static void gem(int32_t cx, int32_t cy, int32_t d, uint16_t c, uint16_t under)
+{
+    int32_t r = d / 2 > 8 ? 8 : d / 2;          /* (cv_rrect rounds up to 8 px) */
+    if (d >= 10) {
+        cv_rrect(cx - d / 2 - 2, cy - d / 2 - 2, d + 4, d + 4, r + 2 > 8 ? 8 : r + 2, ux_mix(under, c, 30), under);
+        cv_rrect(cx - d / 2, cy - d / 2, d, d, r, c, ux_mix(under, c, 30));
+    } else
+        cv_rrect(cx - d / 2, cy - d / 2, d, d, r, c, under);
+}
+
+static void draw_drum_rows(uint32_t half, uint32_t y0)   /* two of the page's four drums: icons, a dot grid, gems */
+{
+    int c = cur_clip();
+    uint32_t r0 = set.drum / 4u * 4u + half * 2u, r, i, v0 = view0(), sp = span_t(), t, step = grid_t();
+    int32_t d = (int32_t)(grid_t() * CLIP_W / sp) - 4;
+    cv_begin(240, 2u * DRUM_H, C_NIGHT);
+    for (r = r0; r < r0 + 2u; r++)
+        if (r == set.drum)
+            cv_rect(0, (int32_t)(r - r0) * DRUM_H, 240, DRUM_H, C_CARD);
+    draw_time_grid(2 * DRUM_H, clip_ticks(c), 0, DRUM_H);
+    while (step * CLIP_W / sp < 6u)
+        step *= 2u;
+    for (r = r0; r < r0 + 2u; r++) {
+        int32_t ry = (int32_t)(r - r0) * DRUM_H, sel = r == set.drum;
+        cv_rect(0, ry + DRUM_H - 1, 240, 1, C_GRID_ROW);   /* the row's lower edge */
+        if (sel)                                 /* the selected drum: a bar of the lane's colour */
+            cv_rrect(2, ry + 8, 3, DRUM_H - 16, 1, LANE_COL[L_DRUMS], C_CARD);
+        cv_text(11, ry + CAP_IN(M, DRUM_H), &AF_M, DRUM_SHORT[r], sel ? C_TEXT_HI : C_MUTED);
+        for (t = step_from(step); t + step <= v0 + sp && t < clip_ticks(c); t += step)   /* the empty steps */
+            cv_rect(clip_x(t) + (int32_t)(step * CLIP_W / sp) / 2 - 1, ry + DRUM_H / 2 - 1, 2, 2,
+                    t % TPQ == 0u ? C_MUTED : C_DIM);
+    }
+    if (d < 6)
+        d = 6;
+    if (d > 16)
+        d = 16;
+    if (c >= 0)
+        for (i = 0; i < clips[c].n; i++) {
+            const ev_t *e = &clips[c].ev[i];
+            int32_t g, cx, cy;
+            if (!e->vel || e->key < r0 || e->key >= r0 + 2u || e->tick < v0 || e->tick + grid_t() > v0 + sp)
+                continue;
+            g = anim_grow(e->tick, e->key);
+            cx = clip_x(e->tick) + (int32_t)(grid_t() * CLIP_W / sp) / 2;
+            cy = (int32_t)(e->key - r0) * DRUM_H + DRUM_H / 2;
+            if (cx < GRID_X + d / 2 + 2)
+                cx = GRID_X + d / 2 + 2;
+            gem(cx, cy, d + 2 * g > 16 ? 16 : d + 2 * g, ux_mix(C_NIGHT, LANE_COL[L_DRUMS], 45 + e->vel * 55 / 127),
+                e->key == set.drum ? C_CARD : C_NIGHT);
+        }
+    draw_cursor(2 * DRUM_H);
+    cv_blit(0, y0);
+}
+
+static int key_held_for(uint32_t note)           /* a key down that plays this note (the keyboard lights it) */
+{
+    uint32_t k, keys = fm1_in.notes;
+    for (k = 0; k < NKEYS; k++)
+        if ((keys >> k & 1u) && key_map[k] == note)
+            return 1;
+    return 0;
+}
+
+static void draw_roll_rows(uint32_t r0, uint32_t y0)   /* four of the roll's eight rows, high notes on top */
+{
+    int c = cur_clip();
+    uint32_t r, i, v0 = view0(), sp = span_t();
+    cv_begin(240, 4u * ROLL_H, C_NIGHT);
+    for (r = r0; r < r0 + 4u; r++) {             /* in-key rows lighter: the scale's, or the white keys */
+        uint32_t note = (uint32_t)ui.roll_base + ROLL_ROWS - 1u - r;
+        int lit = set.scale != SC_CHROM ? in_scale(note) : !((1u << (note % 12u)) & 0x54Au);
+        if (lit)
+            cv_rect(GRID_X, (int32_t)(r - r0) * ROLL_H, CLIP_W, ROLL_H, C_BAND);
+    }
+    draw_time_grid(4 * ROLL_H, clip_ticks(c), 0, ROLL_H);
+    for (r = r0; r < r0 + 4u; r++) {             /* the keyboard down the left */
+        uint32_t note = (uint32_t)ui.roll_base + ROLL_ROWS - 1u - r;
+        int32_t ry = (int32_t)(r - r0) * ROLL_H, black = (int32_t)((1u << (note % 12u)) & 0x54Au) != 0;
+        int held = key_held_for(note), root = set.scale != SC_CHROM && note % 12u == set.root;
+        uint16_t wk = held ? LANE_COL[set.lane] : root ? C_TEAL_LT : RGB(214, 218, 226);
+        cv_rect(0, ry, 38, ROLL_H, wk);          /* the white key's part of the row */
+        if (!black && (note % 12u == 0u || note % 12u == 5u))
+            cv_rect(0, ry + ROLL_H - 1, 38, 1, C_MUTED);   /* B|C and E|F: two white keys meet */
+        if (black) {
+            cv_rect(0, ry, 26, ROLL_H, held ? LANE_COL[set.lane] : root ? C_TEAL_DK : C_CARD);
+        }
+        if (note % 12u == 0u) {                  /* C: its name on the key */
+            char nb[6];
+            note_name(nb, note);
+            cv_text_r(36, ry + CAP_IN(S, ROLL_H), &AF_S, nb, C_INK, wk);
+        }
+        cv_rect(38, ry, 2, ROLL_H, C_NIGHT);
+        cv_rect(GRID_X, ry + ROLL_H - 1, CLIP_W, 1, note % 12u == 0u ? C_GRID_BEAT : C_GRID_ROW);
+    }
+    if (c >= 0)
+        for (i = 0; i < clips[c].n; i++) {       /* the notes: flat capsules, brighter when louder */
+            const ev_t *e = &clips[c].ev[i];
+            int32_t row = (int32_t)ui.roll_base + (int32_t)ROLL_ROWS - 1 - (int32_t)e->key, x0, x1, g, yy, h;
+            uint32_t a, z;
+            uint16_t col, edge;
+            if (!e->vel || row < (int32_t)r0 || row >= (int32_t)r0 + 4)
+                continue;
+            a = e->tick;
+            z = (uint32_t)e->tick + e->len;
+            if (z <= v0 || a >= v0 + sp)
+                continue;
+            g = anim_grow(e->tick, e->key);
+            x0 = clip_x(a < v0 ? v0 : a) + 1;
+            x1 = z > v0 + sp ? GRID_X + CLIP_W : clip_x(z);
+            if (x1 - x0 < 7)
+                x1 = x0 + 7;
+            if (x1 > GRID_X + CLIP_W)
+                x1 = GRID_X + CLIP_W;
+            col = ux_mix(C_NIGHT, LANE_COL[set.lane], 50 + e->vel * 50 / 127);
+            edge = ux_mix(col, C_INK, 55);
+            yy = (row - (int32_t)r0) * ROLL_H + 3 - g;
+            h = ROLL_H - 6 + 2 * g;
+            pill(x0 - g, yy, x1 - x0 + 2 * g, h, edge, C_NIGHT);   /* a 1 px dark edge keeps neighbours apart */
+            pill(x0 - g + 1, yy + 1, x1 - x0 + 2 * g - 2, h - 2, col, edge);
+        }
+    draw_cursor(4 * ROLL_H);
+    cv_blit(0, y0);
+}
+
+/* ---------------------------------------------------------- note cards --- */
+/* A synth clip's default display: five big cards, one per grid step, the cursor's in the middle (wider); while
+ * playing, the playhead's. Each card: its position (on a beat), the notes that start in it as pills (louder:
+ * brighter; the middle card's first note large), a velocity bar, and a ribbon at the bottom for as long as a note
+ * sounds (it runs on into the next card when the note does). A step a note only holds through shows that note as a
+ * ghost. Below: a map of the whole clip, its notes by pitch, the cards' window, the cursor and the playhead.
+ * PRESETS zooms out of the cards into the piano roll (and back in). */
+#define NCARD 5
+#define CARD_Y 4
+#define CARD_H 112
+#define MAP_Y (BODY_Y + 148u)
+static const int16_t CARD_X[NCARD] = {2, 45, 88, 155, 198};
+static const int16_t CARD_W[NCARD] = {40, 40, 64, 40, 40};
+
+static int cards_on(void) { return set.lane != L_DRUMS && !ui.roll; }
+static uint32_t card_mid(void)                   /* the middle card's step: the playhead's, else the cursor's */
+{
+    int pt = play_tick();
+    uint32_t g = grid_t();
+    return pt >= 0 ? (uint32_t)pt / g * g : ui.ccur;
+}
+
+/* a rest: an empty slot (a quiet surface with a hairline edge) and a short dash in the middle */
+static void card_back(int32_t x, int32_t y, int32_t w, int32_t h)
+{
+    cv_rrect(x, y, w, h, 6, C_BORDER, C_NIGHT);
+    cv_rrect(x + 1, y + 1, w - 2, h - 2, 5, C_BAND, C_BORDER);
+    if (w >= 14)
+        cv_rect(x + w / 2 - 4, y + h / 2 - 1, 8, 2, C_DIM);
+}
+
+static void draw_cards(void)
+{
+    int c = cur_clip(), pt = play_tick();
+    uint32_t g = grid_t(), mid = card_mid(), ct = clip_ticks(c), i, k;
+    uint16_t lc = LANE_COL[set.lane], sc = suit_col(set.lane);
+    cv_begin(240, 124, C_NIGHT);
+    for (i = 0; i < NCARD; i++) {
+        int32_t st = (int32_t)mid + ((int32_t)i - 2) * (int32_t)g, x = CARD_X[i], w = CARD_W[i], y, j, cy, flip = 0;
+        uint32_t t, nn = 0, ntail = 0, vmax = 0, shown;
+        uint8_t keys[4], vels[4], tailkey = 0;
+        uint16_t tks[4], face;
+        int cont = 0, cursor, here;
+        char b[12];
+        if (st < 0)                              /* before the clip's start: nothing */
+            continue;
+        t = (uint32_t)st;
+        if (t >= ct) {                           /* past its end: an empty place on the table */
+            card(x, CARD_Y + 10, w, CARD_H - 10, C_NIGHT, C_BORDER, C_NIGHT, 1);
+            continue;
+        }
+        if (c >= 0)
+            for (k = 0; k < clips[c].n; k++) {
+                const ev_t *e = &clips[c].ev[k];
+                uint32_t z = (uint32_t)e->tick + e->len;
+                if (!e->vel)
+                    continue;
+                if (e->tick >= t && e->tick < t + g) {   /* starts here: kept high to low */
+                    if (nn < 4u) {
+                        for (j = (int32_t)nn; j > 0 && keys[j - 1] < e->key; j--) {
+                            keys[j] = keys[j - 1];
+                            vels[j] = vels[j - 1];
+                            tks[j] = tks[j - 1];
+                        }
+                        keys[j] = e->key;
+                        vels[j] = e->vel;
+                        tks[j] = e->tick;
+                    }
+                    nn++;
+                    if (e->vel > vmax)
+                        vmax = e->vel;
+                    if (z > t + g)
+                        cont = 1;
+                } else if (e->tick < t && z > t) {   /* held through from before */
+                    if (!ntail++)
+                        tailkey = e->key;
+                    if (z > t + g)
+                        cont = 1;
+                }
+            }
+        for (k = 0; k < nn && k < 4u; k++)       /* just written: the card flips over (3, 2, 1, 0) */
+            if (anim_grow(tks[k], keys[k]) > flip)
+                flip = anim_grow(tks[k], keys[k]);
+        cursor = ui.ccur >= t && ui.ccur < t + g;
+        here = pt >= 0 && (uint32_t)pt >= t && (uint32_t)pt < t + g;
+        if (t % TPQ == 0u) {                     /* above the card, on a beat: bar.beat (a bar's first brighter) */
+            char n[6];
+            fmt_int(b, (int32_t)(t / TPB + 1u));
+            cat(b, ".", sizeof b);
+            fmt_int(n, (int32_t)(t % TPB / TPQ + 1u));
+            cat(b, n, sizeof b);
+            cv_text_in(x, CAP_IN(S, 12) - 1, w, &AF_S, b, t % TPB == 0u ? C_TEAL_LT : C_MUTED, C_NIGHT);
+        }
+        y = CARD_Y + (cursor ? 6 : 10);          /* the cursor's card is lifted off the table */
+        cy = CARD_H - 10;
+        if (flip) {                              /* the flip: narrower, the back first */
+            int32_t fw = w * (4 - flip) / 4;
+            if (flip == 3)
+                card_back(x + (w - fw) / 2, y, fw, cy);
+            else
+                cv_rrect(x + (w - fw) / 2, y, fw, cy, 5, C_PAPER, C_NIGHT);
+            continue;
+        }
+        if (!nn && !ntail) {                     /* a rest: face down */
+            card_back(x, y, w, cy);
+            if (cursor || here)
+                cv_rect(x + 4, y + cy + 3, w - 8, 3, cursor ? C_YELLOW : C_CORAL);
+            continue;
+        }
+        face = nn ? C_PAPER : ux_mix(C_NIGHT, C_PAPER, 55);   /* a note only held through: a faded card */
+        {
+            uint16_t edge = cursor ? C_YELLOW : here ? C_CORAL : ux_mix(face, C_WHITE, 8);
+            cv_rrect(x, y, w, cy, 6, edge, C_NIGHT);
+            cv_rrect(x + 2, y + 2, w - 4, cy - 4, 5, face, edge);
+        }
+        note_name(b, nn ? keys[0] : tailkey);    /* the index: the top note and the lane's suit */
+        suit(set.lane, x + 5, y + 9, 1, nn ? sc : ux_mix(face, sc, 50));
+        cv_text(x + 13, y + 7, &AF_S, b, nn ? sc : ux_mix(face, sc, 50));
+        if (nn) {
+            int32_t ny = y + 31;
+            shown = i == 2u ? 2u : 3u;           /* the middle card: one large, one more */
+            shown = nn < shown ? nn : shown;
+            for (k = 0; k < shown; k++) {        /* the notes, louder ones brighter */
+                uint16_t col = ux_mix(face, C_TEXT_HI, 40 + vels[k] * 60 / 127);
+                note_name(b, keys[k]);
+                if (i == 2u && k == 0u && fits_large(b, w - 8)) {
+                    cv_text_in(x + 2, ny, w - 4, &AF_L, b, col, face);
+                    ny += 30;
+                } else if (text_w(&AF_M, b) <= w - 8) {
+                    cv_text_in(x + 2, ny, w - 4, &AF_M, b, col, face);
+                    ny += 18;
+                } else {
+                    cv_text_in(x + 2, ny, w - 4, &AF_S, b, col, face);
+                    ny += 15;
+                }
+            }
+            if (nn > shown) {
+                b[0] = '+';
+                fmt_int(b + 1, (int32_t)(nn - shown));
+                cv_text_r(x + w - 6, y + 7, &AF_S, b, C_MUTED, face);   /* more: how many, top right */
+            }
+            cv_rrect(x + 6, y + cy - 16, w - 12, 3, 1, ux_mix(face, C_WHITE, 10), face);   /* the velocity */
+            cv_rect(x + 6, y + cy - 16, (w - 12) * (int32_t)vmax / 127, 3, C_TEXT);
+        }
+        {                                        /* the length: a lane-coloured ribbon, on while it sounds */
+            int32_t a = nn ? x + 6 : x, z = cont ? x + w + 3 : x + w - 6;
+            if (z > 238)
+                z = 238;
+            if (z - a >= 5)
+                cv_rrect(a, y + cy - 9, z - a, 4, 2, lc, face);
+            else
+                cv_rect(a, y + cy - 9, z - a, 4, lc);
+        }
+    }
+    cv_blit(0, BODY_Y + 24u);
+}
+
+static uint32_t map_sig(void)
+{
+    int pt = play_tick();
+    uint32_t ct = clip_ticks(cur_clip());
+    return hsh(hsh(clip_sig(2), card_mid()), pt < 0 ? 0u : (uint32_t)pt * 224u / ct + 1u);
+}
+
+static void draw_minimap(void)                   /* the whole clip: its notes by pitch, the window, the cursor */
+{
+    int c = cur_clip(), pt = play_tick();
+    uint32_t ct = clip_ticks(c), g = grid_t(), mid = card_mid(), k, bars = ct / TPB;
+    int32_t lo = 127, hi = 0, range, wa, wz, xa, xz;
+    const int32_t X0 = 8, W = 224, Y0 = 7, H = 30;
+    uint16_t lc = LANE_COL[set.lane];
+    cv_begin(240, 62, C_NIGHT);
+    pill(2, 0, 236, 60, C_CARD, C_NIGHT);
+    wa = (int32_t)mid - 2 * (int32_t)g;          /* the cards' window */
+    wz = (int32_t)mid + 3 * (int32_t)g;
+    wa = wa < 0 ? 0 : wa;
+    wz = wz > (int32_t)ct ? (int32_t)ct : wz;
+    xa = X0 + wa * W / (int32_t)ct;
+    xz = X0 + wz * W / (int32_t)ct;
+    cv_rect(xa, Y0 - 3, xz - xa < 3 ? 3 : xz - xa, H + 6, C_CARD_HI);
+    for (k = 0; k <= bars; k++) {                /* the bars, numbered */
+        int32_t x = X0 + (int32_t)(k * TPB) * W / (int32_t)ct;
+        char b[6];
+        cv_rect(x, Y0, 1, H, k == 0u || k == bars ? C_GRID_BEAT : C_GRID_ROW);
+        if (k < bars) {
+            fmt_int(b, (int32_t)k + 1);
+            cv_text(x + 3, 41 + CAP_IN(S, 14), &AF_S, b, C_MUTED);
+        }
+    }
+    if (c >= 0) {
+        for (k = 0; k < clips[c].n; k++)
+            if (clips[c].ev[k].vel) {
+                lo = clips[c].ev[k].key < lo ? clips[c].ev[k].key : lo;
+                hi = clips[c].ev[k].key > hi ? clips[c].ev[k].key : hi;
+            }
+        range = hi - lo;
+        if (range < 12) {                        /* a narrow tune sits in the middle */
+            lo = (lo + hi) / 2 - 6;
+            range = 12;
+        }
+        for (k = 0; k < clips[c].n; k++) {
+            const ev_t *e = &clips[c].ev[k];
+            int32_t x, w, y;
+            if (!e->vel)
+                continue;
+            x = X0 + (int32_t)e->tick * W / (int32_t)ct;
+            w = (int32_t)e->len * W / (int32_t)ct;
+            w = w < 2 ? 2 : w;
+            if (x + w > X0 + W)
+                w = X0 + W - x;
+            y = Y0 + H - 3 - ((int32_t)e->key - lo) * (H - 3) / range;
+            cv_rect(x, y, w, 3, ux_mix(C_NIGHT, lc, 50 + e->vel * 50 / 127));
+        }
+    }
+    cv_rect(X0 + (int32_t)ui.ccur * W / (int32_t)ct, Y0 - 4, 2, H + 8, C_YELLOW);
+    if (pt >= 0)
+        cv_rect(X0 + pt * W / (int32_t)ct, Y0 - 4, 2, H + 8, C_CORAL);
+    cv_blit(0, MAP_Y);
+}
+
+/* ------------------------------------------------- sound, FX and scale --- */
+/* the three views of four-parameter pages share their drawing and their knobs */
+static int spage_ok(uint32_t pg)                 /* a synth page this lane's engine shows */
+{
+    uint32_t e = set.lane == L_DRUMS ? EN_ANALOG : snd.syn[set.lane - 1u][SP_ENGINE] % NENG;
+    if (pg == PG_OSC)
+        return e == EN_ANALOG;
+    if (pg == PG_ENGINE2)
+        return ENG_PAR[e][3].name[0] != 0;
+    return pg < NSPAGE;
+}
+static void spage_move(int32_t d)                /* SELECT: on by d pages, over the hidden ones */
+{
+    int32_t pg = ui.spage % NSPAGE;
+    while (d) {
+        int32_t q = pg + (d > 0 ? 1 : -1);
+        while (q >= 0 && q < (int32_t)NSPAGE && !spage_ok((uint32_t)q))
+            q += d > 0 ? 1 : -1;
+        if (q < 0 || q >= (int32_t)NSPAGE)
+            break;
+        pg = q;
+        d += d > 0 ? -1 : 1;
+    }
+    if (!spage_ok((uint32_t)pg))                 /* (the engine changed under it) */
+        pg = PG_ENGINE;
+    ui.spage = (uint8_t)pg;
+}
+static uint32_t spage_count(uint32_t upto)       /* shown pages before upto */
+{
+    uint32_t pg, n = 0;
+    for (pg = 0; pg < upto && pg < NSPAGE; pg++)
+        n += (uint32_t)spage_ok(pg);
+    return n;
+}
+
+static uint32_t npages(void)
+{
+    if (ui.view == V_FX || ui.view == V_ARP)
+        return 2u;
+    if (ui.view == V_SCL)
+        return 1u;
+    return set.lane == L_DRUMS ? NDPAGE : spage_count(NSPAGE);
+}
+static uint32_t page_now(void)
+{
+    if (ui.view == V_FX)
+        return ui.fpage % 2u;
+    if (ui.view == V_ARP)
+        return ui.apage % 2u;
+    if (ui.view == V_SCL)
+        return 0;
+    return set.lane == L_DRUMS ? ui.dpage % NDPAGE : ui.spage % NSPAGE;
+}
+
+static uint8_t *param_ptr(uint32_t i, const pdef_t **d)   /* the page's i-th parameter, 0: none */
+{
+    uint32_t p = page_now() * 4u + i;
+    if (ui.view == V_FX) {
+        *d = &FXPAR[p];
+        return p < 4u ? &set.dly[p] : &set.lfx[set.lane][p - 4u];
+    }
+    if (ui.view == V_ARP) {                      /* a synth lane's arp */
+        if (p >= NARP || set.lane == L_DRUMS)
+            return 0;
+        *d = &ARPPAR[p];
+        return &set.arp[set.lane][p];
+    }
+    if (ui.view == V_SCL) {
+        if (i >= 3u)
+            return 0;
+        *d = &SCLPAR[i];
+        return i == 0u ? &set.root : i == 1u ? &set.scale : &set.smode;
+    }
+    if (set.lane == L_DRUMS) {
+        if (p >= NDP)
+            return 0;
+        *d = &DPAR[p];
+        return &snd.drum[set.drum][p];
+    }
+    p = SPAGE_P[page_now()][i];
+    if (p >= NSP)
+        return 0;
+    *d = &SPAR[p];
+    if (p >= SP_E1 && p < SP_E1 + NEP) {         /* an engine's own: its name, range and kind */
+        *d = &ENG_PAR[snd.syn[set.lane - 1u][SP_ENGINE] % NENG][p - SP_E1];
+        if (!(*d)->name[0])
+            return 0;
+    }
+    return &snd.syn[set.lane - 1u][p];
+}
+
+static const char *page_title(void)
+{
+    if (ui.view == V_FX)
+        return page_now() ? "LANE FX" : "DELAY";
+    if (ui.view == V_SCL)
+        return "SCALE LOCK";
+    if (ui.view == V_ARP)
+        return page_now() ? "ARP FEEL" : "ARPEGGIATOR";
+    return set.lane == L_DRUMS ? DPAGE_NAME[page_now()] : SPAGE_NAME[page_now()];
+}
+
+static const char *page_note(void)               /* the info row's right side */
+{
+    if (ui.view == V_FX)
+        return page_now() ? LANE_NAME[set.lane] : "ALL LANES";
+    if (ui.view == V_ARP)
+        return LANE_NAME[set.lane];
+    if (ui.view == V_SCL)
+        return set.scale == SC_CHROM ? "ALL NOTES" : set.smode == SM_FOLD ? "ALL KEYS IN KEY" : "SNAP TO KEY";
+    if (set.lane == L_DRUMS)
+        return DRUM_NAME[set.drum];
+    {                                            /* the preset's name, or the engine's once it has another */
+        uint32_t pr = snd.preset[set.lane] % NSPRESET, e = snd.syn[set.lane - 1u][SP_ENGINE] % NENG;
+        return SPRESET_ENG[pr] == e ? SPRESET_NAME[pr] : ENG_NAME[e];
+    }
+}
+
+static uint32_t sound_sig(uint32_t part)
+{
+    uint32_t h = hsh(hsh(hsh(hsh(hsh(H0, part), set.lane), page_now()), set.drum), ui.view), i;
+    const pdef_t *d;
+    for (i = 0; i < 4u; i++) {
+        uint8_t *v = param_ptr(i, &d);
+        h = hsh(h, v ? *v : 0x100u);
+    }
+    if (ui.view == V_ARP && set.lane != L_DRUMS) /* the held notes (the preview shows them) */
+        h = hsh(hsh(h, arp[set.lane - 1u].n), arp[set.lane - 1u].note[0] | arp[set.lane - 1u].note[1] << 8);
+    return hsh(h, snd.preset[set.lane]);
+}
+
+static void draw_sound_info(void)
+{
+    char b[16];
+    cv_begin(240, 28, C_NIGHT);
+    cv_text(6, CAP_IN(M, 28), &AF_M, page_title(), C_TEXT_HI);
+    if (npages() > 1u) {
+        fmt_int(b, (int32_t)(set.lane != L_DRUMS && ui.view == V_SOUND ? spage_count(page_now()) : page_now()) + 1);
+        cat(b, "/", sizeof b);
+        fmt_int(b + str_len(b), (int32_t)npages());
+        cv_text(104, CAP_IN(M, 28), &AF_M, b, C_DIM);
+    }
+    cv_text_r(234, CAP_IN(M, 28), &AF_M, page_note(), C_TEAL, C_NIGHT);
+    cv_blit(0, BODY_Y);
+}
+
+static void draw_keyboard(int32_t x, int32_t y)  /* one octave: the scale's notes teal, its root yellow */
+{
+    static const uint8_t WHITE_N[7] = {0, 2, 4, 5, 7, 9, 11}, BLACK_N[5] = {1, 3, 6, 8, 10}, BLACK_X[5] = {1, 2, 4, 5, 6};
+    uint32_t i;
+    for (i = 0; i < 7u; i++) {
+        uint32_t n = WHITE_N[i];
+        uint16_t c = n == set.root ? C_YELLOW : in_scale(n) ? C_TEAL : C_TEXT;
+        pill(x + (int32_t)i * 15, y, 13, 54, c, C_CARD);
+    }
+    for (i = 0; i < 5u; i++) {
+        uint32_t n = BLACK_N[i];
+        uint16_t c = n == set.root ? C_YELLOW : in_scale(n) ? C_TEAL_DK : C_NIGHT;
+        cv_rect(x + (int32_t)BLACK_X[i] * 15 - 5, y, 9, 33, C_CARD);
+        pill(x + (int32_t)BLACK_X[i] * 15 - 4, y, 7, 31, c, C_CARD);
+    }
+}
+
+/* the ARP view's second page: the first eight steps of its pattern (on the notes held, else C E G), the notes held */
+static void draw_arp_preview(int32_t x)
+{
+    const uint8_t *a = set.arp[set.lane];
+    uint32_t n = 3u, oct = (uint32_t)(a[ARP_OCT] & 3u) + 1u, total, k, r = 0x2545u;
+    uint8_t notes[NARPN];
+    int32_t lo = 127, hi = 0, s;
+    if (set.lane != L_DRUMS && arp[set.lane - 1u].n) {
+        n = arp[set.lane - 1u].n;
+        for (k = 0; k < n; k++)
+            notes[k] = arp[set.lane - 1u].note[k];
+    } else {
+        notes[0] = 60;
+        notes[1] = 64;
+        notes[2] = 67;
+    }
+    if (a[ARP_MODE] != ARP_PLAYED)               /* by pitch, as the arp orders them */
+        for (k = 1; k < n; k++) {
+            uint8_t v = notes[k];
+            uint32_t j = k;
+            for (; j > 0u && notes[j - 1u] > v; j--)
+                notes[j] = notes[j - 1u];
+            notes[j] = v;
+        }
+    total = n * oct;
+    for (k = 0; k < n; k++) {
+        lo = notes[k] < lo ? notes[k] : lo;
+        hi = notes[k] + 12 * (int32_t)(oct - 1u) > hi ? notes[k] + 12 * (int32_t)(oct - 1u) : hi;
+    }
+    cv_text(x + 9, 7, &AF_M, "PATTERN", C_MUTED);
+    for (s = 0; s < 8; s++) {
+        uint32_t idx, nt;
+        int32_t h;
+        switch (a[ARP_MODE]) {
+        case ARP_DOWN: idx = total - 1u - (uint32_t)s % total; break;
+        case ARP_UPDN: {
+            uint32_t per = total > 1u ? 2u * total - 2u : 1u, q = (uint32_t)s % per;
+            idx = q < total ? q : per - q;
+            break;
+        }
+        case ARP_RAND:
+            r = r * 1103515245u + 12345u;
+            idx = (r >> 16) % total;
+            break;
+        default: idx = (uint32_t)s % total; break;
+        }
+        nt = notes[idx % n] + 12u * (idx / n);
+        h = 8 + (hi > lo ? ((int32_t)nt - lo) * 40 / (hi - lo) : 20);
+        pill(x + 9 + s * 13, 76 - h, 10, h, a[ARP_ON] ? LANE_COL[set.lane] : C_DIM, C_CARD);
+    }
+}
+static void draw_arp_held(int32_t x)
+{
+    char b[24], nb[6];
+    uint32_t k, n = set.lane != L_DRUMS ? arp[set.lane - 1u].n : 0u;
+    cv_text(x + 9, 7, &AF_M, "HELD", C_MUTED);
+    if (!n) {
+        cv_text(x + 9, 36, &AF_M, set.lane == L_DRUMS ? "SYNTHS ONLY" : "PLAY A CHORD", C_DIM);
+        return;
+    }
+    b[0] = 0;
+    for (k = 0; k < n && k < 3u; k++) {
+        note_name(nb, arp[set.lane - 1u].note[k]);
+        if (k)
+            cat(b, " ", sizeof b);
+        cat(b, nb, sizeof b);
+    }
+    cv_text_fit(x + 9, 32, &AF_M, b, C_TEXT_HI, C_CARD, 100);
+    if (n > 3u) {
+        b[0] = '+';
+        fmt_int(b + 1, (int32_t)(n - 3u));
+        cv_text(x + 9, 54, &AF_M, b, C_MUTED);
+    }
+}
+
+static void draw_sound_cells(uint32_t i0, uint32_t y0)
+{
+    uint32_t i;
+    cv_begin(240, 90, C_NIGHT);
+    for (i = i0; i < i0 + 2u; i++) {
+        int32_t x = (int32_t)(i - i0) * 119 + 2;
+        const pdef_t *d;
+        uint8_t *v = param_ptr(i, &d);
+        char b[16];
+        pill(x, 2, 117, 86, C_CARD, C_NIGHT);
+        if (!v) {
+            if (ui.view == V_SCL)
+                draw_keyboard(x + 6, 18);
+            else if (ui.view == V_ARP && i == 2u)
+                draw_arp_preview(x);
+            else if (ui.view == V_ARP && i == 3u)
+                draw_arp_held(x);
+            continue;
+        }
+        cv_text(x + 9, 7, &AF_M, d->name, C_MUTED);
+        param_text(b, d, *v);
+        if (fits_large(b, 103))
+            cv_text_in(x, 28, 117, &AF_L, b, C_TEXT_HI, C_CARD);
+        else
+            cv_text_in(x, 34, 117, &AF_M, b, C_TEXT_HI, C_CARD);
+        /* a slider: from the left, or from the middle for a bipolar value */
+        slider(x + 12, 72, 93, *v, d->max, d->kind == K_BIP, C_TEAL, C_CARD);
+    }
+    cv_blit(0, y0);
+}
+
+/* ---------------------------------------------------------------- mixer --- */
+static uint32_t mix_sig(uint32_t part)
+{
+    uint32_t h = hsh(hsh(H0, part), ui.msel), l;
+    for (l = 0; l < NLANES; l++)
+        h = hsh(hsh(hsh(hsh(h, set.lvl[l]), set.pan[l]), set.mute[l]), set.solo[l]);
+    for (l = 0; l < NDRUM; l++)
+        h = hsh(hsh(h, snd.drum[l][DP_LEVEL]), snd.drum[l][DP_PAN]);
+    return h;
+}
+
+static void pan_text(char *b, uint32_t pan)
+{
+    int32_t v = (int32_t)pan - 64;
+    if (!v) {
+        str_cpy(b, "C", 4);
+        return;
+    }
+    str_cpy(b, v < 0 ? "L" : "R", 4);
+    fmt_int(b + 1, v < 0 ? -v : v);
+}
+
+/* a level: a 6 px rounded track as tall as n of the old 7 px steps, filled from the bottom in col */
+static void meter(int32_t x, int32_t y, uint32_t n, int32_t bw, uint32_t v, uint16_t col, uint16_t under)
+{
+    int32_t h = (int32_t)n * 7 - 2, f = (int32_t)(v > 127u ? 127u : v) * h / 127, cx = x + bw / 2 - 3;
+    cv_rrect(cx, y, 6, h, 3, C_CARD_HI, under);
+    if (f >= 6)
+        cv_rrect(cx, y + h - f, 6, f, 3, col, C_CARD_HI);
+    else if (f > 0)
+        cv_rect(cx, y + h - f, 6, f, col);
+}
+
+static void draw_mix_lanes(void)
+{
+    uint32_t l;
+    char b[8];
+    cv_begin(240, 124, C_NIGHT);
+    for (l = 0; l < NLANES; l++) {
+        int32_t x = 2 + (int32_t)l * 47;
+        int sel = ui.msel == l;
+        uint16_t f = sel ? C_CARD_HI : C_CARD;
+        card(x, 2, 45, 120, f, sel ? C_YELLOW : f, C_NIGHT, sel ? 2 : 1);
+        pill(x + 6, 7, 33, 4, LANE_COL[l], f);
+        cv_text_in(x, 13, 45, &AF_M, LANE_SHORT[l], C_TEXT, f);
+        meter(x + 15, 34, 7, 15, set.lvl[l], LANE_COL[l], f);
+        pan_text(b, set.pan[l]);
+        cv_text_in(x, 84, 45, &AF_M, b, C_MUTED, f);
+        pill(x + 4, 102, 18, 16, set.mute[l] ? C_CORAL : C_CARD_HI, f);
+        cv_text_in(x + 4, 102 + CAP_IN(M, 16), 18, &AF_M, "M", set.mute[l] ? C_WHITE : C_MUTED,
+                   set.mute[l] ? C_CORAL : C_CARD_HI);
+        pill(x + 23, 102, 18, 16, set.solo[l] ? C_YELLOW : C_CARD_HI, f);
+        cv_text_in(x + 23, 102 + CAP_IN(M, 16), 18, &AF_M, "S", set.solo[l] ? C_INK : C_MUTED,
+                   set.solo[l] ? C_YELLOW : C_CARD_HI);
+    }
+    cv_blit(0, BODY_Y);
+}
+
+static void draw_mix_drums(void)
+{
+    uint32_t d;
+    cv_begin(240, 84, C_NIGHT);
+    for (d = 0; d < NDRUM; d++) {
+        int32_t x = 2 + (int32_t)d * 29;
+        int sel = ui.msel == NLANES + d;
+        uint16_t f = sel ? C_CARD_HI : C_CARD;
+        card(x, 2, 28, 80, f, sel ? C_YELLOW : f, C_NIGHT, sel ? 2 : 1);
+        cv_text_in(x, 5, 28, &AF_M, DRUM_SHORT[d], C_TEXT, f);
+        meter(x + 8, 28, 7, 12, snd.drum[d][DP_LEVEL], LANE_COL[L_DRUMS], f);
+    }
+    cv_blit(0, BODY_Y + 126u);
+}
+
+/* --------------------------------------------------------------- global --- */
+static const char *const GROW_NAME[NGROWS] = {"TEMPO", "SWING", "QUANTIZE", "METRONOME",
+                                              "COUNT-IN", "MIDI CLOCK", "NOTES OUT", "KEY VELO"};
+
+static void grow_text(char *b, uint32_t r)
+{
+    switch (r) {
+    case 0: fmt_int(b, set.bpm); cat(b, " BPM", 16); break;
+    case 1: fmt_int(b, set.swing); cat(b, " %", 16); break;
+    case 2: str_cpy(b, QUANT_NAME[set.quant], 16); break;
+    case 3: str_cpy(b, set.metro ? "ON" : "OFF", 16); break;
+    case 4: str_cpy(b, set.countin ? "SOON" : "OFF", 16); break;
+    case 5: str_cpy(b, set.clock == CLK_INT ? "INTERNAL" : "SOON", 16); break;
+    case 6: str_cpy(b, set.notes_out ? "ON" : "OFF", 16); break;
+    default: fmt_int(b, set.key_vel); break;
+    }
+}
+
+static uint32_t global_sig(uint32_t part)
+{
+    uint32_t h = hsh(hsh(H0, part), ui.gsel), r;
+    char b[16];
+    for (r = 0; r < NGROWS; r++) {
+        grow_text(b, r);
+        h = hsh(h, str_hash(b));
+    }
+    return h;
+}
+
+static void draw_global_rows(uint32_t r0, uint32_t y0)
+{
+    uint32_t r;
+    char b[16];
+    cv_begin(240, 104, C_NIGHT);
+    for (r = r0; r < r0 + 4u; r++) {
+        int32_t y = (int32_t)(r - r0) * 26;
+        int sel = r == ui.gsel;
+        uint16_t bg = sel ? C_CARD_HI : C_NIGHT;
+        if (sel) {
+            pill(2, y + 1, 236, 24, C_CARD_HI, C_NIGHT);
+            pill(5, y + 5, 3, 16, C_YELLOW, C_CARD_HI);
+        }
+        cv_text(14, y + CAP_IN(M, 26), &AF_M, GROW_NAME[r], sel ? C_TEXT_HI : C_MUTED);
+        grow_text(b, r);
+        cv_text_r(230, y + CAP_IN(M, 26), &AF_M, b, sel ? C_YELLOW : C_TEAL, bg);
+    }
+    cv_blit(0, y0);
+}
+
+/* ----------------------------------------------------------------- help --- */
+/* hold HOME: what each control does in this view */
+typedef struct {
+    const char *k, *a;
+} help_t;
+static const help_t HELP_ARR[] = {
+    {"SELECT / ALGO", "BAR / LANE"}, {"PRESETS", "ZOOM"}, {"KNOB 1/2", "LENGTH / MOVE"},
+    {"KNOB 3/4", "LOOP START/END"}, {"HOME+SEQ/PLAY", "COPY / PASTE"}, {"HOME+REC", "MAKE UNIQUE"},
+    {"HOME+OCT-", "SPLIT HERE"}, {"HOME+OCT+", "GLUE NEXT"}, {"HOME+SAVE x2", "DELETE CLIP"},
+    {"HOME+ARP x2", "DEMO SONG"},
+};
+static const help_t HELP_CLIP[] = {
+    {"KEYS", "WRITE AT CURSOR"}, {"SAME KEY", "REMOVE IT"}, {"SELECT", "MOVE CURSOR"}, {"ALGO", "GRID"},
+    {"PRESETS", "CARDS / ZOOM"}, {"KNOB 1/2", "NOTE / VELO"}, {"KNOB 3", "STEP LENGTH"}, {"KNOB 4", "CLIP LENGTH"},
+    {"HOME+SAVE x2", "DELETE CLIP"},
+};
+static const help_t HELP_SOUND[] = {
+    {"SELECT", "PAGE"}, {"ALGO", "DRUM"}, {"PRESETS", "SOUND / KIT"}, {"KNOBS", "EDIT VALUES"},
+    {"ENV / LFO", "ENVS / LFOS"}, {"ENGINE PAGE", "ANALOG FM PLUCK.."}, {"PADS", "PICK DRUM"}, {"EDIT", "BACK"},
+};
+static const help_t HELP_MIX[] = {
+    {"SELECT", "PICK STRIP"}, {"KNOB 1", "LEVEL"}, {"KNOB 2", "PAN"}, {"KNOB 3", "MUTE ON/OFF"},
+    {"KNOB 4", "SOLO ON/OFF"}, {"GLO", "BACK"},
+};
+static const help_t HELP_FX[] = {
+    {"SELECT", "DELAY / LANE FX"}, {"ALGO", "LANE"}, {"KNOBS", "EDIT VALUES"}, {"DELAY", "TIME FEEDBACK"},
+    {"", "TONE WIDTH"}, {"LANE FX", "SEND DRIVE"}, {"", "CRUSH LO-FI"}, {"FX", "BACK"},
+};
+static const help_t HELP_ARP[] = {
+    {"KNOB 1", "ARP ON / OFF"}, {"KNOB 2", "MODE"}, {"KNOB 3", "RATE"}, {"KNOB 4", "OCTAVES"},
+    {"SELECT", "PAGE: GATE LATCH"}, {"ALGO", "SYNTH LANE"}, {"KEYS / MIDI", "HOLD A CHORD"}, {"ARP", "BACK"},
+};
+static const help_t HELP_SCL[] = {
+    {"KNOB 1", "ROOT NOTE"}, {"KNOB 2", "SCALE"}, {"KNOB 3", "SNAP / FOLD"}, {"SNAP", "NOTE BELOW"},
+    {"FOLD", "ALL KEYS IN KEY"}, {"ALGO", "LANE (TO HEAR IT)"}, {"SCL", "BACK"},
+};
+#define HELP_N(a) (sizeof a / sizeof a[0])
+
+static const help_t *help_rows(uint32_t *n)
+{
+    switch (ui.view) {
+    case V_CLIP: *n = HELP_N(HELP_CLIP); return HELP_CLIP;
+    case V_SOUND: *n = HELP_N(HELP_SOUND); return HELP_SOUND;
+    case V_MIX: *n = HELP_N(HELP_MIX); return HELP_MIX;
+    case V_FX: *n = HELP_N(HELP_FX); return HELP_FX;
+    case V_SCL: *n = HELP_N(HELP_SCL); return HELP_SCL;
+    case V_ARP: *n = HELP_N(HELP_ARP); return HELP_ARP;
+    default: *n = HELP_N(HELP_ARR); return HELP_ARR;
+    }
+}
+
+static void draw_help_part(uint32_t part, uint32_t y0)   /* the rows in a card, five per part */
+{
+    uint32_t n, r;
+    const help_t *h = help_rows(&n);
+    cv_begin(240, 106, C_NIGHT);
+    pill(2, 0, 236, 104, C_CARD, C_NIGHT);
+    for (r = part * 5u; r < n && r < part * 5u + 5u; r++) {
+        int32_t y = (int32_t)(r - part * 5u) * 20 + 3;
+        cv_text(10, y + CAP_IN(M, 20), &AF_M, h[r].k, C_TEAL);
+        cv_text_r(230, y + CAP_IN(M, 20), &AF_M, h[r].a, C_TEXT, C_CARD);
+    }
+    cv_blit(0, y0);
+}
+
+/* --------------------------------------------------------- dialog box --- */
+#define SPARK_MS 800u
+static uint32_t spark_phase(void)
+{
+    return ui.spark_t0 && fm1_ms - ui.spark_t0 < SPARK_MS ? (fm1_ms - ui.spark_t0) / 100u + 1u : 0u;
+}
+static uint32_t pop_sig(void) { return hsh(hsh(str_hash(ui.pop_t), str_hash(ui.pop_v)), spark_phase()); }
+
+static void draw_pop(void)                       /* a sheet at the bottom: a title and a big value, or a message on
+                                                  * up to two lines; good news lights its accent bar teal */
+{
+    uint32_t sp = spark_phase();
+    const int32_t X = 22, W = 204;
+    cv_begin(240, POP_H, C_NIGHT);
+    cv_rrect(4, 0, 232, (int32_t)POP_H, 8, C_BORDER, C_NIGHT);
+    cv_rrect(5, 1, 230, (int32_t)POP_H - 2, 7, C_CARD, C_BORDER);
+    cv_rrect(11, 14, 4, (int32_t)POP_H - 28, 2, sp ? C_TEAL : ui.pop_v[0] ? C_YELLOW : C_MUTED, C_CARD);
+    if (ui.pop_v[0]) {
+        cv_text_fit(X, 12, &AF_M, ui.pop_t, C_MUTED, C_CARD, W);
+        if (fits_large(ui.pop_v, W))
+            cv_text(X, 38, &AF_L, ui.pop_v, C_TEXT_HI);
+        else
+            cv_text_fit(X, 46, &AF_M, ui.pop_v, C_TEXT_HI, C_CARD, W);
+    } else {                                     /* a message: split at the space nearest the middle if long */
+        char a[40], b[40];
+        uint32_t n = str_len(ui.pop_t), i, cut = 0, best = 99;
+        if (text_w(&AF_M, ui.pop_t) <= W) {
+            cv_text(X, CAP_IN(M, (int32_t)POP_H), &AF_M, ui.pop_t, C_TEXT_HI);
+        } else {
+            for (i = 1; i < n; i++)
+                if (ui.pop_t[i] == ' ' && (i > n / 2u ? i - n / 2u : n / 2u - i) < best) {
+                    best = i > n / 2u ? i - n / 2u : n / 2u - i;
+                    cut = i;
+                }
+            str_cpy(a, ui.pop_t, cut + 1u);
+            str_cpy(b, ui.pop_t + cut + 1u, sizeof b);
+            cv_text_fit(X, 20, &AF_M, a, C_TEXT_HI, C_CARD, W);
+            cv_text_fit(X, 48, &AF_M, b, C_TEXT_HI, C_CARD, W);
+        }
+    }
+    cv_blit(0, POP_Y);
+}
+
+/* --------------------------------------------------------------- splash --- */
+/* The opening: the name over five empty tracks, then the lanes rise one by one in them as rounded bars in their
+ * colours (a level meter settling, each easing out), then the subtitle and the version. ~3.4 s, redrawn ~30 times a second in two strips;
+ * any key or button skips it. */
+#define SPLASH_MS 3400u
+#define SPL_T0 350u              /* the first bar starts */
+#define SPL_EVERY 220u
+#define SPL_RISE 420u
+#define SPL_BASE 172             /* the bars' foot */
+static int32_t spl_y0;           /* the strip being drawn: rows spl_y0 .. +119 */
+
+static void srect(int32_t x, int32_t y, int32_t w, int32_t h, uint16_t c)   /* a rect, clipped to the strip */
+{
+    if (x < 0) {
+        w += x;
+        x = 0;
+    }
+    if (x + w > 240)
+        w = 240 - x;
+    y -= spl_y0;
+    if (y < 0) {
+        h += y;
+        y = 0;
+    }
+    if (y + h > 120)
+        h = 120 - y;
+    if (w > 0 && h > 0)
+        cv_rect(x, y, w, h, c);
+}
+
+static void sbar(int32_t x, int32_t y, int32_t w, int32_t h, uint16_t c)   /* a bar with its top corners rounded */
+{
+    int32_t r;
+    if (h <= 0)
+        return;
+    for (r = 0; r < 4 && r < h; r++) {          /* the rounding: 3, 2, 1, 1 px in */
+        int32_t in = r == 0 ? 3 : r == 1 ? 2 : 1;
+        srect(x + in, y + r, w - 2 * in, 1, c);
+    }
+    srect(x, y + 4, w, h - 4, c);
+}
+
+static void splash_strip(int32_t y0, uint32_t t)
+{
+    static const uint8_t TALL[5] = {62, 88, 48, 74, 56};
+    int32_t j;
+    spl_y0 = y0;
+    cv_begin(240, 120, C_NIGHT);
+    srect(28, SPL_BASE + 2, 184, 1, C_BORDER);   /* the floor */
+    for (j = 0; j < 5; j++) {
+        uint32_t ts = t > SPL_T0 + (uint32_t)j * SPL_EVERY ? t - SPL_T0 - (uint32_t)j * SPL_EVERY : 0u;
+        int32_t u = ts >= SPL_RISE ? 100 : (int32_t)(ts * 100u / SPL_RISE), e = 100 - (100 - u) * (100 - u) / 100;
+        int32_t h = TALL[j] * e / 100, x = 34 + j * 36;
+        sbar(x, SPL_BASE - TALL[j], 28, TALL[j], C_CARD);   /* its track, there from the start */
+        if (ts)
+            sbar(x, SPL_BASE - h, 28, h, LANE_COL[j]);
+    }
+    if (y0 == 0)
+        cv_text_in(0, 46, 240, &AF_L, APP_NAME, C_TEXT_HI, C_NIGHT);
+    else if (t >= SPL_T0 + 4u * SPL_EVERY + SPL_RISE) {
+        cv_text_in(0, 186 - 120, 240, &AF_M, "CLIP GROOVEBOX", C_MUTED, C_NIGHT);
+        cv_text_in(0, 208 - 120, 240, &AF_S, APP_VERSION, C_DIM, C_NIGHT);
+    }
+    cv_blit(0, (uint32_t)y0);
+}
+
+static void draw_splash(void)
+{
+    uint32_t t = fm1_ms - ui.splash_t0 < SPLASH_MS ? fm1_ms - ui.splash_t0 : SPLASH_MS;
+    splash_strip(0, t);
+    splash_strip(120, t);
+}
+
+/* ------------------------------------------------------------- drawing --- */
+static void area(uint32_t id, uint32_t sig, int full, void (*draw)(void))
+{
+    if (!full && ui.sig[id] == sig)
+        return;
+    ui.sig[id] = sig;
+    draw();
+}
+
+static void d_ruler(void) { draw_ruler(); }
+static void d_lanes_a(void) { draw_lanes(0, 3, BODY_Y + 20u); }
+static void d_lanes_b(void) { draw_lanes(3, 5, BODY_Y + 20u + 3u * LANE_H); }
+static void d_clip_info(void) { draw_clip_info(); }
+static void d_cruler(void) { draw_cruler(); }
+static void d_grid_a(void)
+{
+    if (set.lane == L_DRUMS)
+        draw_drum_rows(0, BODY_Y + 34u);
+    else
+        draw_roll_rows(0, BODY_Y + 34u);
+}
+static void d_grid_b(void)
+{
+    if (set.lane == L_DRUMS)
+        draw_drum_rows(1, BODY_Y + 34u + 2u * DRUM_H);
+    else
+        draw_roll_rows(4, BODY_Y + 34u + 4u * ROLL_H);
+}
+static void d_sound_info(void) { draw_sound_info(); }
+static void d_cells_a(void) { draw_sound_cells(0, BODY_Y + 30u); }
+static void d_cells_b(void) { draw_sound_cells(2, BODY_Y + 120u); }
+static void d_global_a(void) { draw_global_rows(0, BODY_Y + 2u); }
+static void d_global_b(void) { draw_global_rows(4, BODY_Y + 106u); }
+static void d_help_a(void) { draw_help_part(0, BODY_Y + 2u); }
+static void d_help_b(void) { draw_help_part(1, BODY_Y + 108u); }
+
+static void draw_body(int full)
+{
+    if (ui.help) {
+        uint32_t h = hsh(H0, ui.view);
+        area(A_B0, h, full, d_help_a);
+        area(A_B1, h + 1u, full, d_help_b);
+        return;
+    }
+    if (ui.global) {
+        area(A_B0, global_sig(0), full, d_global_a);
+        area(A_B1, global_sig(1), full, d_global_b);
+        return;
+    }
+    switch (ui.view) {
+    case V_ARR:
+        area(A_B0, ruler_sig(), full, d_ruler);
+        area(A_B1, lanes_sig(0, 3), full, d_lanes_a);
+        area(A_B2, lanes_sig(3, 5), full, d_lanes_b);
+        break;
+    case V_CLIP:
+        area(A_B0, clip_sig(0), full, d_clip_info);
+        if (cards_on()) {
+            area(A_B1, hsh(clip_sig(1), card_mid()), full, draw_cards);
+            area(A_B2, map_sig(), full, draw_minimap);
+            break;
+        }
+        area(A_B1, cruler_sig(), full, d_cruler);
+        area(A_B2, clip_sig(1), full, d_grid_a);
+        area(A_B3, clip_sig(2), full, d_grid_b);
+        break;
+    case V_SOUND:
+    case V_FX:
+    case V_SCL:
+    case V_ARP:
+        area(A_B0, sound_sig(0), full, d_sound_info);
+        area(A_B1, sound_sig(1), full, d_cells_a);
+        area(A_B2, sound_sig(2) ^ (ui.view == V_SCL ? hsh(set.root + 1u, set.scale) : 0u), full, d_cells_b);
+        break;
+    default:
+        area(A_B0, mix_sig(0), full, draw_mix_lanes);
+        area(A_B1, mix_sig(1), full, draw_mix_drums);
+        break;
+    }
+}
+
+static void draw_frame(int full)
+{
+    int pop = fm1_ms < ui.pop_until;
+    ui.avis16 = glide(ui.avis16, ARR_VIS16[set.zoom % NZA]);   /* the zoom glides */
+    if (ui.avis16 == ARR_VIS16[set.zoom % NZA])
+        ui.azx = -1;
+    ui.csp16 = glide(ui.csp16, (uint16_t)(span_goal() * 16u));
+    if (ui.csp16 == span_goal() * 16u)
+        ui.czx = -1;
+    arr_follow();                                /* the views follow their cursors */
+    if (ui.view == V_CLIP)
+        clip_follow();
+    if (ui.pop_shown && !pop) {                  /* the dialog box went: the body under it again */
+        ui.pop_shown = 0;
+        full = 1;
+    }
+    if (full)
+        lcd_fill(0, HEAD_H, 240, 240 - HEAD_H, C_NIGHT);
+    area(A_HEAD, head_sig(), full, draw_head);
+    if (pop && ui.pop_shown && !full) {          /* the box is up: only it follows (the body waits) */
+        area(A_POP, pop_sig(), 0, draw_pop);
+        return;
+    }
+    draw_body(full);
+    if (pop) {
+        area(A_POP, pop_sig(), 1, draw_pop);
+        ui.pop_shown = 1;
+    }
+}
+
+/* ------------------------------------------------------------- takes --- */
+/* A take is as long as the recording, not only as its notes: its clip grows bar by bar to cover `bar` (rests,
+ * a note held over the bar line), while the placement shows the whole clip, stays within 8 bars and the lane is free
+ * there. 1: the take covers bar. (It used to grow only when a note landed in the very next bar, so a take ending in
+ * rests came out short and looped early, a rest bar split it in two, and a long note was cut to the clip.) */
+static int take_grow(uint32_t lane, uint32_t bar)
+{
+    int t = ui.take_pl[lane];
+    place_t *tp;
+    if (t < 0)
+        return 0;
+    tp = &arr.pl[lane][t];
+    while (tp->clip && (uint32_t)tp->start + tp->len <= bar && clips[tp->clip - 1u].bars == tp->len &&
+           tp->len < MAXCLIPBARS && pl_free_range(lane, tp->start, tp->len + 1u, t)) {
+        clips[tp->clip - 1u].bars++;
+        tp->len++;
+        arr_gen++;
+        model_gen++;
+        dirty |= DIRTY_ARR | DIRTY_CLIP(tp->clip - 1u);
+    }
+    return tp->clip && bar >= tp->start && bar < (uint32_t)tp->start + tp->len;
+}
+
+/* Every frame: while recording, each lane's take follows the playhead, a beat behind it (a STOP pressed just after
+ * the downbeat of the next bar does not add an empty one). A new pass (PLAY or REC again) starts new takes. */
+static void take_follow(void)
+{
+    uint32_t l, pos = sq.pos;
+    int rec = sq.rec && sq.playing;
+    if (rec && !ui.rec_was)
+        for (l = 0; l < NLANES; l++)
+            ui.take_pl[l] = -1;
+    ui.rec_was = (uint8_t)rec;
+    if (!rec || pos < TPQ || (loop_on() && pos < (uint32_t)set.loop_a * TPB + TPQ))
+        return;
+    for (l = 0; l < NLANES; l++)
+        if (ui.take_pl[l] >= 0 && (pos - TPQ) / TPB >= arr.pl[l][ui.take_pl[l]].start)
+            take_grow(l, (pos - TPQ) / TPB);
+}
+
+static void rec_drain(void)                      /* what the ISR recorded, quantized into clips */
+{
+    while (rq_r != rq_w) {
+        rec_t r = recq[rq_r % RQ];
+        uint32_t q = QUANT_TICKS[set.quant], abs, bar, lt, c, maxlen;
+        int pi;
+        RING_PUBLISH();
+        rq_r++;
+        if (r.lane >= NLANES)
+            continue;
+        abs = (r.abs + q / 2u) / q * q;
+        if (loop_on() && abs >= (uint32_t)set.loop_b * TPB)
+            abs = (uint32_t)set.loop_a * TPB + abs - (uint32_t)set.loop_b * TPB;
+        bar = abs / TPB;
+        if (bar >= MAXBARS)
+            continue;
+        pi = pl_at(r.lane, bar);
+        if (pi < 0) {
+            if (ui.take_pl[r.lane] >= 0 && bar >= arr.pl[r.lane][ui.take_pl[r.lane]].start &&
+                take_grow(r.lane, bar))
+                pi = ui.take_pl[r.lane];         /* the take goes on: its clip grows to here */
+            else {
+                int nc = clip_new(r.lane, 1);
+                if (nc < 0) {
+                    toast("ALL 64 CLIPS USED");
+                    continue;
+                }
+                pi = pl_new(r.lane, (uint32_t)nc, bar, 1);
+                if (pi < 0) {
+                    clips[nc].used = 0;
+                    toast("NO ROOM ON THIS LANE");
+                    continue;
+                }
+                ui.take_pl[r.lane] = (int16_t)pi;
+            }
+        }
+        if (r.lane != L_DRUMS && pi == ui.take_pl[r.lane] && r.len > 1u)
+            take_grow(r.lane, (abs + r.len - 1u) / TPB);   /* a note held over bar lines: the take reaches its end */
+        c = arr.pl[r.lane][pi].clip - 1u;
+        lt = ((bar - arr.pl[r.lane][pi].start) % clips[c].bars) * TPB + abs % TPB;
+        maxlen = (uint32_t)clips[c].bars * TPB;
+        if (clip_add(c, lt, r.key, r.vel ? r.vel : 100u,
+                     r.lane == L_DRUMS ? 0u : r.len < 1u ? 1u : r.len > maxlen ? maxlen : r.len) < 0)
+            toast("CLIP FULL");
+    }
+}
+
+/* ------------------------------------------------------ split and glue --- */
+/* HOME+OCT-: the clip under the cursor cut in two at the cursor's bar. The left part keeps its clip (shortened when
+ * nothing else shows it); the right part gets a copy turned so it starts where the cut was, cut to its length.
+ * HOME+OCT+: the clip under the cursor and the one right after it on the lane become one clip (up to 8 bars, up to
+ * CLIPEV notes), each bar as it played. */
+static void clip_split_here(void)
+{
+    int p = cur_pl(), nc;
+    place_t *pl;
+    uint32_t c, b, o, k = set.cursor, rlen, lim, i;
+    if (p < 0) {
+        toast("NO CLIP HERE TO SPLIT");
+        return;
+    }
+    pl = &arr.pl[set.lane][p];
+    c = pl->clip - 1u;
+    b = clips[c].bars;
+    if (k == pl->start) {
+        toast("MOVE THE CURSOR PAST THE CLIP'S FIRST BAR");
+        return;
+    }
+    o = (k - pl->start) % b;
+    rlen = (uint32_t)pl->start + pl->len - k;
+    nc = clip_new(set.lane, rlen < b ? rlen : b);
+    if (nc < 0) {
+        toast("ALL 64 CLIPS USED");
+        return;
+    }
+    lim = (uint32_t)clips[nc].bars * TPB;
+    for (i = 0; i < clips[c].n; i++) {           /* the copy, turned to start at the cut */
+        const ev_t *e = &clips[c].ev[i];
+        uint32_t t = (e->tick + b * TPB - o * TPB) % (b * TPB);
+        if (e->vel && t < lim)
+            clip_add((uint32_t)nc, t, e->key, e->vel, e->len && e->len > lim - t ? lim - t : e->len);
+    }
+    pl->len = (uint8_t)(k - pl->start);
+    if (pl_new(set.lane, (uint32_t)nc, k, rlen) < 0) {
+        pl->len = (uint8_t)(pl->len + rlen);     /* (no placement left: undone) */
+        clips[nc].used = 0;
+        toast("NO ROOM ON THIS LANE");
+        return;
+    }
+    if (clip_users(c) == 1 && pl->len < clips[c].bars)
+        clips[c].bars = pl->len;
+    arr_gen++;
+    model_gen++;
+    dirty |= DIRTY_ARR | DIRTY_CLIP(c);
+    sparkle("SPLIT IN TWO");
+}
+
+static void clip_glue_next(void)
+{
+    int p = cur_pl(), q, nc;
+    uint32_t start, l1, total, bar, i;
+    if (p < 0) {
+        toast("NO CLIP HERE TO GLUE");
+        return;
+    }
+    start = arr.pl[set.lane][p].start;
+    l1 = arr.pl[set.lane][p].len;
+    q = start + l1 < MAXBARS ? pl_at(set.lane, start + l1) : -1;
+    if (q < 0 || arr.pl[set.lane][q].start != start + l1) {
+        toast("NO CLIP RIGHT AFTER THIS ONE");
+        return;
+    }
+    total = l1 + arr.pl[set.lane][q].len;
+    if (total > MAXCLIPBARS) {
+        toast("GLUED IT WOULD BE OVER 8 BARS");
+        return;
+    }
+    nc = clip_new(set.lane, total);
+    if (nc < 0) {
+        toast("ALL 64 CLIPS USED");
+        return;
+    }
+    for (bar = 0; bar < total; bar++) {          /* each bar as it played */
+        const place_t *src = bar < l1 ? &arr.pl[set.lane][p] : &arr.pl[set.lane][q];
+        const clip_t *sc = &clips[src->clip - 1u];
+        uint32_t sb = (bar < l1 ? bar : bar - l1) % sc->bars;
+        for (i = 0; i < sc->n; i++) {
+            const ev_t *e = &sc->ev[i];
+            uint32_t t;
+            if (!e->vel || e->tick < sb * TPB || e->tick >= (sb + 1u) * TPB)
+                continue;
+            t = bar * TPB + e->tick - sb * TPB;
+            if (clip_add((uint32_t)nc, t, e->key, e->vel,
+                         e->len && e->len > total * TPB - t ? total * TPB - t : e->len) < 0) {
+                clips[nc].used = 0;
+                toast("TOO MANY NOTES TO GLUE");
+                return;
+            }
+        }
+    }
+    pl_delete(set.lane, (uint32_t)p);
+    pl_delete(set.lane, (uint32_t)q);
+    pl_new(set.lane, (uint32_t)nc, start, total);
+    sparkle("GLUED TOGETHER");
+}
+
+/* ------------------------------------------------------------- controls --- */
+static void set_view(uint32_t v)
+{
+    if (v == V_CLIP) {                           /* the cursor where the Arrangement's cursor is in the clip */
+        int p = cur_pl(), c = cur_clip(), i;
+        ui.ccur = p < 0 ? 0 : (uint16_t)((set.cursor - arr.pl[set.lane][p].start) % clips[c].bars * TPB);
+        ui.entry_pending = 0;
+        clip_view_reset();
+        if (c >= 0 && set.lane != L_DRUMS)       /* the roll on the clip's first note */
+            for (i = 0; i < (int)clips[c].n; i++)
+                if (clips[c].ev[i].vel) {
+                    ui.roll_base = (uint8_t)clampi(clips[c].ev[i].key - 3, 0, 127 - (int)ROLL_ROWS + 1);
+                    break;
+                }
+    }
+    ui.view = (uint8_t)v;
+    ui.pop_until = 0;                            /* a new screen: the last one's dialog box goes */
+    app_redraw = 1;
+}
+
+static int clip_grow(int c)                      /* the shown clip one bar longer (step record past its end) */
+{
+    int p = cur_pl();
+    place_t *pl = p < 0 ? 0 : &arr.pl[set.lane][p];
+    if (!pl || clips[c].bars >= MAXCLIPBARS || pl->len != clips[c].bars ||
+        !pl_free_range(set.lane, pl->start, pl->len + 1u, p))
+        return 0;
+    clips[c].bars++;
+    pl->len++;
+    arr_gen++;
+    model_gen++;
+    dirty |= DIRTY_ARR | DIRTY_CLIP(c);
+    return 1;
+}
+
+static void cursor_step(int32_t steps)           /* SELECT: by the grid, inside the clip */
+{
+    int32_t t = (int32_t)ui.ccur + steps * (int32_t)grid_t(), end = (int32_t)clip_ticks(cur_clip());
+    ui.ccur = (uint16_t)clampi(t, 0, end - (int)grid_t());
+}
+
+static void entry_advance(void)                  /* after a step-recorded note: on by the entry length */
+{
+    int c = cur_clip();
+    uint32_t t = ui.ccur + entry_len();
+    if (c >= 0 && t >= clip_ticks(c) && !clip_grow(c))
+        t = 0;                                   /* the clip cannot grow: round to its start */
+    ui.ccur = (uint16_t)t;
+}
+
+static void step_enter(uint32_t key)             /* a key (synth: a note, drums: a pad) at the cursor */
+{
+    int c = cur_clip(), e;
+    if (c < 0) {                                 /* an empty bar: a new one-bar clip here */
+        c = clip_new(set.lane, 1);
+        if (c < 0) {
+            toast("ALL 64 CLIPS USED");
+            return;
+        }
+        if (pl_new(set.lane, (uint32_t)c, set.cursor, 1) < 0) {
+            clips[c].used = 0;
+            toast("NO ROOM HERE");
+            return;
+        }
+        ui.ccur = 0;
+    }
+    e = clip_find((uint32_t)c, ui.ccur, ui.ccur + grid_t(), (int)key);
+    if (e >= 0) {                                /* already there: removed, the cursor stays */
+        clips[c].ev[e].vel = 0;
+        dirty |= DIRTY_CLIP(c);
+        model_gen++;
+        return;
+    }
+    if (set.lane == L_DRUMS)
+        clip_add((uint32_t)c, ui.ccur, key, set.key_vel, 0);
+    else {
+        uint32_t len = entry_len(), room = clip_ticks(c) - ui.ccur;
+        clip_add((uint32_t)c, ui.ccur, key, set.key_vel, len < room ? len : room);
+        ui.last_note = (uint8_t)key;
+        roll_follow(key);
+    }
+    ui.anim_t0 = fm1_ms ? fm1_ms : 1u;           /* the new step pops */
+    ui.anim_tick = ui.ccur;
+    ui.anim_key = (uint8_t)key;
+    ui.entry_pending = 1;
+}
+
+static void enc_clip(uint32_t k, int32_t d)      /* KNOBS: the events at the cursor (the grid's width), the length */
+{
+    int c = cur_clip();
+    uint32_t i, t1 = ui.ccur + grid_t();
+    char b[16];
+    if (k == 2u) {                               /* KNOB 3: the entry length, and the notes at the cursor */
+        ui.clen = (uint8_t)clampi(ui.clen + d, 1, 32);
+        str_cpy(b, "x", sizeof b);
+        fmt_int(b + 1, ui.clen);
+        cat(b, " ", sizeof b);
+        cat(b, GRID_NAME[ui.cgrid % NGRID], sizeof b);
+        popup("STEP LENGTH", b);
+    }
+    if (c < 0)
+        return;
+    if (k == 3u) {                               /* KNOB 4: the clip's length in bars (its placement follows) */
+        int p = cur_pl();
+        clips[c].bars = (uint8_t)clampi((int)clips[c].bars + d, 1, MAXCLIPBARS);
+        if (p >= 0 && arr.pl[set.lane][p].len < clips[c].bars &&
+            pl_free_range(set.lane, arr.pl[set.lane][p].start, clips[c].bars, p))
+            arr.pl[set.lane][p].len = clips[c].bars;
+        if (ui.ccur >= clip_ticks(c))
+            ui.ccur = (uint16_t)(clip_ticks(c) - grid_t());
+        arr_gen++;
+        dirty |= DIRTY_ARR;
+        bars_text(b, clips[c].bars);
+        popup("CLIP LENGTH", b);
+    } else
+        for (i = 0; i < clips[c].n; i++) {
+            ev_t *e = &clips[c].ev[i];
+            if (!e->vel || e->tick < ui.ccur || e->tick >= t1)
+                continue;
+            if (k == 0u && set.lane != L_DRUMS) {   /* KNOB 1: transpose */
+                e->key = (uint8_t)clampi(e->key + d, 0, 127);
+                roll_follow(e->key);
+                note_name(b, e->key);
+                popup("NOTE", b);
+            } else if (k == 1u) {                /* KNOB 2: velocity */
+                e->vel = (uint8_t)clampi(e->vel + d * 4, 1, 127);
+                popup_num("VELOCITY", e->vel, 0, 0);
+            } else if (k == 2u && set.lane != L_DRUMS)
+                e->len = (uint16_t)clampi((int)entry_len(), 1, (int)(clip_ticks(c) - e->tick));
+        }
+    dirty |= DIRTY_CLIP(c);
+    model_gen++;
+}
+
+static void enc_arr(uint32_t k, int32_t d)
+{
+    int p = cur_pl();
+    place_t *pl = p < 0 ? 0 : &arr.pl[set.lane][p];
+    char b[16];
+    if (k == 0u) {                               /* KNOB 1: the placement's length (the clip loops in it) */
+        if (!pl) {
+            if (d > 0) {
+                int c = clip_new(set.lane, 1);
+                if (c >= 0 && pl_new(set.lane, (uint32_t)c, set.cursor, 1) < 0)
+                    clips[c].used = 0;
+                else if (c >= 0)
+                    popup("NEW CLIP", "1 BAR");
+            }
+            return;
+        }
+        if (d > 0 && !pl_free_range(set.lane, pl->start, pl->len + (uint32_t)d, p))
+            return;
+        if ((int)pl->len + d < 1)
+            return;
+        pl->len = (uint8_t)((int)pl->len + d);
+        bars_text(b, pl->len);
+        popup("CLIP LENGTH", b);
+    } else if (k == 1u) {                        /* KNOB 2: move it */
+        int ns;
+        if (!pl)
+            return;
+        ns = clampi((int)pl->start + d, 0, (int)(MAXBARS - pl->len));
+        if (!pl_free_range(set.lane, (uint32_t)ns, pl->len, p))
+            return;
+        set.cursor = (uint8_t)clampi((int)set.cursor + ns - (int)pl->start, 0, MAXBARS - 1);
+        pl->start = (uint8_t)ns;
+        popup_num("MOVE CLIP TO BAR", ns + 1, 0, 0);
+    } else if (k == 2u) {
+        set.loop_a = (uint8_t)clampi((int)set.loop_a + d, 0, MAXBARS - 1);
+        dirty |= DIRTY_SET;
+        popup_num("LOOP START BAR", set.loop_a + 1, 0, 0);
+        return;
+    } else {
+        set.loop_b = (uint8_t)clampi((int)set.loop_b + d, 0, MAXBARS);
+        dirty |= DIRTY_SET;
+        if (loop_on())
+            popup_num("LOOP END AFTER BAR", set.loop_b, 0, 0);
+        else
+            popup("LOOP", "OFF");
+        return;
+    }
+    arr_gen++;
+    model_gen++;
+    dirty |= DIRTY_ARR;
+}
+
+static void enc_sound(uint32_t k, int32_t d)     /* the Sound, FX and Scale views' knobs */
+{
+    const pdef_t *pd;
+    uint8_t *v = param_ptr(k, &pd);
+    if (!v)
+        return;
+    *v = (uint8_t)clampi((int)*v + d, 0, pd->max);
+    if (ui.view == V_SOUND && set.lane != L_DRUMS && v == &snd.syn[set.lane - 1u][SP_ENGINE]) {
+        snd_engine(snd.syn[set.lane - 1u], *v);   /* another engine: its own parameters from their defaults */
+        popup("ENGINE", ENG_NAME[*v % NENG]);
+        app_redraw = 1;
+    }
+    dirty |= ui.view == V_SOUND ? DIRTY_SND : DIRTY_SET;
+}
+
+static void enc_mix(uint32_t k, int32_t d)
+{
+    char t[24], b[8];
+    static const char *const WHAT[4] = {" LEVEL", " PAN", " MUTE", " SOLO"};
+    if (ui.msel < NLANES) {
+        uint32_t l = ui.msel;
+        str_cpy(t, LANE_NAME[l], sizeof t);
+        if (k == 0u)
+            set.lvl[l] = (uint8_t)clampi(set.lvl[l] + d * 2, 0, 127);
+        else if (k == 1u)
+            set.pan[l] = (uint8_t)clampi(set.pan[l] + d * 2, 0, 127);
+        else if (k == 2u)
+            set.mute[l] = d > 0;
+        else
+            set.solo[l] = d > 0;
+        dirty |= DIRTY_SET;
+        cat(t, WHAT[k], sizeof t);
+        if (k == 0u)
+            fmt_int(b, set.lvl[l]);
+        else if (k == 1u)
+            pan_text(b, set.pan[l]);
+        else
+            str_cpy(b, (k == 2u ? set.mute[l] : set.solo[l]) ? "ON" : "OFF", sizeof b);
+        popup(t, b);
+    } else {
+        uint32_t dr = ui.msel - NLANES;
+        if (k > 1u)
+            return;
+        str_cpy(t, DRUM_NAME[dr], sizeof t);
+        cat(t, WHAT[k], sizeof t);
+        if (k == 0u) {
+            snd.drum[dr][DP_LEVEL] = (uint8_t)clampi(snd.drum[dr][DP_LEVEL] + d * 2, 0, 127);
+            fmt_int(b, snd.drum[dr][DP_LEVEL]);
+        } else {
+            snd.drum[dr][DP_PAN] = (uint8_t)clampi(snd.drum[dr][DP_PAN] + d * 2, 0, 127);
+            pan_text(b, snd.drum[dr][DP_PAN]);
+        }
+        dirty |= DIRTY_SND;
+        popup(t, b);
+    }
+}
+
+static void enc_global(int32_t d)
+{
+    switch (ui.gsel) {
+    case 0: set.bpm = (uint8_t)clampi(set.bpm + d, 40, 240); break;
+    case 1: set.swing = (uint8_t)clampi(set.swing + d, 50, 75); break;
+    case 2: set.quant = (uint8_t)clampi(set.quant + d, 0, NQ - 1); break;
+    case 3: set.metro = d > 0; break;
+    case 4: set.countin = d > 0; break;
+    case 5: set.clock = (uint8_t)clampi(set.clock + d, 0, NCLK - 1); break;
+    case 6: set.notes_out = d > 0; break;
+    default: set.key_vel = (uint8_t)clampi(set.key_vel + d * 2, 1, 127); break;
+    }
+    dirty |= DIRTY_SET;
+}
+
+static void encoders(void)
+{
+    int32_t sel = panel_enc(EN_SELECT), alg = panel_enc(EN_ALGO), pre = panel_enc(EN_PRESET), kd[4];
+    uint32_t k;
+    for (k = 0; k < 4u; k++)
+        kd[k] = panel_enc(EN_K1 + k);
+    if (ui.global) {
+        if (sel)
+            ui.gsel = (uint8_t)clampi(ui.gsel + sel, 0, NGROWS - 1);
+        for (k = 0; k < 4u; k++)
+            if (kd[k])
+                enc_global(kd[k]);
+        return;
+    }
+    switch (ui.view) {
+    case V_ARR:
+        if (sel)
+            set.cursor = (uint8_t)clampi(set.cursor + sel, 0, MAXBARS - 1);
+        if (alg)
+            set.lane = (uint8_t)clampi(set.lane + alg, 0, NLANES - 1);
+        pre = zoom_step(pre);
+        if (pre)
+            arr_zoom(pre);
+        for (k = 0; k < 4u; k++)
+            if (kd[k])
+                enc_arr(k, kd[k]);
+        if (sel | alg | pre)
+            dirty |= DIRTY_SET;
+        break;
+    case V_CLIP:
+        if (sel)
+            cursor_step(sel);
+        if (alg) {                               /* the grid; the cursor onto it */
+            ui.cgrid = (uint8_t)clampi(ui.cgrid + alg, 0, NGRID - 1);
+            ui.ccur = (uint16_t)(ui.ccur / grid_t() * grid_t());
+            popup("GRID", GRID_NAME[ui.cgrid]);
+        }
+        pre = zoom_step(pre);
+        if (pre) {                               /* the zoom: (a synth's note cards,) 1 beat .. 8 bars, soft steps */
+            int was_cards = cards_on();
+            int z = (set.lane != L_DRUMS ? (ui.roll ? ui.cspan + 1 : 0) : ui.cspan) + pre;
+            clip_zoom_start();
+            if (set.lane != L_DRUMS) {
+                z = clampi(z, 0, NZC);
+                ui.roll = (uint8_t)(z > 0);
+                ui.cspan = (uint8_t)(z > 0 ? z - 1 : 0);
+            } else
+                ui.cspan = (uint8_t)clampi(z, 0, NZC - 1);
+            if (was_cards != cards_on()) {       /* cards <-> roll: another layout, no glide */
+                app_redraw = 1;
+                clip_view_reset();
+            }
+        }
+        for (k = 0; k < 4u; k++)
+            if (kd[k])
+                enc_clip(k, kd[k]);
+        break;
+    case V_SOUND:
+    case V_FX:
+    case V_SCL:
+    case V_ARP:
+        if (sel) {
+            if (ui.view == V_FX)
+                ui.fpage = (uint8_t)clampi(ui.fpage + sel, 0, 1);
+            else if (ui.view == V_ARP)
+                ui.apage = (uint8_t)clampi(ui.apage + sel, 0, 1);
+            else if (set.lane == L_DRUMS)
+                ui.dpage = (uint8_t)clampi(ui.dpage + sel, 0, NDPAGE - 1);
+            else
+                spage_move(sel);
+        }
+        if (alg) {
+            if (ui.view == V_FX || ui.view == V_SCL)
+                set.lane = (uint8_t)clampi(set.lane + alg, 0, NLANES - 1);
+            else if (ui.view == V_ARP)
+                set.lane = (uint8_t)clampi(set.lane + alg, 1, NLANES - 1);   /* the synth lanes */
+            else if (set.lane == L_DRUMS)
+                set.drum = (uint8_t)clampi(set.drum + alg, 0, NDRUM - 1);
+        }
+        if (pre && ui.view == V_SOUND) {
+            uint32_t n = set.lane == L_DRUMS ? NKIT : NSPRESET;
+            char t[24];                          /* "SOUND 14 / 128": where it is in the list */
+            snd_load_preset(set.lane, (snd.preset[set.lane] + n + (uint32_t)(pre > 0 ? 1 : -1)) % n);
+            str_cpy(t, set.lane == L_DRUMS ? "KIT " : "SOUND ", sizeof t);
+            fmt_int(t + str_len(t), (int32_t)snd.preset[set.lane] + 1);
+            cat(t, " / ", sizeof t);
+            fmt_int(t + str_len(t), (int32_t)n);
+            popup(t, set.lane == L_DRUMS ? KIT_NAME[snd.preset[set.lane]] : SPRESET_NAME[snd.preset[set.lane]]);
+            dirty |= DIRTY_SND;
+        }
+        for (k = 0; k < 4u; k++)
+            if (kd[k])
+                enc_sound(k, kd[k]);
+        break;
+    default:
+        if (sel)
+            ui.msel = (uint8_t)clampi(ui.msel + sel, 0, NLANES + NDRUM - 1);
+        for (k = 0; k < 4u; k++)
+            if (kd[k])
+                enc_mix(k, kd[k]);
+        break;
+    }
+}
+
+static void combo(uint32_t b)                    /* HOME held + b */
+{
+    int p = cur_pl();
+    ui.combo_used = 1;
+    if (b == B_OCTDN) {
+        clip_split_here();
+    } else if (b == B_OCTUP) {
+        clip_glue_next();
+    } else if (b == B_SEQ) {
+        if (p < 0) {
+            toast("NO CLIP HERE TO COPY");
+            return;
+        }
+        ui.copy_clip = (int16_t)(arr.pl[set.lane][p].clip - 1u);
+        ui.copy_len = arr.pl[set.lane][p].len;
+        toast("CLIP COPIED");
+    } else if (b == B_PLAY) {
+        if (ui.copy_clip < 0)
+            toast("COPY A CLIP FIRST: HOME+SEQ");
+        else if (clips[ui.copy_clip].lane != set.lane || !clips[ui.copy_clip].used)
+            toast("THAT CLIP IS ON ANOTHER LANE");
+        else if (pl_new(set.lane, (uint32_t)ui.copy_clip, set.cursor, (uint32_t)ui.copy_len) < 0)
+            toast("NO ROOM HERE");
+        else
+            sparkle("PASTED (LINKED)");
+    } else if (b == B_REC) {
+        int c;
+        if (p < 0)
+            return;
+        c = (int)arr.pl[set.lane][p].clip - 1;
+        if (clip_users((uint32_t)c) < 2) {
+            toast("ALREADY UNIQUE");
+            return;
+        }
+        c = clip_clone((uint32_t)c);
+        if (c < 0) {
+            toast("ALL 64 CLIPS USED");
+            return;
+        }
+        arr.pl[set.lane][p].clip = (uint8_t)(c + 1);
+        arr_gen++;
+        model_gen++;
+        dirty |= DIRTY_ARR;
+        toast("MADE UNIQUE");
+    } else if (b == B_ARP) {                     /* the demo song, in place of this one (asked first) */
+        if (!ui.demo_armed || fm1_ms - ui.demo_t >= 3000u) {
+            ui.demo_armed = 1;
+            ui.demo_t = fm1_ms;
+            popup("LOAD THE DEMO SONG?", "HOME+ARP AGAIN");
+            ui.pop_until = fm1_ms + 3000u;
+            return;
+        }
+        ui.demo_armed = 0;
+        sq.stop_req = 1;
+        demo_song();
+        ui.a0t = 0;
+        ui.avis16 = ARR_VIS16[set.zoom % NZA];
+        set_view(V_ARR);
+        sparkle("DEMO LOADED: PLAY!");
+    } else if (b == B_SAVE) {
+        if (p < 0) {
+            toast("NO CLIP HERE TO DELETE");
+            return;
+        }
+        if (!ui.del_armed || fm1_ms - ui.del_t >= 3000u) {
+            ui.del_armed = 1;
+            ui.del_t = fm1_ms;
+            popup("DELETE THIS CLIP?", "SAVE AGAIN");
+            ui.pop_until = fm1_ms + 3000u;
+            return;
+        }
+        ui.del_armed = 0;
+        pl_delete(set.lane, (uint32_t)p);
+        if (ui.view == V_CLIP)
+            set_view(V_ARR);
+        toast("CLIP DELETED");
+    }
+}
+
+static void buttons(void)
+{
+    uint32_t now = fm1_in.buttons, pressed = now & ~ui.last_buttons, released = ui.last_buttons & ~now, b;
+    ui.last_buttons = now;
+    if (pressed && ui.splash) {                  /* any press ends the splash */
+        ui.splash = 0;
+        app_redraw = 1;
+    }
+    /* GLO: held = Global, a tap = the Mixer */
+    if (pressed & panel_mask(B_GLO))
+        ui.glo_t = fm1_ms;
+    if (panel_held(B_GLO) && !ui.global && fm1_ms - ui.glo_t >= HOLD_MS) {
+        ui.global = 1;
+        ui.pop_until = 0;
+        app_redraw = 1;
+    }
+    if (released & panel_mask(B_GLO)) {
+        if (ui.global)
+            ui.global = 0;
+        else
+            ui.view = ui.view == V_MIX ? V_ARR : V_MIX;
+        ui.pop_until = 0;
+        app_redraw = 1;
+    }
+    /* HOME: a tap = the Arrangement, held = this view's help, with another button = a combination */
+    if (pressed & panel_mask(B_HOME)) {
+        ui.combo_used = 0;
+        ui.home_t = fm1_ms;
+    }
+    if (panel_held(B_HOME) && !ui.help && !ui.combo_used && fm1_ms - ui.home_t >= HELP_MS) {
+        ui.help = 1;
+        ui.pop_until = 0;
+        app_redraw = 1;
+    }
+    if (released & panel_mask(B_HOME)) {
+        if (ui.help) {
+            ui.help = 0;
+            app_redraw = 1;
+        } else if (!ui.combo_used && ui.view != V_ARR)
+            set_view(V_ARR);
+    }
+    for (b = 0; b < NB; b++) {
+        if (!(pressed & panel_mask(b)) || b == B_GLO || b == B_HOME)
+            continue;
+        if (panel_held(B_HOME) &&
+            (b == B_SEQ || b == B_PLAY || b == B_REC || b == B_SAVE || b == B_OCTDN || b == B_OCTUP ||
+             b == B_ARP)) {
+            if (ui.help) {
+                ui.help = 0;
+                app_redraw = 1;
+            }
+            combo(b);
+            continue;
+        }
+        switch (b) {
+        case B_PLAY:
+            if (sq.playing)
+                sq.stop_req = 1;
+            else {
+                sq.start_tick = (uint32_t)set.cursor * TPB;   /* from the cursor (the Clip view: its cursor) */
+                if (ui.view == V_CLIP && cur_pl() >= 0)
+                    sq.start_tick += ui.ccur % TPB;
+                sq.play_req = 1;
+            }
+            break;
+        case B_REC:
+            if (fm1_ms - ui.rec_tap_t < DTAP_MS) {
+                toast("UNDO LAST TAKE: SOON");
+                ui.rec_tap_t = 0;
+            } else
+                ui.rec_tap_t = fm1_ms;
+            sq.rec = !sq.rec;
+            if (sq.rec) {
+                uint32_t l;
+                for (l = 0; l < NLANES; l++)
+                    ui.take_pl[l] = -1;
+            }
+            break;
+        case B_SEQ: set_view(ui.view == V_CLIP ? V_ARR : V_CLIP); break;
+        case B_EDIT: set_view(ui.view == V_SOUND ? V_ARR : V_SOUND); break;
+        case B_FX: set_view(ui.view == V_FX ? V_ARR : V_FX); break;
+        case B_SCL: set_view(ui.view == V_SCL ? V_ARR : V_SCL); break;
+        case B_ENV:
+        case B_LFO:
+            if (set.lane == L_DRUMS)
+                ui.dpage = b == B_ENV ? 0 : 1;
+            else
+                ui.spage = b == B_ENV ? (ui.spage >= PG_AENV && ui.spage < PG_MENV ? ui.spage + 1 : PG_AENV)
+                                      : (ui.spage == PG_LFO ? PG_LFO2 : PG_LFO);   /* AMP, FILT, MOD / LFO, LFO 2 */
+            if (ui.view != V_SOUND)
+                set_view(V_SOUND);
+            else
+                app_redraw = 1;
+            break;
+        case B_OCTDN:
+        case B_OCTUP:
+            set.oct = (uint8_t)clampi(set.oct + (b == B_OCTUP ? 1 : -1), 0, 6);
+            popup_num("OCTAVE", (int32_t)set.oct - 3, 1, 0);
+            dirty |= DIRTY_SET;
+            break;
+        case B_SAVE:
+            if (ui.save_armed && fm1_ms - ui.save_t < 3000u) {
+                ui.save_armed = 0;
+                if (model_save())
+                    toast("SAVE FAILED");
+                else
+                    sparkle("SAVED");
+            } else {
+                ui.save_armed = 1;
+                ui.save_t = fm1_ms;
+                popup(dirty ? "SAVE THE SONG?" : "NOTHING NEW. SAVE ANYWAY?", "SAVE AGAIN");
+                ui.pop_until = fm1_ms + 3000u;
+                if (!dirty)
+                    dirty = ~0u >> 13;           /* the whole project, if asked twice */
+            }
+            break;
+        case B_ARP:
+            if (ui.view != V_ARP && set.lane == L_DRUMS) {
+                set.lane = 1;                    /* the arp is a synth lane's */
+                dirty |= DIRTY_SET;
+            }
+            set_view(ui.view == V_ARP ? V_ARR : V_ARP);
+            break;
+        default: break;
+        }
+    }
+}
+
+static void keys(void)
+{
+    uint32_t now = fm1_in.notes, pressed = now & ~ui.last_notes, k;
+    int entry = ui.view == V_CLIP && !ui.global && !sq.playing;   /* stopped in the Clip view: step record */
+    ui.last_notes = now;
+    if (pressed && ui.splash) {
+        ui.splash = 0;
+        app_redraw = 1;
+    }
+    while (pressed) {
+        k = (uint32_t)__builtin_ctz(pressed);
+        pressed &= pressed - 1u;
+        if (set.lane == L_DRUMS) {
+            int d = pad_of_key(k);
+            if (d < 0)
+                continue;
+            set.drum = (uint8_t)d;
+            if (entry)
+                step_enter((uint32_t)d);
+        } else {
+            uint32_t note = key_map[k];
+            ui.last_note = (uint8_t)note;
+            if (entry)
+                step_enter(note);
+        }
+    }
+    if (ui.entry_pending && !now) {              /* the chord is complete: on to the next step */
+        ui.entry_pending = 0;
+        if (entry)
+            entry_advance();
+    }
+}
+
+static void leds(void)
+{
+    uint32_t k;
+    int c = cur_clip();
+#define LED(b, on) fm1_led_key(panel.btn[b], (on) ? 1 : 0)
+    LED(B_PLAY, sq.playing);
+    LED(B_REC, sq.rec);
+    LED(B_HOME, ui.view == V_ARR);
+    LED(B_SEQ, ui.view == V_CLIP);
+    LED(B_EDIT, ui.view == V_SOUND);
+    LED(B_GLO, ui.view == V_MIX || ui.global);
+    LED(B_SAVE, dirty != 0);
+    LED(B_ENV, ui.view == V_SOUND && set.lane != L_DRUMS && ui.spage >= PG_AENV && ui.spage <= PG_MENV);
+    LED(B_LFO, ui.view == V_SOUND && set.lane != L_DRUMS && (ui.spage == PG_LFO || ui.spage == PG_LFO2));
+    LED(B_OCTDN, set.oct < 3u);
+    LED(B_OCTUP, set.oct > 3u);
+    LED(B_FX, ui.view == V_FX);
+    LED(B_SCL, ui.view == V_SCL || set.scale != SC_CHROM);
+    LED(B_ARP, ui.view == V_ARP || (set.lane != L_DRUMS && set.arp[set.lane][ARP_ON]));
+#undef LED
+    for (k = 0; k < NKEYS; k++) {
+        int on = (int)(fm1_in.notes >> k & 1u);
+        if (ui.view == V_CLIP && c >= 0) {       /* what is at the cursor lights its key */
+            int key = set.lane == L_DRUMS ? pad_of_key(k) : (int)key_map[k];
+            if (key >= 0)
+                on |= clip_find((uint32_t)c, ui.ccur, ui.ccur + grid_t(), key) >= 0;
+        } else if (ui.view == V_SCL && set.scale != SC_CHROM && set.smode == SM_SNAP)
+            on |= in_scale(KEY0 + k);            /* the Scale view: the keys in key lit */
+        fm1_led_key(14u + k, on);
+    }
+}
+
+/* ------------------------------------------------------------ the MASTER pot --- */
+/* The pot is the output level, as in Felucca (its master.c, fm1-base's APP_GAIN): read once a frame (a conversion
+ * is a few µs), smoothed by 1/8 a frame in x16 fixed point (~0.13 s to settle; the ADC's last bit jitters), a dead
+ * band of 24 at each end so fully down is silence and fully up is full level on any unit, then squared for an
+ * audio taper (half way round ~ -12 dB). The result goes to the render as dsp_master_q12 (dbx_dsp.c), which ramps
+ * to it across a block. `first` takes the reading as it is (boot: no fade from full to wherever the pot sits). */
+static int32_t master_knob;              /* the pot, 0..1023 x 16 */
+
+static void master_poll(int first)
+{
+    int32_t a = fm1_adc_read(FM1_ADC_MASTER), pos;
+    if (a < 0)
+        return;                                  /* the converter timed out: keep the last level */
+    master_knob = first ? a * 16 : master_knob + (a * 16 - master_knob) / 8;
+    pos = (master_knob / 16 - 24) * 4096 / (1023 - 48);
+    pos = pos < 0 ? 0 : pos > 4096 ? 4096 : pos;
+    dsp_master_q12 = (uint32_t)(pos * pos) >> 12;
+    if (first || master_shown < 0)
+        master_shown = pos;                      /* boot: where it sits, no gauge */
+    else {
+        int32_t d = pos - master_shown;
+        if (d < 0)
+            d = -d;
+        if (d > (master_on() ? 8 : 48)) {        /* a turn (> ~1 % of the travel) wakes it; then it follows closely */
+            master_shown = pos;
+            master_t = fm1_ms ? fm1_ms : 1u;
+        }
+    }
+}
+
+/* ------------------------------------------------------------- the hooks --- */
+static void app_init(void)
+{
+    uint32_t l;
+    master_poll(1);
+    ui_theme();
+    model_load();
+    key_map_build();
+    memset(&ui, 0, sizeof ui);
+    ui.splash = 1;
+    ui.splash_t0 = fm1_ms;
+    ui.roll_base = 57;                           /* A3 .. E4 on screen */
+    ui.cgrid = 2;                                /* 1/16 */
+    ui.cspan = 8;                                /* one bar across */
+    ui.csp16 = (uint16_t)(span_goal() * 16u);
+    ui.avis16 = ARR_VIS16[set.zoom % NZA];
+    ui.azx = ui.czx = -1;
+    ui.clen = 1;
+    ui.last_note = 60;
+    ui.copy_clip = -1;
+    for (l = 0; l < NLANES; l++)
+        ui.take_pl[l] = -1;
+    seq_init();
+    draw_splash();
+}
+
+static void app_frame(void)
+{
+    int full;
+    buttons();
+    keys();
+    encoders();
+    take_follow();                               /* (first: a new pass starts new takes before its notes go in) */
+    rec_drain();
+    master_poll(0);
+    key_map_build();                             /* the octave or the scale may have moved */
+    sq.lane = set.lane;
+    sq.keys_play = 1;
+    if (ui.save_armed && fm1_ms - ui.save_t >= 3000u)
+        ui.save_armed = 0;
+    leds();
+    if (ui.splash) {                             /* the opening: a frame every ~33 ms */
+        uint32_t t = fm1_ms - ui.splash_t0;
+        if (t < SPLASH_MS) {
+            if (t / 33u != ui.splash_f || app_redraw) {
+                ui.splash_f = t / 33u;
+                app_redraw = 0;
+                draw_splash();
+            }
+            return;
+        }
+        ui.splash = 0;
+        app_redraw = 1;
+    }
+    if (app_redraw)                              /* the platform drew with its own palette: ours again */
+        ui_theme();
+    full = app_redraw;
+    app_redraw = 0;
+    draw_frame(full);
+}
+
+static const char *app_fault_name(void) { return APP_NAME " CRASH"; }
