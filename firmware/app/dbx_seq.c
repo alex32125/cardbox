@@ -92,9 +92,21 @@ static struct {
     uint32_t count_beat;         /* the count-in: ticks to its next click */
     uint32_t bar_len;            /* the ticks a bar the playhead counts in (meter_take moves it to a new meter) */
     uint8_t meter;               /* the meter it is in */
+    /* the take's pre-roll (pre_take): when each drum, key and MIDI note was last struck while not recording, in
+     * units of 256 samples (5.8 ms, bit 0 set: 0 is never), and the drum's velocity */
+    uint16_t drum_at[NDRUM], key_at[NKEYS], midi_at[128];
+    uint8_t drum_vel[NDRUM];
 } sq;
 
 static int recording(void) { return sq.rec && sq.playing && !sq.count; }
+
+/* A take's pre-roll: a hit up to PRE_UNITS (34 x 256 samples, ~200 ms) before recording began counts as played on
+ * its first tick. Players hit the downbeat a little early (after the count-in's clicks), or press a pad together
+ * with PLAY, and the main loop takes PLAY a frame later than the ISR sees the key (a full redraw is ~75 ms): that
+ * first note used to sound and not be recorded. */
+#define PRE_UNITS 34u
+static uint16_t pre_stamp(void) { return (uint16_t)((sq.samples >> 8) | 1u); }
+static int pre_fresh(uint16_t at) { return at && (uint16_t)(pre_stamp() - at) <= PRE_UNITS; }
 
 static __attribute__((noinline)) void rec_push(uint32_t lane, uint32_t key, uint32_t vel, uint32_t abs, uint32_t len)
 {
@@ -131,6 +143,46 @@ static __attribute__((noinline)) void rec_flush(void)
             rec_push(sq.midi_on[k] - 1u, k, sq.midi_vel[k], sq.midi_start[k], len ? len : 1u);
             sq.midi_start[k] = 0xFFFFFFFFu;
         }
+}
+
+/* Recording has just begun (PLAY with REC, the count-in's end, REC while playing): the pre-roll's hits into the take
+ * at the playhead (a drum as a hit; a synth note still held from here, as if struck now). A rare path: noinline. */
+static __attribute__((noinline)) void pre_take(void)
+{
+    uint32_t k;
+    for (k = 0; k < NDRUM; k++) {
+        if (pre_fresh(sq.drum_at[k])) {
+            rec_push(L_DRUMS, k, sq.drum_vel[k], sq.pos, 0);
+            sq.live_tick[k] = sq.pos;
+        }
+        sq.drum_at[k] = 0;
+    }
+    for (k = 0; k < NKEYS; k++) {
+        if (sq.key_on[k] && sq.key_lane[k] != L_DRUMS && sq.key_start[k] == 0xFFFFFFFFu && pre_fresh(sq.key_at[k])) {
+            sq.key_start[k] = sq.pos;
+            sq.live_tick[NDRUM + sq.key_lane[k] - 1u] = sq.pos;
+        }
+        sq.key_at[k] = 0;
+    }
+    for (k = 0; k < 128u; k++) {
+        if (sq.midi_on[k] && sq.midi_on[k] - 1u != L_DRUMS && sq.midi_start[k] == 0xFFFFFFFFu &&
+            pre_fresh(sq.midi_at[k])) {
+            sq.midi_start[k] = sq.pos;
+            sq.live_tick[NDRUM + sq.midi_on[k] - 2u] = sq.pos;
+        }
+        sq.midi_at[k] = 0;
+    }
+}
+
+/* End of a block: whether a take is running now; one that has just begun gets the pre-roll's hits. Its own call
+ * (not inlined into app_audio): there the compiler laid the rare branch out before the block's loop and jumped back
+ * to it, which made the whole loop count twice in the ISR's cost (tests/target_budget.py). */
+static __attribute__((noinline)) void rec_edge(void)
+{
+    uint8_t r = (uint8_t)recording();
+    if (r && !sq.was_rec)
+        pre_take();
+    sq.was_rec = r;
 }
 
 /* the loader's SysEx dump (dbx_ui.c dump_frame): bytes from the main loop, sent from here as USB-MIDI SysEx packets
@@ -355,6 +407,9 @@ static __attribute__((noinline)) void live_drum(uint32_t d, uint32_t vel)
     if (recording()) {
         rec_push(L_DRUMS, d, vel, sq.pos, 0);
         sq.live_tick[d] = sq.pos;
+    } else {
+        sq.drum_at[d] = pre_stamp();             /* the pre-roll, in case recording starts right after */
+        sq.drum_vel[d] = (uint8_t)vel;
     }
 }
 
@@ -408,6 +463,7 @@ static void keys_block(void)
             sq.key_lane[k] = (uint8_t)lane;
             sq.key_note[k] = (uint8_t)note;
             sq.key_start[k] = recording() ? sq.pos : 0xFFFFFFFFu;
+            sq.key_at[k] = pre_stamp();
             live_on(lane, (uint32_t)note, set.key_vel);
         }
     }
@@ -483,6 +539,7 @@ static __attribute__((noinline)) void midi_in_one(uint32_t pkt, uint32_t src)
             sq.midi_on[d1] = (uint8_t)(lane + 1u);
             sq.midi_vel[d1] = (uint8_t)d2;
             sq.midi_start[d1] = recording() ? sq.pos : 0xFFFFFFFFu;
+            sq.midi_at[d1] = pre_stamp();
             live_on(lane, d1, d2);
         }
     } else if (st == 0x80u || st == 0x90u) {
@@ -740,7 +797,7 @@ static void app_audio(int32_t *out, uint32_t n)
     transport_block(n);
     if (dumpq_r != dumpq_w)
         sysex_block();
-    sq.was_rec = (uint8_t)recording();
+    rec_edge();
     dsp_render(out, n);
 }
 

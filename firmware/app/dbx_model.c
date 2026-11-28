@@ -16,16 +16,21 @@
 #define NSYN 4u
 #define TPQ 96u                  /* ticks per quarter: MIDI clock (24 PPQN) x 4 */
 #define T16 (TPQ / 4u)           /* ticks per 16th */
-/* the time signature (Global: TIME SIG, set.meter, per song): the beats a bar and the beat's length. Only meters
- * whose bar is a whole number of quarters, so a song exports to a DAW grid exactly (OpenMelodies counts quarters).
- * A bar is TPB ticks (192 .. 576), a beat TPBEAT (a quarter, or an eighth in x/8). Set by the audio ISR when the
- * song's meter changes (meter_take, dbx_seq.c: the playhead moves with it), and before the audio starts (meter_now);
- * the main loop only reads them. The stored values are indexes: append only. */
-enum { MT_44, MT_34, MT_24, MT_54, MT_68, MT_128, NMETER };
-static const char *const METER_NAME[NMETER] = {"4/4", "3/4", "2/4", "5/4", "6/8", "12/8"};
-static const uint8_t METER_BEATS[NMETER] = {4, 3, 2, 5, 6, 12};
-static const uint8_t METER_UNIT[NMETER] = {96, 96, 96, 96, 48, 48};   /* ticks a beat */
-#define TPB_MAX 576u
+/* the time signature (Global: TIME SIG, set.meter, per song): the beats a bar and the beat's length, 2/4 .. 7/4
+ * and 3/8 .. 12/8. A bar is TPB ticks (144 .. 672), a beat TPBEAT (a quarter, or an eighth in x/8); an odd x/8 bar
+ * ends on an eighth, which the export carries as it is (a MIDI file's bar is any number of eighths). Set by the
+ * audio ISR when the song's meter changes (meter_take, dbx_seq.c: the playhead moves with it), and before the audio
+ * starts (meter_now); the main loop only reads them. The stored values are indexes: append only (the first six
+ * are from v0.2; METER_ORDER is the order TIME SIG shows them in). */
+enum { MT_44, MT_34, MT_24, MT_54, MT_68, MT_128,
+       MT_64, MT_74, MT_38, MT_58, MT_78, MT_98, MT_108, MT_118, NMETER };
+static const char *const METER_NAME[NMETER] = {"4/4", "3/4", "2/4", "5/4", "6/8", "12/8",
+                                               "6/4", "7/4", "3/8", "5/8", "7/8", "9/8", "10/8", "11/8"};
+static const uint8_t METER_BEATS[NMETER] = {4, 3, 2, 5, 6, 12, 6, 7, 3, 5, 7, 9, 10, 11};
+static const uint8_t METER_UNIT[NMETER] = {96, 96, 96, 96, 48, 48, 96, 96, 48, 48, 48, 48, 48, 48};   /* ticks a beat */
+static const uint8_t METER_ORDER[NMETER] = {MT_24, MT_34, MT_44, MT_54, MT_64, MT_74, MT_38,
+                                            MT_58, MT_68, MT_78, MT_98, MT_108, MT_118, MT_128};
+#define TPB_MAX 672u
 static volatile uint32_t tpb_now = 384u, tpbeat_now = 96u;
 #define TPB tpb_now              /* ticks per bar, in the song's meter */
 #define TPBEAT tpbeat_now        /* ticks per beat (the metronome, the beat lines, bar.beat) */
@@ -275,9 +280,13 @@ typedef struct {
     uint8_t root, scale, smode, song;           /* scale lock: root 0..11 (C..B), SC_*, SM_*; the library's song
                                                  * number this one is (1..NSONG, 0: none; was 0) */
     uint8_t arp[NLANES][8];                     /* per lane (synths): ARP_* (dbx_seq.c) */
-    uint8_t rev[4];                             /* the reverb: size, damp, width, _ (FXPAR[9..11]) */
+    uint8_t rev[4];                             /* the reverb: size, damp, width (FXPAR[9..11]), then BUSTED */
     uint8_t rsend[NLANES];                      /* per lane: reverb send */
 } set_t;
+/* The reverb's spare byte (0 in every record before v0.3) is the busted flag: the battery ran short and the song
+ * was saved for it (dbx_ui.c short_stack), so the next opening deals the BUSTED card first. It is not the song's:
+ * a library song's load keeps the unit's own (lib_load) and SongMaker's import reads only size, damp and width. */
+#define BUSTED rev[3]
 
 /* the FX and Scale views' parameters, in the order of their pages (dbx_ui.c) */
 enum { DT_16, DT_8, DT_8D, DT_4, DT_4D, DT_2, NDT };
@@ -386,7 +395,7 @@ static void set_check(void)                     /* every loaded value in range (
     }
     for (i = 0; i < 3u; i++)
         set.rev[i] = clamp_u8(set.rev[i], 0, FXPAR[9u + i].max, FXPAR[9u + i].def);
-    set.rev[3] = 0;
+    set.BUSTED = set.BUSTED != 0;
     for (i = 0; i < 4u; i++)
         set.dly[i] = clamp_u8(set.dly[i], 0, FXPAR[i].max, FXPAR[i].def);
     set.root = clamp_u8(set.root, 0, 11, 0);
@@ -757,7 +766,7 @@ static void demo_song(void)
     static const uint8_t MEL[10][3] = {{0, 69, 2}, {2, 72, 2}, {4, 76, 4}, {10, 74, 2}, {12, 72, 2},
                                        {16, 71, 2}, {18, 72, 2}, {20, 74, 6}, {28, 72, 2}, {30, 69, 2}};
     static const uint8_t PAD[2][3] = {{57, 60, 64}, {53, 57, 60}};
-    uint8_t ch[NLANES], keep[4] = {set.clock, set.notes_out, set.key_vel, set.countin};
+    uint8_t ch[NLANES], keep[5] = {set.clock, set.notes_out, set.key_vel, set.countin, set.BUSTED};
     int c;
     uint32_t i, k;
     memcpy(ch, set.ch, sizeof ch);
@@ -768,6 +777,7 @@ static void demo_song(void)
     set.notes_out = keep[1];
     set.key_vel = keep[2];
     set.countin = keep[3];
+    set.BUSTED = keep[4];
     set.bpm = 112;
     set.metro = 0;
     set.loop_a = 0;
@@ -1183,7 +1193,7 @@ static void lr_read_into(void *dst, uint32_t have)   /* a u16 length, then that 
  * Nothing is stored until SAVE. */
 static int lib_load(uint32_t k)
 {
-    uint8_t ch[NLANES], keep[5], b[4];
+    uint8_t ch[NLANES], keep[6], b[4];
     uint32_t i, n, nl[NLANES], c;
     if (!lib_scanned)
         lib_scan();
@@ -1203,6 +1213,7 @@ static int lib_load(uint32_t k)
     keep[2] = set.key_vel;
     keep[3] = set.countin;
     keep[4] = set.oct;
+    keep[5] = set.BUSTED;
     song_clear();                                /* the clips emptied first: a block may be reading them */
     model_defaults();
     lr_read_into(&set, sizeof set);
@@ -1212,6 +1223,7 @@ static int lib_load(uint32_t k)
     set.key_vel = keep[2];
     set.countin = keep[3];
     set.oct = keep[4];
+    set.BUSTED = keep[5];
     set_check();
     set.song = (uint8_t)k;
     meter_now();

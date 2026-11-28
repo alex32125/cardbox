@@ -98,6 +98,7 @@ static struct {
     uint32_t zoom_t;             /* the zoom's last turn (the gauge shows for a second) */
     uint32_t splash_t0, splash_f; /* the opening: since when, the shot drawn last */
     uint8_t sfx_shot;            /* the opening: the shot after the last that made its sound */
+    uint8_t busted;              /* the BUSTED card before the opening: 1 to draw, 2 drawn (since splash_t0) */
     uint8_t pop_good;            /* the message is good news (a red stamp) */
     uint8_t pop_kind;            /* the kind on screen: 0 a dealt card, 1 tape, 2 a stamp (each its own place) */
     uint8_t kf;                  /* the knob turned last (its chip rings gold for a second), since kf_t */
@@ -449,20 +450,73 @@ static int32_t batt_pct(void)                    /* ~0..100, -1 not read yet */
     return batt_raw ? (p < 0 ? 0 : p > 100 ? 100 : p) : -1;
 }
 static uint32_t charge_phase(void) { return usb_power() ? fm1_ms / 500u % 4u : 0u; }
-static uint32_t batt_sig(void) { return hsh(hsh(hsh((uint32_t)(batt_bars + 1), (uint32_t)(batt_pct() + 1)), usb_power()), charge_phase()); }
+/* short-stacked: on battery with one chip (or none) left. The last chip flashes (400 ms on, 400 ms off) */
+static int short_stacked(void) { return !usb_power() && batt_bars >= 0 && batt_bars <= 1; }
+static uint32_t batt_blink(void) { return short_stacked() ? fm1_ms / 400u & 1u : 0u; }
+static uint32_t batt_sig(void)
+{
+    return hsh(hsh(hsh(hsh((uint32_t)(batt_bars + 1), (uint32_t)(batt_pct() + 1)), usb_power()), charge_phase()),
+               batt_blink());
+}
 
-/* the battery: 22 x 11 (body, nub, three bars); gold and filling while USB powers it, red when one bar is left */
+/* The battery is the player's chip stack: 21 x 11, up to three chips seen edge on (19 x 3, a pitch of 4, from the
+ * bottom up), one a bar. Bone on battery; short-stacked (one chip) it is red and flashes, and with none left a red
+ * outline of a chip flashes where the stack stood. While USB powers the unit (and charges it) the player buys back
+ * in: gold chips stack up one at a time, 0..3, every half second. Each chip has three spots on its edge. */
+static void stack_chip(int32_t x, int32_t y, uint16_t c, uint16_t under)
+{
+    cv_rect(x, y, 19, 3, c);
+    cv_rect(x + 3, y + 1, 2, 1, under);
+    cv_rect(x + 9, y + 1, 2, 1, under);
+    cv_rect(x + 14, y + 1, 2, 1, under);
+}
 static void draw_battery(int32_t x, int32_t y, uint16_t under)
 {
     int usb = usb_power();
     uint32_t k, n = usb ? charge_phase() : batt_bars > 0 ? (uint32_t)batt_bars : 0u;
-    uint16_t c = usb ? C_GOLD : batt_bars >= 0 && batt_bars <= 1 ? C_RED : C_TEXT;
-    cv_rrect(x, y, 19, 11, 3, c, under);
-    cv_rrect(x + 2, y + 2, 15, 7, 2, under, c);
-    cv_rect(x + 19, y + 3, 2, 5, c);
-    for (k = 0; k < 3u; k++)
-        if (k < n || (!usb && batt_bars < 0 && 0))
-            cv_rect(x + 3 + (int32_t)k * 5, y + 3, 4, 5, c);
+    uint16_t c = usb ? C_GOLD : short_stacked() ? C_RED : C_TEXT;
+    if (batt_blink())                            /* the flash's dark half: the stack is gone for a moment */
+        return;
+    if (!usb && batt_bars == 0) {                /* bust: the place where the last chip stood */
+        cv_rect(x, y + 8, 19, 1, c);
+        cv_rect(x, y + 10, 19, 1, c);
+        cv_rect(x, y + 8, 1, 3, c);
+        cv_rect(x + 18, y + 8, 1, 3, c);
+        return;
+    }
+    if (!usb && batt_bars < 0)                   /* not read yet: one muted chip */
+        n = 1, c = C_MUTED;
+    for (k = 0; k < n && k < 3u; k++)
+        stack_chip(x + (k == 1u ? 2 : 0), y + 8 - (int32_t)k * 4, c, under);   /* the middle one a little off */
+}
+
+/* Short-stacked, the game says cash out: the song is saved for the player (model_save: what changed since the last
+ * SAVE), once on reaching the last chip and once more on losing it, with BUSTED set so that the next opening deals
+ * the BUSTED card (the unit may die before the player sees this one). On the last chip it waits for the transport
+ * to stop (an erase fades the audio ~50 ms); with none left it saves at once, a dropout beats a lost song. USB power
+ * starts a new hand: the next short stack saves again, and BUSTED goes (stored with the next save). */
+static uint8_t bust_saved = 4;                   /* the chip count it last saved at; 4: not this hand */
+static void short_stack(void)
+{
+    if (batt_bars < 0 || ui.splash)
+        return;
+    if (usb_power() || batt_bars >= 3) {
+        if (usb_power() && set.BUSTED) {
+            set.BUSTED = 0;
+            dirty |= DIRTY_SET;
+        }
+        bust_saved = 4;
+        return;
+    }
+    if (!short_stacked() || (uint32_t)batt_bars >= bust_saved || (batt_bars == 1 && (sq.playing || sq.rec)))
+        return;
+    bust_saved = (uint8_t)batt_bars;
+    set.BUSTED = 1;
+    dirty |= DIRTY_SET;
+    if (model_save())
+        toast("SHORT-STACKED: SAVE FAILED");
+    else
+        sparkle(batt_bars ? "SHORT-STACKED: SONG SAVED" : "LAST CHIP GONE: SONG SAVED");
 }
 static void draw_bolt(int32_t x, int32_t y, uint16_t c)   /* 7 x 15 */
 {
@@ -2317,6 +2371,33 @@ static void splash_strip(int32_t y0, uint32_t t)
     cv_blit(0, (uint32_t)y0);
 }
 
+/* The BUSTED card (BUST_MS before the opening, when the battery ran short last time and the song was saved for it:
+ * set.BUSTED, short_stack): a card dealt face up on the felt, BUSTED in red over three spilled chips, and the good
+ * news under them. Any press skips it, with the opening. A low tom sounds as it is dealt. */
+#define BUST_MS 2600u
+static void bust_strip(int32_t y0)
+{
+    static const int8_t SPILL[3][2] = {{-34, 0}, {-8, 7}, {20, -3}};   /* the chips, fallen: x, y from the middle */
+    uint32_t i;
+    cv_begin(240, 120, C_FELT);
+    card(24, 22 - y0, 192, 196, C_PAPER, C_RED, C_FELT, 3);
+    cv_text_in(24, 44 - y0, 192, &AF_W, "BUSTED", C_RED, C_PAPER);
+    for (i = 0; i < 3u; i++) {                   /* a chip seen from above: a red disc, a bone ring, a red middle */
+        int32_t cx = 120 + SPILL[i][0], cy = 128 + SPILL[i][1] - y0;
+        cv_rrect(cx - 11, cy - 11, 22, 22, 11, C_RED, C_PAPER);
+        cv_rrect(cx - 7, cy - 7, 14, 14, 7, C_PAPER, C_RED);
+        cv_rrect(cx - 5, cy - 5, 10, 10, 5, C_RED, C_PAPER);
+    }
+    cv_text_in(24, 160 - y0, 192, &AF_M, "YOUR SONG WAS SAVED", C_INK, C_PAPER);
+    cv_text_in(24, 186 - y0, 192, &AF_S, "CHARGE UP TO BUY BACK IN", C_MUTED, C_PAPER);
+    cv_blit(0, (uint32_t)y0);
+}
+static void draw_bust(void)
+{
+    bust_strip(0);
+    bust_strip(120);
+}
+
 static void draw_splash(void)
 {
     uint32_t t = fm1_ms - ui.splash_t0 < SPLASH_MS ? fm1_ms - ui.splash_t0 : SPLASH_MS;
@@ -2774,7 +2855,8 @@ static void step_enter(uint32_t key)             /* a key (synth: a note, drums:
             toast("NO ROOM HERE");
             return;
         }
-        ui.ccur = 0;
+        ui.ccur = (uint16_t)(ui.ccur % TPB);     /* the note where the cursor is in the bar (it used to go to the
+                                                  * bar's first step: a new lane's first note always landed on 1) */
     }
     e = clip_find((uint32_t)c, ui.ccur, ui.ccur + grid_t(), (int)key);
     if (e >= 0) {                                /* already there: removed, the cursor stays */
@@ -2957,11 +3039,16 @@ static void enc_global(int32_t d)
 {
     switch (ui.gsel) {
     case 0: set.bpm = (uint8_t)clampi(set.bpm + d, 40, 240); break;
-    case 1:                                      /* the song's meter: the ISR moves the playhead to it */
-        set.meter = (uint8_t)clampi(set.meter + d, 0, NMETER - 1);
+    case 1: {                                    /* the song's meter, in METER_ORDER: the ISR moves the playhead */
+        int o = 0, i;
+        for (i = 0; i < (int)NMETER; i++)
+            if (METER_ORDER[i] == set.meter)
+                o = i;
+        set.meter = METER_ORDER[clampi(o + d, 0, NMETER - 1)];
         meter_now();
         model_gen++;
         break;
+    }
     case 2: set.swing = (uint8_t)clampi(set.swing + d, 50, 75); break;
     case 3: set.quant = (uint8_t)clampi(set.quant + d, 0, NQ - 1); break;
     case 4: set.metro = d > 0; break;
@@ -3701,7 +3788,13 @@ static void app_init(void)
     for (l = 0; l < NLANES; l++)
         ui.take_pl[l] = -1;
     seq_init();
-    draw_splash();
+    if (set.BUSTED) {                            /* the battery ran out last time: the card first, then forgotten */
+        set.BUSTED = 0;
+        store_save(SLOT_SET, APP_ID, &set, sizeof set);   /* (just loaded: nothing unsaved goes with it) */
+        ui.busted = 1;
+        draw_bust();
+    } else
+        draw_splash();
 }
 
 static void app_frame(void)
@@ -3714,6 +3807,7 @@ static void app_frame(void)
     rec_drain();
     master_poll(0);
     batt_poll();
+    short_stack();
     clock_follow();
     dump_frame();
     key_map_build();                             /* the octave or the scale may have moved */
@@ -3722,6 +3816,24 @@ static void app_frame(void)
     if (ui.save_armed && fm1_ms - ui.save_t >= 3000u)
         ui.save_armed = 0;
     leds();
+    if (ui.splash && ui.busted) {                /* the BUSTED card, then the opening from its start */
+        if (fm1_ms - ui.splash_t0 < BUST_MS) {
+            if (ui.busted == 1u) {
+                sq.sfx_vel = 90;
+                RING_PUBLISH();
+                sq.sfx_req = 1u << 5;            /* a low tom */
+                ui.busted = 2;
+            }
+            if (app_redraw) {
+                app_redraw = 0;
+                draw_bust();
+            }
+            return;
+        }
+        ui.busted = 0;
+        ui.splash_t0 = fm1_ms;
+        ui.splash_f = 0;
+    }
     if (ui.splash) {                             /* the opening: a frame every ~33 ms */
         uint32_t t = fm1_ms - ui.splash_t0;
         if (t < SPLASH_MS) {

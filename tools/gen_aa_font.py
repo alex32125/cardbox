@@ -50,7 +50,7 @@ L_CHARS = " #+-./0123456789ABCDEFGHIJKLMNOPQRSTUVWXY"
 # Bebas Neue (SIL OFL 1.1, the heist look's display face): capitals only (it has no lowercase; fold() maps a..z to
 # them). V 18 px the chips' values, T 23 px the bar's titles, H 46 px names and stamps, W 68 px the opening's word
 B_CHARS = " #%+-./0123456789:?ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-W_CHARS = " 0ABCDORX"
+W_CHARS = " 0ABCDEORSTUX"
 
 
 def preset(name):

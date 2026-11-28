@@ -41,10 +41,20 @@ every lane can also send its notes out over USB-MIDI.
 - **The bar:** the lane's suit and name, the title (the view's, or the page's where pages are cards), the position,
   the battery and the transport. For a second after a turn it shows MASTER (a speaker and ten chips) or the zoom in
   place of the title.
-- **Battery:** the battery's reading (ADC channel 3) in 0..3 bars by the stock firmware's thresholds, red at one
-  bar. The FM-1 has no charger line: while a USB host powers it (and charges the battery) the icon turns gold with
-  a bolt and fills in turn. Global's last line is the battery check: the bars, USB POWER or ON BATTERY, and a rough
-  percentage (it reads high while charging).
+- **Battery: the chip stack.** The battery's reading (ADC channel 3) in 0..3 bars by the stock firmware's thresholds,
+  drawn as a stack of 0..3 poker chips seen edge on (bone). **Short-stacked** (one chip left, on battery) the chip is
+  red and flashes; with none left a red outline flashes where it stood. The FM-1 has no charger line: while a USB
+  host powers it (and charges the battery) the player **buys back in**: gold chips stack up one at a time beside a
+  gold bolt. Global's last line is the battery check: the stack, USB POWER or ON BATTERY, and a rough percentage (it
+  reads high while charging).
+- **Cash out before you bust:** on reaching the last chip the song is saved for the player (what changed since the
+  last SAVE; a stamp says SHORT-STACKED: SONG SAVED), once the transport is stopped (a flash erase fades the audio
+  ~50 ms); on losing the last chip it saves again at once, even while playing (LAST CHIP GONE: SONG SAVED). Each
+  saves once a hand; USB power (or a full stack) starts a new hand. A save also sets the busted flag (the settings'
+  spare reverb byte, 0 in older records; a library song's load keeps the unit's own), so the **next power-on deals a
+  BUSTED card** first: BUSTED, three spilled chips, YOUR SONG WAS SAVED (2.6 s, a low tom; any press skips it with
+  the opening). It is dealt once: cleared in flash as it shows, and by USB power with the next save. The FM-1 cannot
+  tell a dead battery from its power switch, so a unit switched off while short-stacked shows it too.
 - **Arrangement (a timeline):** each lane is a band of felt with thin lines at the bars (brighter every four, the beats
   when zoomed in); clips are rounded blocks in a dimmed lane colour with a solid strip of it along the top and their
   notes sketched in light dashes; the lane chips show a line icon (four pads for the drums, or the synth's waveform)
@@ -81,7 +91,7 @@ every lane can also send its notes out over USB-MIDI.
 
 - **Output:** stereo, 44.1 kHz, integer/fixed-point DSP (no doubles). No audio input on the FM-1.
 - **Drums lane (8 voices, one per drum, retriggered):** analog-style synthesized kick, snare, clap, closed hat, open
-  hat, low tom, high tom, rim. Four pages per drum: DRUM (TUNE, DECAY, TONE, LEVEL), SHAPE (SNAP/NOISE, DRIVE, PAN,
+  hat, low tom, high tom, rim, balanced at the same LEVEL (the kick +3 dB, the clap -7 dB against the raw voice). Four pages per drum: DRUM (TUNE, DECAY, TONE, LEVEL), SHAPE (SNAP/NOISE, DRIVE, PAN,
   VELO), SWEEP (pitch SWEEP amount and SWP TIME, NOISE COL, CHOKE group OFF/A/B/C: a hit fades the others in its
   group out in ~4 ms; the hats are in A by default) and TONE 2 (a second sine, a fifth up by default, its level and
   T2 PITCH). Velocity scales level and tone.
@@ -129,8 +139,10 @@ every lane can also send its notes out over USB-MIDI.
 ## Timing and sequencing
 
 - Tempo 40..240 BPM, swing 50..75 % on 1/16.
-- **Time signature (Global: TIME SIG, per song):** 4/4, 3/4, 2/4, 5/4, 6/8, 12/8 (meters of whole quarters, so a
-  song exports to a DAW's grid exactly). A bar is 192..576 ticks; the beat is a quarter, or an eighth in x/8: the
+- **Time signature (Global: TIME SIG, per song):** 2/4, 3/4, 4/4, 5/4, 6/4, 7/4, 3/8, 5/8, 6/8, 7/8, 9/8, 10/8,
+  11/8, 12/8, in that order on the knob (stored as indexes: the first six as in v0.2, the rest appended; an odd x/8
+  bar ends on an eighth, which a MIDI file carries as it is). A bar is 144..672 ticks; the beat is a quarter, or an
+  eighth in x/8: the
   metronome, the count-in, the beat lines and bar.beat follow it. Clips keep their bars; changing the meter while
   playing keeps the playhead's place in its bar. Stored in the settings' reserved byte (`meter`, 0 = 4/4, so older
   records load as 4/4).
@@ -142,7 +154,9 @@ every lane can also send its notes out over USB-MIDI.
   playhead to the bar where recording ends (a STOP within the first beat of a bar does not add that bar), so a take
   ending in rests or with a rest bar in the middle stays one clip of its full length. In a loop range, recording
   overdubs each pass, and the take covers the loop. Synth note lengths come from key release; a note held over bar
-  lines keeps its length, and notes still held at STOP (or REC off) are written up to that point.
+  lines keeps its length, and notes still held at STOP (or REC off) are written up to that point. Pre-roll: a hit up
+  to ~200 ms before recording begins (just before the count-in's downbeat, together with PLAY, or before REC while
+  playing) is recorded on the take's first tick; a synth note struck then and still held starts there.
 - MIDI clock: internal (sends clock, start, stop, song position over USB) or follows USB or TRS clock in.
 - **New song (HOME+EDIT, twice within 3 s; the first press asks, as red tape):** every clip and placement goes, the
   loop returns to bars 1..4 and the cursor to bar 1; the sounds, mixer, tempo and Global's settings stay. Nothing is
@@ -248,9 +262,22 @@ Added (2026-11-27), each covered by tests/app_test.c (songs_test):
   a power cycle, SAVE updating a library song's copy, half a newer save left by a power loss.
 - **Time signature:** Global's TIME SIG row (the rows now scroll: nine), 3/4 and 6/8 bars, the playhead kept in its
   bar when the meter changes while playing.
+
+Added (2026-11-28), each covered by tests/app_test.c:
+- **Fourteen time signatures:** TIME SIG walks 2/4 .. 7/4 then 3/8 .. 12/8 and stops at both ends; 7/4 (672
+  ticks), 3/8 (144), 7/8 (336).
+- **Fixes:** the take's pre-roll (a kick just before the count-in ends, a pad together with PLAY: recorded on 1.1.1;
+  one half a second before: not); step record on an empty bar writes at the cursor, not on the bar's first step;
+  the drum kit's balance (kick up, clap down).
 - **SEND:** the dump checked byte for byte against the stream; written to build/shots/demo_song.syx, which
   SongMaker's importer (js/io/cardbox-import.js) reads back to the same song.
 - **The opening's sounds:** eleven hits, ringing out to exact silence.
+
+Added (2026-11-28, v0.3), covered by tests/app_test.c (battery):
+- **The chip stack:** three chips on battery; short-stacked while playing waits for STOP, then saves once with the
+  busted flag; the last chip flashes red; losing it saves again at once, even playing, and outlines its place; the
+  next power-on deals the BUSTED card, clears it in flash, then plays the opening from its start; the power-on after
+  that has no card; USB power clears the flag and stacks gold chips. Screens: build/shots/batt_*.png.
 
 ## Open questions
 

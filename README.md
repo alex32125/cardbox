@@ -8,7 +8,7 @@
 </p>
 
 <p align="center">
-  <img alt="version 0.2" src="https://img.shields.io/badge/version-0.2-e2262e?style=flat-square">
+  <img alt="version 0.3" src="https://img.shields.io/badge/version-0.3-e2262e?style=flat-square">
   <img alt="status: early beta" src="https://img.shields.io/badge/status-early%20beta-e8ba4a?style=flat-square">
   <img alt="licence GPL-3.0" src="https://img.shields.io/badge/licence-GPL--3.0-125c3e?style=flat-square">
   <img alt="for the M-VAVE FM-1" src="https://img.shields.io/badge/for-M--VAVE%20FM--1-e8ba4a?style=flat-square">
@@ -16,13 +16,13 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/alex32125/cardbox/releases/download/v0.2/cardbox_v0.2.fwsc"><img alt="Download the firmware, v0.2 beta" src="https://img.shields.io/badge/download%20firmware-v0.2%20beta-e2262e?style=for-the-badge"></a>
-  <a href="https://github.com/alex32125/cardbox/releases/tag/v0.2"><img alt="Release notes for v0.2" src="https://img.shields.io/badge/release%20notes-v0.2-125c3e?style=for-the-badge"></a><br>
-  <sub>⬇️ <a href="https://github.com/alex32125/cardbox/releases/download/v0.2/cardbox_v0.2.fwsc"><code>cardbox_v0.2.fwsc</code></a> · 596 KB · early beta</sub>
+  <a href="https://github.com/alex32125/cardbox/releases/download/v0.3/cardbox_v0.3.fwsc"><img alt="Download the firmware, v0.3 beta" src="https://img.shields.io/badge/download%20firmware-v0.3%20beta-e2262e?style=for-the-badge"></a>
+  <a href="https://github.com/alex32125/cardbox/releases/tag/v0.3"><img alt="Release notes for v0.3" src="https://img.shields.io/badge/release%20notes-v0.3-125c3e?style=for-the-badge"></a><br>
+  <sub>⬇️ <a href="https://github.com/alex32125/cardbox/releases/download/v0.3/cardbox_v0.3.fwsc"><code>cardbox_v0.3.fwsc</code></a> · 596 KB · early beta</sub>
 </p>
 
 > [!WARNING]
-> **Version 0.2: early beta.** Cardbox is young. Expect rough edges and changes between versions, and back up
+> **Version 0.3: early beta.** Cardbox is young. Expect rough edges and changes between versions, and back up
 > anything you care about. Read [Safety](#%EF%B8%8F-safety) before you install it on your FM-1: the unit has one
 > firmware bank and no recovery button. Found a bug? [Open an issue](https://github.com/alex32125/cardbox/issues). 🙏
 
@@ -66,6 +66,21 @@ when you get home you rebuild the whole thing in your DAW. Cardbox skips all tha
 
 So you can **sketch a whole song on the couch**, plug in, press play, and it's in your DAW as five clean MIDI
 tracks, in time. 🎉
+
+## 🆕 New in 0.3
+
+- **Your battery is your chip stack.** The battery icon is a stack of up to three poker chips, one chip lost at each
+  step down. On the last chip you're **short-stacked**: it turns red and flashes.
+- **Cash out before you bust:** reaching the last chip saves your song for you (once you stop playing), and losing it
+  saves again right away. A stamp tells you it happened.
+- **BUSTED, your song was saved:** if the battery ran out, the next start deals a BUSTED card before the opening,
+  so you know your work is safe.
+- **Buying back in:** while USB powers (and charges) the FM-1, gold chips stack back up one at a time.
+- **14 time signatures:** TIME SIG now walks 2/4 to 7/4, then 3/8 to 12/8 (7/8, 9/8, 11/8 and friends). Songs from
+  v0.2 keep theirs, and SongMaker imports every one.
+- **Fixes:** a hit just before recording starts (the count-in's downbeat, a pad pressed with PLAY) lands on the
+  take's first tick instead of getting lost; step record on an empty bar writes at the cursor; the drum kit is
+  better balanced (kick up, clap down).
 
 ## 🆕 New in 0.2
 
@@ -131,18 +146,18 @@ sh web/emu/build.sh && python3 -m http.server -d build/emu 8000   # then open ht
 
 **2. On your FM-1 (early beta):** read [Safety](#%EF%B8%8F-safety) first, then:
 
-1. **Download** [`cardbox_v0.2.fwsc`](https://github.com/alex32125/cardbox/releases/download/v0.2/cardbox_v0.2.fwsc)
-   from the [v0.2 release](https://github.com/alex32125/cardbox/releases/tag/v0.2). Its SHA-256 is in
+1. **Download** [`cardbox_v0.3.fwsc`](https://github.com/alex32125/cardbox/releases/download/v0.3/cardbox_v0.3.fwsc)
+   from the [v0.3 release](https://github.com/alex32125/cardbox/releases/tag/v0.3). Its SHA-256 is in
    `SHA256SUMS.txt` next to it.
 2. **Install** it over USB (needs `pip3 install mido python-rtmidi`):
 
    ```sh
-   python3 tools/fm1_install.py cardbox_v0.2.fwsc
+   python3 tools/fm1_install.py cardbox_v0.3.fwsc
    ```
 
-3. The opening shows **v0.2** when it starts. That's Cardbox! 🃏
+3. The opening shows **v0.3** when it starts. That's Cardbox! 🃏
 
-Prefer to build it yourself? `./build.sh --release 0.2` makes the same package (see [Build from source](#%EF%B8%8F-build-from-source)).
+Prefer to build it yourself? `./build.sh --release 0.3` makes the same package (see [Build from source](#%EF%B8%8F-build-from-source)).
 
 Changed your mind? `python3 tools/fm1_install.py --stock` puts M-VAVE's official firmware back.
 

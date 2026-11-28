@@ -76,16 +76,21 @@ typedef struct {
     float hz, sweep, pdecay, adecay, noise, nlp;   /* base pitch, pitch sweep (x base), its decay s, amp decay s,
                                                     * noise mix, noise colour (0 dark .. 1 bright) */
     uint8_t hp, bursts;                            /* noise high-passed (hats); clap bursts */
+    float lvl;                                     /* the kit's balance at LEVEL 100 (below) */
 } drum_model_t;
+/* The balance: at the same LEVEL the clap (full-band noise, struck three times) sounded far louder than the kick,
+ * whose energy is at 50 Hz where ears and small speakers hear least (measured: ~-11 dB RMS each over their first
+ * 150 ms, the kick's almost all below 120 Hz). The clap is taken down 7 dB to sit with the snare, the kick up 3 dB
+ * (after its soft clip: no extra distortion in the voice). */
 static const drum_model_t DRUM_MODEL[NDRUM] = {
-    {50.0f, 3.0f, 0.030f, 0.40f, 0.02f, 0.30f, 0, 0},     /* kick */
-    {185.0f, 1.0f, 0.020f, 0.18f, 0.65f, 0.70f, 0, 0},    /* snare */
-    {1100.0f, 0.0f, 0.010f, 0.20f, 1.00f, 0.60f, 0, 3},   /* clap */
-    {0.0f, 0.0f, 0.010f, 0.05f, 1.00f, 0.90f, 1, 0},      /* closed hat */
-    {0.0f, 0.0f, 0.010f, 0.40f, 1.00f, 0.90f, 1, 0},      /* open hat */
-    {105.0f, 0.7f, 0.050f, 0.32f, 0.05f, 0.40f, 0, 0},    /* low tom */
-    {170.0f, 0.7f, 0.040f, 0.26f, 0.05f, 0.40f, 0, 0},    /* high tom */
-    {820.0f, 0.3f, 0.004f, 0.03f, 0.15f, 0.80f, 0, 0},    /* rim */
+    {50.0f, 3.0f, 0.030f, 0.40f, 0.02f, 0.30f, 0, 0, 1.41f},     /* kick (+3 dB) */
+    {185.0f, 1.0f, 0.020f, 0.18f, 0.65f, 0.70f, 0, 0, 1.00f},    /* snare */
+    {1100.0f, 0.0f, 0.010f, 0.20f, 1.00f, 0.60f, 0, 3, 0.45f},   /* clap (-7 dB) */
+    {0.0f, 0.0f, 0.010f, 0.05f, 1.00f, 0.90f, 1, 0, 1.00f},      /* closed hat */
+    {0.0f, 0.0f, 0.010f, 0.40f, 1.00f, 0.90f, 1, 0, 1.00f},      /* open hat */
+    {105.0f, 0.7f, 0.050f, 0.32f, 0.05f, 0.40f, 0, 0, 1.00f},    /* low tom */
+    {170.0f, 0.7f, 0.040f, 0.26f, 0.05f, 0.40f, 0, 0, 1.00f},    /* high tom */
+    {820.0f, 0.3f, 0.004f, 0.03f, 0.15f, 0.80f, 0, 0, 1.00f},    /* rim */
 };
 
 typedef struct {
@@ -122,7 +127,7 @@ static FM1_FPU __attribute__((noinline)) void drum_trig(uint32_t d, uint32_t vel
                ex2(((float)p[DP_T2PITCH] - 64.0f) * (1.0f / 32.0f)) * (1.0f / (float)FS);
     v->ph2 = 0.0f;
     v->hp = m->hp;
-    v->gain = vg * (float)p[DP_LEVEL] * (1.0f / 100.0f);
+    v->gain = vg * (float)p[DP_LEVEL] * (1.0f / 100.0f) * m->lvl;
     v->drive = 1.0f + (float)p[DP_DRIVE] * (4.0f / 127.0f);
     v->l = clampf(2.0f - 2.0f * pan, 0.0f, 1.0f);
     v->r = clampf(2.0f * pan, 0.0f, 1.0f);

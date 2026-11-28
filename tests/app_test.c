@@ -923,6 +923,69 @@ static void finish_features(void)
     press(B_REC);
     set.countin = 0;
 
+    /* the take's pre-roll: a first hit a little early is recorded on the take's first tick, not lost */
+    fresh();
+    set.metro = 0;
+    set.countin = 1;
+    set.loop_a = set.loop_b = 0;
+    press(B_REC);
+    press(B_PLAY);
+    host_render(buf, CTL);                       /* the count-in starts */
+    for (i = 0; sq.count > 10u && i < 20000u; i++)   /* to ~50 ms before its end */
+        host_render(buf, CTL);
+    fm1_in.notes |= 1u;                          /* the kick pad, early */
+    host_render(buf, CTL);
+    fm1_in.notes &= ~1u;
+    play_to(TPQ);
+    c = pl_at(L_DRUMS, 0) >= 0 ? (int)arr.pl[L_DRUMS][pl_at(L_DRUMS, 0)].clip - 1 : -1;
+    check("pre-roll: a kick ~50 ms before the count-in ends goes in on 1.1.1",
+          c >= 0 && live_events(c) == 1u && clip_find((uint32_t)c, 0, 1, 0) >= 0);
+    press(B_PLAY);
+    press(B_REC);
+    set.countin = 0;
+
+    fresh();
+    set.metro = 0;
+    set.loop_a = set.loop_b = 0;
+    press(B_REC);
+    fm1_in.notes |= 1u;                          /* the pad a moment before PLAY reaches the transport */
+    host_render(buf, CTL * 8u);
+    fm1_in.notes &= ~1u;
+    host_render(buf, CTL * 8u);
+    press(B_PLAY);
+    play_to(TPQ);
+    c = pl_at(L_DRUMS, 0) >= 0 ? (int)arr.pl[L_DRUMS][pl_at(L_DRUMS, 0)].clip - 1 : -1;
+    check("pre-roll: a pad struck together with PLAY (seen ~45 ms before it) is the take's first note",
+          c >= 0 && live_events(c) == 1u && clip_find((uint32_t)c, 0, 1, 0) >= 0);
+    press(B_PLAY);
+    press(B_REC);
+
+    fresh();
+    set.metro = 0;
+    set.loop_a = set.loop_b = 0;
+    press(B_REC);
+    fm1_in.notes |= 1u;
+    host_render(buf, CTL * 4u);
+    fm1_in.notes &= ~1u;
+    render(CTL * 704u);                          /* ~510 ms later: too long before to belong to the take */
+    press(B_PLAY);
+    play_to(TPQ);
+    check("pre-roll: a pad half a second before PLAY is not recorded", pl_at(L_DRUMS, 0) < 0);
+    press(B_PLAY);
+    press(B_REC);
+
+    /* step record on an empty bar with the cursor past its first step: the note where the cursor is */
+    fresh();
+    press(B_SEQ);
+    check("step record: the Clip view of an empty bar", ui.view == V_CLIP && cur_clip() < 0 && ui.ccur == 0u);
+    host_turn(EN_SELECT, 8);                     /* 1/16 grid: the cursor on beat 3 */
+    host_frame();
+    tap_key(2);                                  /* the snare pad */
+    check("a pad on an empty bar with the cursor on beat 3: the new clip's snare on beat 3, not on 1",
+          set.lane == L_DRUMS && cur_clip() >= 0 && clips[cur_clip()].n == 1u &&
+          clips[cur_clip()].ev[0].tick == 8u * T16 && ui.ccur == 9u * T16);
+    press(B_SEQ);
+
     /* MIDI clock in */
     fresh();
     set.metro = 0;
@@ -1910,14 +1973,39 @@ static void songs_test(void)
     host_turn(EN_SELECT, 1);
     host_frame();
     check("Global: the second row is TIME SIG, 4/4", ui.gsel == 1u && str_eq(GROW_NAME[1], "TIME SIG"));
+    host_turn(EN_K1, -1);
+    host_frame();
+    check("Global: KNOB down turns it to 3/4, a bar 288 ticks", set.meter == MT_34 && TPB == 288u && TPBEAT == 96u);
+    host_turn(EN_K1, -5);
+    host_frame();
+    check("Global: 2/4 is the first (the knob stops there)", set.meter == MT_24 && TPB == 192u);
+    host_turn(EN_K1, 5);
+    host_frame();
+    check("Global: up through 4/4, 5/4, 6/4 to 7/4: a bar of 672 ticks", set.meter == MT_74 && TPB == 672u &&
+          TPBEAT == 96u && TPB <= TPB_MAX);
     host_turn(EN_K1, 1);
     host_frame();
-    check("Global: KNOB turns it to 3/4, a bar 288 ticks", set.meter == MT_34 && TPB == 288u && TPBEAT == 96u);
-    host_turn(EN_K1, 3);
-    host_frame();
-    host_frame();
+    check("Global: after 7/4 the eighths, 3/8: 144 ticks", set.meter == MT_38 && TPB == 144u && TPBEAT == 48u);
+    host_turn(EN_K1, 2);
     host_frame();
     check("Global: 6/8: a bar of 288 ticks in eighths (48)", set.meter == MT_68 && TPB == 288u && TPBEAT == 48u);
+    host_turn(EN_K1, 1);
+    host_frame();
+    check("Global: 7/8: 336 ticks, shown as 7/8", set.meter == MT_78 && TPB == 336u &&
+          str_eq(METER_NAME[set.meter], "7/8"));
+    host_turn(EN_K1, 20);
+    host_frame();
+    check("Global: 12/8 is the last (the knob stops there)", set.meter == MT_128 && TPB == 576u);
+    {   /* every meter in the knob's order once, each bar a whole number of beats and within TPB_MAX */
+        uint32_t m, seen = 0;
+        for (m = 0; m < NMETER; m++)
+            seen |= 1u << METER_ORDER[m];
+        for (m = 0; m < NMETER && seen == (1u << NMETER) - 1u; m++)
+            if ((uint32_t)METER_BEATS[m] * METER_UNIT[m] > TPB_MAX || (uint32_t)METER_BEATS[m] * METER_UNIT[m] < 144u)
+                seen = 0;
+        check("meters: TIME SIG's order holds each of the 14 once, every bar 144..672 ticks",
+              NMETER == 14u && seen == (1u << NMETER) - 1u);
+    }
     host_turn(EN_SELECT, 8);
     host_frame();
     check("Global: nine rows, the list scrolls to the last (KEY VELO)", ui.gsel == 8u && global_top() == 1u);
@@ -2002,6 +2090,108 @@ static void songs_test(void)
     render(FS / 2u);
     render(FS);
     check("the opening's sounds ring out to silence", peak(buf, FS) == 0);
+}
+
+/* --------------------------------------------------------------- battery --- */
+/* The chip stack: short-stacked (one chip, on battery) the song is saved for the player and BUSTED is set; with the
+ * transport running it waits for STOP; losing the last chip saves again; the next power-on deals the BUSTED card
+ * before the opening and forgets it; USB power starts a new hand. Screens in build/shots/batt_*.png */
+static void batt_to(int32_t raw, uint32_t n)     /* the reading moves (averaged: a sample every 100 ms, 1/16), n
+                                                  * main loop passes with the audio running (render: ~16 ms each) */
+{
+    host_adc[FM1_ADC_BATT] = raw;
+    while (n--)
+        render(704u);
+}
+
+static void battery(void)
+{
+    set_t s;
+    uint32_t e;
+    fresh();
+    usb.config = 0;                              /* on battery */
+    batt_to(700, 60);
+    check("battery: three chips, on battery", batt_bars == 3 && !short_stacked());
+    app_redraw = 1;
+    host_frame();
+    host_png("build/shots/batt_3chips.png");
+    set.bpm = 99;
+    dirty |= DIRTY_SET;
+    press(B_PLAY);
+    render(4096);
+    check("battery: playing", sq.playing);
+    host_erases = 0;
+    batt_to(535, 500);                         /* (the average settles within 15 above it) */
+    check("battery: short-stacked at one chip", batt_bars == 1 && short_stacked());
+    check("short-stacked while playing: waits for STOP", host_erases == 0u && dirty && !set.BUSTED);
+    press(B_PLAY);
+    render(4096);
+    check("short-stacked, stopped: the song saved, BUSTED set", host_erases > 0u && !dirty && set.BUSTED &&
+                                                                  str_eq(ui.pop_t, "SHORT-STACKED: SONG SAVED"));
+    {   /* the last chip flashes: drawn, then gone, then drawn */
+        uint32_t a, b;
+        fm1_ms = fm1_ms / 800u * 800u + 800u;
+        app_redraw = 1;
+        host_frame();
+        host_png("build/shots/batt_short_stacked.png");
+        a = host_fb[15u * 240u + 205u];
+        fm1_ms += 400u;
+        host_frame();
+        b = host_fb[15u * 240u + 205u];
+        check("the last chip flashes red", a == C_RED && b != C_RED);
+    }
+    e = host_erases;
+    frames(300);
+    check("short-stacked: saved once a chip", host_erases == e);
+    set.bpm = 101;
+    dirty |= DIRTY_SET;
+    press(B_PLAY);
+    render(4096);
+    check("playing again", sq.playing);
+    batt_to(500, 500);
+    check("last chip gone: saved at once, even playing", batt_bars == 0 && host_erases > e && !dirty &&
+                                                          str_eq(ui.pop_t, "LAST CHIP GONE: SONG SAVED"));
+    press(B_PLAY);
+    render(4096);
+    fm1_ms = fm1_ms / 800u * 800u + 800u;        /* the flash's lit half: the empty place outlined */
+    app_redraw = 1;
+    host_frame();
+    check("no chip left: a red outline where it stood", host_fb[15u * 240u + 200u] == C_RED);
+    host_png("build/shots/batt_bust.png");
+    /* the unit dies; at the next power-on (charging, say) the BUSTED card comes first */
+    memset(&set, 0, sizeof set);
+    host_boot();
+    check("power-on after a bust: the BUSTED card", ui.splash && ui.busted && set.bpm == 101u && !set.BUSTED);
+    memset(&s, 0, sizeof s);
+    store_load(SLOT_SET, APP_ID, &s, sizeof s);
+    check("the BUSTED card is dealt once (cleared in flash)", s.bpm == 101u && !s.BUSTED);
+    frames(2);
+    app_redraw = 1;
+    host_frame();
+    host_png("build/shots/batt_busted_card.png");
+    check("the card shows BUSTED on paper", host_fb[120u * 240u + 30u] == C_PAPER);
+    frames(170);
+    check("then the opening, from its start", ui.splash && !ui.busted && fm1_ms - ui.splash_t0 < 200u);
+    frames(230);
+    check("then the song", !ui.splash);
+    memset(&set, 0, sizeof set);
+    host_boot();
+    check("the power-on after that: no card", ui.splash && !ui.busted);
+    frames(230);
+    /* USB power: buying back in, gold chips stacking up; a new hand */
+    set.BUSTED = 1;
+    usb.config = 1;
+    batt_to(700, 60);
+    check("USB power: BUSTED goes with the next save", !set.BUSTED && (dirty & DIRTY_SET));
+    fm1_ms = fm1_ms / 2000u * 2000u + 1500u;     /* charge phase 3: three gold chips */
+    app_redraw = 1;
+    host_frame();
+    host_png("build/shots/batt_charging.png");
+    check("charging: gold chips", host_fb[16u * 240u + 201u] == C_GOLD);
+    host_adc[FM1_ADC_BATT] = 700;                /* back as the other tests had it */
+    batt_raw = 0;
+    batt_bars = -1;
+    bust_saved = 4;
 }
 
 /* ------------------------------------------------------------------ demo --- */
@@ -2184,6 +2374,7 @@ int main(void)
     persistence();
     songs_test();
     demo();
+    battery();
     puts(failed ? "APP TEST FAILED" : "app test passed");
     return failed ? 1 : 0;
 }
