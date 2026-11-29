@@ -2917,6 +2917,26 @@ static void table_test(void)
         for (l = 0, ok = 1; l < NLANES; l++)
             ok &= l == 2u || sq.tb_mode[l] == TBM_STOP;
         check("a launch from stopped: only it plays, the other lanes silent (not the arrangement)", ok);
+        {                                        /* its key lit steady: on at two half beats in a row */
+            uint32_t on0;
+            play_to((sq.pos / TPBEAT + 1u) * TPBEAT + 2u);
+            host_frame();
+            on0 = host_led[14u + WHITE[2]];
+            play_to(sq.pos + TPBEAT / 2u);
+            host_frame();
+            check("THE TABLE: a playing slot's key lit steady (no blinking)", on0 && host_led[14u + WHITE[2]]);
+        }
+        tap_key(WHITE[2]);                       /* pressed again: it stops at the next bar */
+        check("a playing slot pressed again: its stop queued", sq.tb_q[2] == TB_STOP && sq.tb_mode[2] == TBM_CLIP);
+        tap_key(WHITE[2]);
+        ok = !sq.tb_q[2];
+        tap_key(WHITE[2]);
+        check("pressed while its stop waits: it plays on (and once more: the stop again)", ok && sq.tb_q[2] == TB_STOP);
+        play_to((sq.pos / TPB + 1u) * TPB + 2u);
+        check("the stop fires on the bar line: the lane silent", sq.tb_mode[2] == TBM_STOP && sq.playing);
+        tap_key(WHITE[2]);
+        play_to((sq.pos / TPB + 1u) * TPB + 2u);
+        check("pressed once more: it launches again", sq.tb_mode[2] == TBM_CLIP && sq.tb_slot[2] == 7u);
         tap_key(WHITE[0]);                       /* the drums' slot 7 is empty: it says so, the lane stays silent */
         render(4096);
         check("an empty slot launched: the lane still silent", sq.tb_mode[0] == TBM_STOP);

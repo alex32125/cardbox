@@ -147,7 +147,7 @@ each slot a clip on a card. Tap HOME again to go back to the Arrangement.
    launch play (OCT+ brings the arrangement back in). Hold HOME and press the 3rd white key: at the
    next bar, everything comes in.
 2. **One lane at a time:** SELECT picks the row. The **five lowest white keys** are the five lanes (drums, then
-   the four synths): each launches its lane's clip in that row. **OCT-** stops the selected lane, **OCT+** hands
+   the four synths): each launches its lane's clip in that row; press it again to stop it at the next launch point. **OCT-** stops the selected lane, **OCT+** hands
    every lane back to the arrangement.
 3. **When things start:** KNOB 2 sets the launch quantize (NOW, 1 BEAT, 1 BAR, 2 BARS, 4 BARS). Cards waiting to
    start flash gold.

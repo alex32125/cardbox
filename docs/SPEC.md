@@ -263,10 +263,10 @@ THE TABLE is how it is played live and how a played version is written back.
   what the cursor's slot holds (SLOT 3  CLIP 4  2 BARS, or EMPTY), or the recording; the launch quantize at its right.
 - **Controls:** ALGO picks the lane, SELECT the slot (the row). The **five lowest white keys** (F3 .. C4 on the
   panel, whatever the octave) are the five lanes: each launches its lane's slot in the cursor's row and selects
-  that lane (their LEDs: the lanes with a clip in the row, a playing one blinking); **HOME + one of the eight lowest
+  that lane (their LEDs: the lanes with a clip in the row, lit steady, no blinking); **HOME + one of the eight lowest
   white keys** launches that row (every lane's slot in it; an empty one stops its lane). Stopped, a launch starts the song from the cursor's bar with it, and only what is launched plays: every other lane starts stopped, not the arrangement's (OCT+ hands them back; with REC armed they write rests). **OCT-** stops the selected lane at the
-  next launch point, **OCT+** hands every lane back to the arrangement there. A playing slot pressed again restarts
-  at the next launch point. An empty slot without REC says how to fill it. MIDI in still plays the selected lane.
+  next launch point, **OCT+** hands every lane back to the arrangement there. A playing slot pressed again stops
+  at the next launch point (pressed while that stop waits, it plays on). An empty slot without REC says how to fill it. MIDI in still plays the selected lane.
 - **Editing a slot (SEQ):** SEQ opens the cursor slot's clip in the Clip view (the info line says SLOT 7  CLIP 7);
   an empty slot first gets a new, empty one-bar clip that only the slot holds. Everything the Clip view does works
   on it (step input stopped, the knobs, the zoom; step input past its end makes it a bar longer, up to 8); there is

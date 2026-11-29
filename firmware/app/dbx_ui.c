@@ -3162,7 +3162,16 @@ static void tb_slot_rec_end(void)
 static void tb_launch_slot(uint32_t l, uint32_t s)
 {
     ui.tsel = (uint8_t)s;
-    if (set.tbl[l][s])
+    if (set.tbl[l][s] && sq.playing && tb_playing(l, s)) {   /* playing: pressed again stops it at the next launch
+                                                              * point (pressed while that stop waits: it plays on) */
+        if (sq.tb_q[l] == TB_STOP) {
+            sq.tb_q[l] = 0;
+            toast("PLAYS ON");
+        } else {
+            tb_queue(l, TB_STOP);
+            toast("LANE STOPS");
+        }
+    } else if (set.tbl[l][s])
         tb_queue(l, s + 1u);
     else if (sq.rec)
         tb_slot_rec(l, s);
@@ -4534,10 +4543,10 @@ static void leds(void)
         } else if (ui.view == V_SCL && set.scale != SC_CHROM && set.smode == SM_SNAP)
             on |= in_scale(KEY0 + k);            /* the Scale view: the keys in key lit */
         else if (ui.view == V_TBL && ui.sr_on != 1u) {   /* THE TABLE: keys 1..5 the cursor row's filled slots,
-                                                          * a playing one blinking on the beat */
+                                                          * lit steady (no blinking: the cards show what plays) */
             int l = step_of_key(k);
             if (l >= 0 && l < (int)NLANES && set.tbl[l][ui.tsel % NSLOT])
-                on |= !tb_playing((uint32_t)l, ui.tsel % NSLOT) || tb_blink();
+                on = 1;
         }
         fm1_led_key(14u + k, on);
     }
