@@ -72,6 +72,7 @@ static struct {
     uint8_t lpage;               /* the Scale view's page: 0 SCALE LOCK, 1 CHORD */
     /* THE TABLE (HOME+FX) */
     uint8_t tsel;                /* the slot (row) under the cursor; the lane is set.lane */
+    uint8_t home_v;              /* the mode the menus go back to: V_ARR or V_TBL, whichever was last open */
     uint8_t tb_ed;               /* the Clip view shows the slot set.lane / tsel (SEQ in THE TABLE), not a placement */
     uint8_t sr_on;               /* a slot's take: 1 recording, 2 ended (its last notes still drain in), 0 none */
     uint8_t sr_lane, sr_slot, sr_clip, sr_fired;   /* where; its clip; its launch has fired (sr_m0 is set) */
@@ -1052,9 +1053,11 @@ static void draw_clip_info(void)
     cat(b, t, sizeof b);
     cv_text(6, CAP_IN(M, 24), &AF_M, b, C_TEXT);
     str_cpy(b, GRID_NAME[ui.cgrid % NGRID], sizeof b);
-    cat(b, " x", sizeof b);
-    fmt_int(t, ui.clen);
-    cat(b, t, sizeof b);
+    if (set.lane != L_DRUMS) {                   /* (the step length: a synth note's; drums go one step) */
+        cat(b, " x", sizeof b);
+        fmt_int(t, ui.clen);
+        cat(b, t, sizeof b);
+    }
     cv_text_r(234, CAP_IN(M, 24), &AF_M, b, C_TEAL, C_NIGHT);
     cv_blit(0, BODY_Y);
 }
@@ -3455,12 +3458,16 @@ static void table_follow(void)                   /* every frame: THE TABLE's lau
 }
 
 /* ------------------------------------------------------------- controls --- */
+static uint32_t back_view(void) { return ui.home_v == V_TBL ? V_TBL : V_ARR; }   /* a menu closed: its mode */
+
 static void set_view(uint32_t v)
 {
     if (ui.view == V_TBL && v != V_TBL && ui.sr_on == 1u) {   /* leaving THE TABLE ends a slot's take */
         tb_slot_rec_end();
         sq.rec = 0;
     }
+    if (v == V_ARR || v == V_TBL)
+        ui.home_v = (uint8_t)v;                  /* (the menus go back to it) */
     if (v != V_CLIP)
         ui.tb_ed = 0;                            /* (a slot's clip is shown only until the Clip view is left) */
     if (v == V_CLIP) {                           /* the cursor where the Arrangement's cursor is in the clip */
@@ -3512,7 +3519,10 @@ static void cursor_step(int32_t steps)           /* SELECT: by the grid, inside 
 static void entry_advance(void)                  /* after a step-recorded note: on by the entry length */
 {
     int c = cur_clip();
-    uint32_t t = ui.ccur + entry_len();
+    uint32_t t = ui.ccur + (set.lane == L_DRUMS ? grid_t() : entry_len());   /* a hit has no length: drums go one
+                                                                              * grid step (the step length is a synth
+                                                                              * note's, shared by the lanes: a long one
+                                                                              * threw the drum cursor to the end) */
     if (c >= 0 && t >= clip_ticks(c) && !clip_grow(c))
         t = 0;                                   /* the clip cannot grow: round to its start */
     ui.ccur = (uint16_t)t;
@@ -3621,6 +3631,10 @@ static void enc_clip(uint32_t k, int32_t d)      /* KNOBS: the events at the cur
     int c = cur_clip();
     uint32_t i, t1 = ui.ccur + grid_t();
     char b[16];
+    if (k == 2u && set.lane == L_DRUMS) {        /* KNOB 3 on drums: nothing (a hit has no length; one step each) */
+        popup("DRUMS: STEP LENGTH", "1 STEP");
+        return;
+    }
     if (k == 2u) {                               /* KNOB 3: the entry length, and the notes at the cursor */
         ui.clen = (uint8_t)clampi(ui.clen + d, 1, 32);
         str_cpy(b, "x", sizeof b);
@@ -4330,7 +4344,7 @@ static void buttons(void)
         if (ui.global)
             ui.global = 0;
         else {
-            ui.view = ui.view == V_MIX ? V_ARR : V_MIX;
+            ui.view = (uint8_t)(ui.view == V_MIX ? back_view() : V_MIX);
             ui.tb_ed = 0;                        /* (not through set_view: the slot's clip let go here too) */
         }
         ui.pop_until = 0;
@@ -4353,8 +4367,8 @@ static void buttons(void)
             app_redraw = 1;
         } else if (!ui.combo_used && ui.songs)
             songs_close();
-        else if (!ui.combo_used)
-            set_view(ui.view == V_ARR ? V_TBL : V_ARR);
+        else if (!ui.combo_used)                 /* the two modes in turn; from a menu, back to its mode */
+            set_view(ui.view == V_ARR ? V_TBL : ui.view == V_TBL ? V_ARR : back_view());
     }
     for (b = 0; b < NB; b++) {
         if (!(pressed & panel_mask(b)) || b == B_GLO || b == B_HOME)
@@ -4404,11 +4418,11 @@ static void buttons(void)
             if (ui.view == V_TBL)
                 tb_edit();
             else
-                set_view(ui.view == V_CLIP ? (ui.tb_ed ? V_TBL : V_ARR) : V_CLIP);
+                set_view(ui.view == V_CLIP ? (ui.tb_ed ? V_TBL : back_view()) : V_CLIP);
             break;
-        case B_EDIT: set_view(ui.view == V_SOUND ? V_ARR : V_SOUND); break;
-        case B_FX: set_view(ui.view == V_FX || ui.view == V_TBL ? V_ARR : V_FX); break;
-        case B_SCL: set_view(ui.view == V_SCL ? V_ARR : V_SCL); break;
+        case B_EDIT: set_view(ui.view == V_SOUND ? back_view() : V_SOUND); break;
+        case B_FX: set_view(ui.view == V_TBL ? V_ARR : ui.view == V_FX ? back_view() : V_FX); break;
+        case B_SCL: set_view(ui.view == V_SCL ? back_view() : V_SCL); break;
         case B_ENV:
         case B_LFO:
             if (set.lane == L_DRUMS)
@@ -4447,7 +4461,7 @@ static void buttons(void)
                 set.lane = 1;                    /* the arp is a synth lane's */
                 dirty |= DIRTY_SET;
             }
-            set_view(ui.view == V_ARP ? V_ARR : V_ARP);
+            set_view(ui.view == V_ARP ? back_view() : V_ARP);
             break;
         default: break;
         }

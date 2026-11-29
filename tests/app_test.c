@@ -252,17 +252,18 @@ static void screens(void)
     check("the same pad at the cursor again: removed, the cursor stays",
           clip_find((uint32_t)cur_clip(), 2u * T16, 3u * T16, 0) < 0 && ui.ccur == 2u * T16);
     host_turn(EN_ALGO, -1);                      /* grid 1/8 */
-    host_turn(EN_K3, 3);                         /* entry length: 4 eighths */
+    host_turn(EN_K3, 3);                         /* KNOB 3 on drums: no step length (a hit goes one step) */
     host_frame();
-    check("ALGORITHM: the grid (1/8); KNOB 3: the entry length (4)", grid_t() == 48u && ui.clen == 4u);
+    check("ALGORITHM: the grid (1/8); KNOB 3 on drums: the step length untouched", grid_t() == 48u && ui.clen == 1u);
     host_turn(EN_SELECT, 10);                    /* to the last 1/8 of the bar */
     host_frame();
     tap_key(0);
-    check("past the clip's end: the clip grows a bar", clips[cur_clip()].bars == 2u && ui.ccur == TPB + 3u * 48u);
+    check("past the clip's end: the clip grows a bar, the cursor one step on", clips[cur_clip()].bars == 2u &&
+                                                                                 ui.ccur == TPB);
     host_turn(EN_K2, -10);
     host_turn(EN_SELECT, -4);
     host_frame();
-    check("SELECT moves back by the grid", ui.ccur == TPB - 48u);
+    check("SELECT moves back by the grid", ui.ccur == TPB - 4u * 48u);
     zoom(12);                                    /* 8 bars across */
     check("PRESETS: the view zooms out to 8 bars", span_t() == 8u * TPB);
     host_png("build/shots/clip_drums.png");
@@ -1131,6 +1132,19 @@ static void editor_shots(void)
     pl_new(0, (uint32_t)c, 0, 1);
     press(B_SEQ);
     lint("drum page with a beat", "build/shots/drums.png");
+    {                                            /* a synth's long step length must not throw the drum cursor */
+        uint32_t k0;
+        ui.clen = 16;                            /* (x16 at 1/16: a whole bar, set on a synth lane) */
+        ui.ccur = 2u * T16;
+        tap_key(WHITE[2]);                       /* a pad, stopped: one step on, not to the end */
+        k0 = ui.ccur;
+        host_turn(EN_K3, 3);
+        host_frame();
+        tap_key(WHITE[3]);
+        check("drums, stopped: each pad press moves one grid step (the step length is not theirs)",
+              k0 == 3u * T16 && ui.ccur == 4u * T16 && ui.clen == 16u && clips[c].bars == 1u);
+        ui.clen = 1;
+    }
     press(B_HOME);
     lint("arrangement with clips", "build/shots/arrange_map.png");
 }
@@ -2879,6 +2893,28 @@ static void table_test(void)
     ok = ui.view == V_TBL && host_led[panel.btn[B_HOME]];
     press(B_HOME);
     check("HOME tapped: THE TABLE from the Arrangement, the Arrangement from THE TABLE", ok && ui.view == V_ARR);
+    {                                            /* a menu closed goes back to the mode it was opened from */
+        static const uint32_t menu[] = {B_EDIT, B_SCL, B_ARP, B_SEQ, B_GLO, B_HOME};
+        uint32_t i, m, back_tbl = 1, back_arr = 1, lane0 = set.lane;
+        for (m = 0; m < 2u; m++) {
+            for (i = 0; i < sizeof menu / sizeof menu[0]; i++) {
+                set_view(m ? V_ARR : V_TBL);
+                set.lane = 1;                    /* (a synth lane: the ARP view is a synth lane's) */
+                host_frame();
+                press(menu[i] == B_HOME ? B_EDIT : menu[i]);   /* open it (HOME: from the Sound view) */
+                ok = ui.view != V_ARR && ui.view != V_TBL;
+                press(menu[i]);                  /* and close it */
+                if (m)
+                    back_arr &= ok && ui.view == V_ARR;
+                else
+                    back_tbl &= ok && ui.view == V_TBL;
+            }
+        }
+        set.lane = (uint8_t)lane0;
+        check("a menu closed (EDIT, SCL, ARP, SEQ, GLO, HOME) from THE TABLE: back to THE TABLE", back_tbl);
+        check("a menu closed from the Arrangement: back to the Arrangement", back_arr);
+        set_view(V_ARR);
+    }
 
     /* SEQ in THE TABLE: an empty slot gets a new clip, and the Clip view edits that clip, not the song */
     press(B_HOME);

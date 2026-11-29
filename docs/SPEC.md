@@ -82,7 +82,9 @@ performance back into the arrangement, and a chord input mode makes one key a ch
 - **Clip (piano roll):** a drawn keyboard down the left (a held key lights up in the lane colour, C keys named, the
   scale's root in teal), notes as flat capsules whose brightness is their velocity, beats as bands that take turns,
   the clip's end shaded, the cursor a yellow line. **Drums:** each drum's name (the selected one with a bar of the
-  lane's colour), a dot at each step, hits as flat round dots (a soft ring round the larger ones). A step written pops.
+  lane's colour), a dot at each step, hits as flat round dots (a soft ring round the larger ones). A step written pops. Step input on drums moves one
+  grid step per hit: the step length (KNOB 3, the x1 in the info line) is a synth note's, so drums neither use nor
+  change it and their info line shows the grid alone (a step length left long on a synth threw the cursor to the end).
 - **Sound:** the page and preset; four windows, each a parameter's name, its value in the large face, and a slider
   for its amount (from the middle for a bipolar value).
 - **Mixer:** five lane windows (a level fader, pan, M and S) and eight drum windows.
@@ -249,7 +251,9 @@ CHORD), because SCALE chords are built from the song's scale.
 
 A launch view in the manner of a DAW's session view, and a way to record a performance into the arrangement.
 **HOME+FX** or a **tap on HOME in the Arrangement** opens it (HOME, FX or HOME+FX close it, so HOME taps go
-Arrangement, THE TABLE, Arrangement; the HOME LED is lit in both; the title bar says THE TABLE). The arrangement stays the song;
+Arrangement, THE TABLE, Arrangement; the HOME LED is lit in both; the title bar says THE TABLE). The two are the
+modes: a menu (Clip, Sound, FX, Scale, ARP, the Mixer) closed with its own button or a HOME tap goes back to
+whichever was open last, the Arrangement or THE TABLE (FX in THE TABLE still closes it to the Arrangement). The arrangement stays the song;
 THE TABLE is how it is played live and how a played version is written back.
 
 - **The grid:** five lanes (columns, their suits on top: bright while THE TABLE has the lane, the selected one
