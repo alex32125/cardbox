@@ -2317,7 +2317,8 @@ static void demo(void)
     frames(80);
 
     /* the demo song, from the song loader (HOME+ARP, its first row, EDIT twice) */
-    press(B_HOME);                               /* (a tap: the Arrangement) */
+    press(B_HOME);                               /* (the opening ends; a tap from the Arrangement opens THE TABLE, */
+    press(B_HOME);                               /* a second one comes back to the Arrangement) */
     combo_press(B_ARP);
     demo_shot("00_songs");
     press(B_EDIT);
@@ -2710,9 +2711,9 @@ static void table_test(void)
     c0 = sq.clock_out;
     set.loop_a = set.loop_b = 0;                 /* no loop: the song runs on */
     play_to(TPB + TPQ);
-    set.lane = 3;                                /* the pad: slot 3 at the next bar */
+    ui.tsel = 2;                                 /* row 3; white key 4: the pad's slot there at the next bar */
     host_frame();
-    tap_key(4);
+    tap_key(WHITE[3]);
     check("a white key: its slot queued, not yet playing (1 BAR)", sq.tb_q[3] == 3u && sq.tb_mode[3] == TBM_STOP);
     lint("THE TABLE with a slot queued", "build/shots/table_queued.png");
     play_to(2u * TPB - 8u);
@@ -2721,9 +2722,9 @@ static void table_test(void)
     check("1 BAR: it fires on the bar line (bar 3)", ok && sq.tb_mode[3] == TBM_CLIP && sq.tb_slot[3] == 3u &&
                                                          sq.tb_lt[3] == sq.pos - 2u * TPB);
     set.tq = TQ_BEAT;
-    host_turn(EN_ALGO, 1);                       /* the piano */
+    ui.tsel = 3;                                 /* row 4; white key 5: the piano's slot there */
     host_frame();
-    tap_key(6);                                  /* its slot 4 */
+    tap_key(WHITE[4]);
     play_to(sq.pos + 2u);
     ok = sq.tb_q[4] == 4u;
     play_to((sq.pos / TPBEAT + 1u) * TPBEAT + 2u);
@@ -2744,9 +2745,9 @@ static void table_test(void)
     {                                            /* an odd meter: 7/8 bars of 336 ticks */
         set.meter = MT_78;
         render(CTL * 8u);
-        set.lane = 0;
+        ui.tsel = 0;
         host_frame();
-        tap_key(0);
+        tap_key(WHITE[0]);                       /* white key 1: the drums' slot 1 */
         play_to(sq.pos + 2u);
         p = (int)(sq.pos / 336u);
         play_to(((uint32_t)p + 1u) * 336u - 4u);
@@ -2834,11 +2835,10 @@ static void table_test(void)
         press(B_REC);
 
     /* a slot's take: REC, a key on an empty slot, play an eighth, REC after a bar and a half */
-    set.lane = 1;
     ui.tsel = 7;
     host_frame();
     press(B_REC);
-    tap_key(WHITE[7]);
+    tap_key(WHITE[1]);                           /* white key 2: the bass's slot 8 */
     check("REC + an empty slot: it records (the song starts)", ui.sr_on == 1u && set.tbl[1][7]);
     play_to(TPQ / 2u);
     fm1_in.notes = 1u << 7;                      /* C4, an eighth */
@@ -2873,6 +2873,52 @@ static void table_test(void)
         check("THE TABLE across a power cycle (and the clip only a slot holds)",
               !memcmp(keep, set.tbl, sizeof keep) && clips[set.tbl[1][7] - 1u].used);
     }
+    /* HOME: a tap in the Arrangement opens THE TABLE, a tap there goes back */
+    set_view(V_ARR);
+    press(B_HOME);
+    ok = ui.view == V_TBL && host_led[panel.btn[B_HOME]];
+    press(B_HOME);
+    check("HOME tapped: THE TABLE from the Arrangement, the Arrangement from THE TABLE", ok && ui.view == V_ARR);
+
+    /* SEQ in THE TABLE: an empty slot gets a new clip, and the Clip view edits that clip, not the song */
+    press(B_HOME);
+    set.lane = 2;
+    ui.tsel = 6;
+    host_frame();
+    {
+        uint32_t n0 = song_clips(), np = 0, np1 = 0, i, c;
+        for (l = 0; l < NLANES; l++)
+            for (i = 0; i < NPLACE; i++)
+                np += arr.pl[l][i].clip != 0u;
+        ok = !set.tbl[2][6];
+        press(B_SEQ);
+        c = set.tbl[2][6];
+        check("SEQ on an empty slot: a new empty 1-bar clip in it, the Clip view on it",
+              ok && c && clips[c - 1u].used && clips[c - 1u].bars == 1u && !clips[c - 1u].n &&
+                  ui.view == V_CLIP && ui.tb_ed && cur_clip() == (int)c - 1 && song_clips() == n0 + 1u);
+        tap_key(WHITE[2]);                       /* stopped: step entry */
+        for (l = 0; l < NLANES; l++)
+            for (i = 0; i < NPLACE; i++)
+                np1 += arr.pl[l][i].clip != 0u;
+        check("step entry on a slot's clip: the note in it, the arrangement untouched",
+              clips[c - 1u].n == 1u && clips[c - 1u].ev[0].tick == 0u && np1 == np);
+        lint("the Clip view on a slot's clip", "build/shots/table_slot_edit.png");
+        press(B_SEQ);
+        check("SEQ in a slot's clip: back to THE TABLE", ui.view == V_TBL && !ui.tb_ed);
+        check("THE TABLE: white key 3 lit for the lead's slot in this row", host_led[14u + WHITE[2]]);
+        press(B_SEQ);
+        ok = ui.view == V_CLIP && cur_clip() == (int)c - 1 && song_clips() == n0 + 1u;
+        press(B_SEQ);
+        check("SEQ on a filled slot: its clip, no new one", ok && ui.view == V_TBL);
+        tap_key(WHITE[2]);                       /* white key 3: the lead's slot in this row, the song starts */
+        render(4096);
+        check("white key 3: the lead launches the cursor row's slot", sq.playing && set.lane == 2u &&
+                                                                         sq.tb_mode[2] == TBM_CLIP && sq.tb_slot[2] == 7u);
+        press(B_PLAY);
+        render(2048);
+        press(B_HOME);                           /* (back to the Arrangement) */
+    }
+
     combo_press(B_FX);
     ok = ui.view == V_TBL;
     combo_press(B_FX);

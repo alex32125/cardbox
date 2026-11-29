@@ -17,7 +17,7 @@ covers the effects, the reverb in detail. For the full list of every parameter, 
 | **SEQ** | the Clip view (note cards, piano roll, drum grid) |
 | **EDIT** | the Sound view (engine, filter, envelopes, LFOs) |
 | **FX** | the FX view: delay, lane FX, reverb |
-| **HOME+FX** | THE TABLE: launch clips live (section 6) |
+| **HOME+FX** (or tap HOME in the Arrangement) | THE TABLE: launch clips live (section 6) |
 | **SCL** | scale lock; SELECT: the CHORD page (section 5) |
 | **ARP** | the arpeggiator |
 | **GLO** (tap / hold) | the Mixer / Global settings |
@@ -139,18 +139,21 @@ lane must be POLY (Sound view, MODE).
 
 ## 6. Playing live: THE TABLE
 
-**HOME+FX** opens THE TABLE: the five lanes across, eight slots down, each slot a clip on a card.
+**HOME+FX**, or a tap on **HOME** in the Arrangement, opens THE TABLE: the five lanes across, eight slots down,
+each slot a clip on a card. Tap HOME again to go back to the Arrangement.
 
 1. **Play the demo live:** load the demo (HOME+ARP, EDIT twice), then HOME+FX. Its first four rows are ready.
    **HOME + the lowest white key** plays row 1, and the song starts. Hold HOME and press the 3rd white key: at the
    next bar, everything comes in.
-2. **One lane at a time:** ALGO picks the lane. The **eight lowest white keys** launch its slots 1 to 8. **OCT-**
-   stops the lane, **OCT+** hands every lane back to the arrangement.
+2. **One lane at a time:** SELECT picks the row. The **five lowest white keys** are the five lanes (drums, then
+   the four synths): each launches its lane's clip in that row. **OCT-** stops the selected lane, **OCT+** hands
+   every lane back to the arrangement.
 3. **When things start:** KNOB 2 sets the launch quantize (NOW, 1 BEAT, 1 BAR, 2 BARS, 4 BARS). Cards waiting to
    start flash gold.
 4. **Fill slots:** KNOB 1 puts any of the lane's clips in the cursor's slot. **HOME+REC** captures the arrangement's
    cursor bar as a whole row. **REC, then a key on an empty slot**, records a new clip right there: play it, then
-   press REC again to end it. HOME+SAVE twice empties a slot.
+   press REC again to end it. **SEQ** opens the cursor slot's clip in the Clip view to step notes in (an empty
+   slot gets a new one-bar clip); SEQ again comes back. HOME+SAVE twice empties a slot.
 5. **Record your performance:** press **REC**, then launch. Every launch is written into the arrangement as linked
    clips, bar by bar; a stopped lane is written as a rest. It costs no clip space. **REC tapped twice** undoes it.
 

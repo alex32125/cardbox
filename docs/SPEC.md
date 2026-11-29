@@ -248,7 +248,8 @@ CHORD), because SCALE chords are built from the song's scale.
 ## Performance mode: THE TABLE
 
 A launch view in the manner of a DAW's session view, and a way to record a performance into the arrangement.
-**HOME+FX** opens it (HOME, FX or HOME+FX close it; the title bar says THE TABLE). The arrangement stays the song;
+**HOME+FX** or a **tap on HOME in the Arrangement** opens it (HOME, FX or HOME+FX close it, so HOME taps go
+Arrangement, THE TABLE, Arrangement; the HOME LED is lit in both; the title bar says THE TABLE). The arrangement stays the song;
 THE TABLE is how it is played live and how a played version is written back.
 
 - **The grid:** five lanes (columns, their suits on top: bright while THE TABLE has the lane, the selected one
@@ -260,12 +261,19 @@ THE TABLE is how it is played live and how a played version is written back.
   far it is. Queued: its edge flashes gold on the half beat until it fires; a stop queued flashes the playing card
   red; the slot being recorded into has a red edge. The cursor's card has a gold edge. The line under the table:
   what the cursor's slot holds (SLOT 3  CLIP 4  2 BARS, or EMPTY), or the recording; the launch quantize at its right.
-- **Controls:** ALGO picks the lane, SELECT the slot. The **eight lowest white keys** (F3 .. F4 on the panel, the
-  drum pads' keys, whatever the octave) launch the selected lane's slots 1..8 (their LEDs: the filled slots, the
-  playing one blinking); **HOME + a white key** launches that row (every lane's slot in it; an empty one stops its
-  lane). Stopped, a launch starts the song from the cursor's bar with it. **OCT-** stops the selected lane at the
+- **Controls:** ALGO picks the lane, SELECT the slot (the row). The **five lowest white keys** (F3 .. C4 on the
+  panel, whatever the octave) are the five lanes: each launches its lane's slot in the cursor's row and selects
+  that lane (their LEDs: the lanes with a clip in the row, a playing one blinking); **HOME + one of the eight lowest
+  white keys** launches that row (every lane's slot in it; an empty one stops its lane). Stopped, a launch starts the song from the cursor's bar with it. **OCT-** stops the selected lane at the
   next launch point, **OCT+** hands every lane back to the arrangement there. A playing slot pressed again restarts
   at the next launch point. An empty slot without REC says how to fill it. MIDI in still plays the selected lane.
+- **Editing a slot (SEQ):** SEQ opens the cursor slot's clip in the Clip view (the info line says SLOT 7  CLIP 7);
+  an empty slot first gets a new, empty one-bar clip that only the slot holds. Everything the Clip view does works
+  on it (step input stopped, the knobs, the zoom; step input past its end makes it a bar longer, up to 8); there is
+  no placement, so what works on one (split, glue, copy, delete, the length's placement) finds none and the
+  arrangement is never touched. The playhead shows while THE TABLE plays that slot. ALGO there shows the other
+  lanes' slots in the same row (a note on an empty one makes its clip). SEQ again goes back to THE TABLE; HOME (or
+  any other view) leaves it as usual. Not while a slot is recording (REC ends that first).
 - **Filling slots:** KNOB 1 picks the cursor slot's clip from the pool (EMPTY, then the lane's clips in order; it
   will not drop a clip only that slot holds); **HOME+REC captures**: the clip each lane plays at the arrangement's
   cursor bar goes into the cursor's row, a scene made from that moment of the song (empty where a lane has nothing);
@@ -304,7 +312,9 @@ THE TABLE is how it is played live and how a played version is written back.
   silent); 1 BAR, 1 BEAT and NOW (OCT-) firing on their lines, OCT+ back at the next bar, in 4/4 and 7/8; the MIDI
   clock unbroken; STOP handing every lane back; capture, emptying, KNOB 1 and 2; a performance (two rows, rests, a
   placement cut and one gone, no new clips) and its undo; a slot's take (its length, its note, the arrangement
-  untouched, its loop); the table across a power cycle; HOME+FX and FX. Screens: build/shots/table*.png.
+  untouched, its loop); the table across a power cycle; HOME tapped (Arrangement and THE TABLE in turn); SEQ on an
+  empty slot (a new clip, the Clip view on it), a step into it (the arrangement untouched), SEQ back, SEQ on a filled
+  slot (no new clip); white key 3 launching the lead's slot in the cursor row; HOME+FX and FX. Screens: build/shots/table*.png.
 
 ## Performance FX (built, 2026-11-28)
 

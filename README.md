@@ -75,10 +75,11 @@ tracks, in time. 🎉
   <img src="docs/screenshots/26_performance_fx.png" alt="Performance FX: GLITCH, FILTER, STOP, THROW" width="32%">
 </p>
 
-- **THE TABLE (HOME+FX): play live like a DAW's session view.** Five lanes by eight slots, each slot a clip. The
-  eight lowest white keys launch the lane's slots and HOME + a white key launches a whole row, now or on the next
-  beat, bar, 2 or 4 bars. Capture a row from the arrangement (HOME+REC), record a new clip straight into a slot,
-  and press REC before you play to write the whole performance back into the arrangement as linked clips.
+- **THE TABLE (HOME+FX, or tap HOME): play live like a DAW's session view.** Five lanes by eight slots, each slot
+  a clip. The five lowest white keys launch each lane's clip in the selected row, HOME + a white key a whole row,
+  now or on the next beat, bar, 2 or 4 bars. Capture a row from the arrangement (HOME+REC), record a new clip
+  straight into a slot or make one with SEQ and step it in, and press REC before you play to write the whole
+  performance back into the arrangement as linked clips.
 - **Chords from one key (SCL, then SELECT):** on a POLY lane each key plays a chord. **SCALE** builds it from the
   song's scale (triad, 7th, sus2, sus4, 6th, add9), **MEMORY** learns any shape you hold, with inversions and
   voicings. Takes record the chord's notes, and the arp plays them.

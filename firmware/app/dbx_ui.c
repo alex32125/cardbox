@@ -72,6 +72,7 @@ static struct {
     uint8_t lpage;               /* the Scale view's page: 0 SCALE LOCK, 1 CHORD */
     /* THE TABLE (HOME+FX) */
     uint8_t tsel;                /* the slot (row) under the cursor; the lane is set.lane */
+    uint8_t tb_ed;               /* the Clip view shows the slot set.lane / tsel (SEQ in THE TABLE), not a placement */
     uint8_t sr_on;               /* a slot's take: 1 recording, 2 ended (its last notes still drain in), 0 none */
     uint8_t sr_lane, sr_slot, sr_clip, sr_fired;   /* where; its clip; its launch has fired (sr_m0 is set) */
     uint32_t sr_m0, sr_end;      /* sq.mono at its launch; its length in ticks once ended */
@@ -185,11 +186,17 @@ static void bars_text(char *b, uint32_t n)       /* "1 BAR", "4 BARS" */
 static int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
 
 /* --------------------------------------------------------- what is where --- */
-static int cur_pl(void) { return pl_at(set.lane, set.cursor); }
+/* Editing a slot's clip (ui.tb_ed): no placement is shown, so everything that works on one (its length, split, glue,
+ * copy, delete, the playhead's bar) finds none, and the clip is the slot's. */
+static int cur_pl(void) { return ui.tb_ed ? -1 : pl_at(set.lane, set.cursor); }
 
 static int cur_clip(void)                        /* the clip under the cursor on the selected lane, -1: none */
 {
     int p = cur_pl();
+    if (ui.tb_ed) {
+        uint32_t v = set.tbl[set.lane][ui.tsel % NSLOT];
+        return v && v <= NCLIPS && clips[v - 1u].used ? (int)v - 1 : -1;
+    }
     return p < 0 ? -1 : (int)arr.pl[set.lane][p].clip - 1;
 }
 
@@ -981,6 +988,12 @@ static int play_tick(void)                       /* the playhead in the shown cl
     int p = cur_pl(), c;
     uint32_t bar;
     const place_t *pl;
+    if (ui.tb_ed) {                              /* a slot's clip: where it is while THE TABLE plays that slot */
+        c = cur_clip();
+        if (!sq.playing || c < 0 || sq.tb_mode[set.lane] != TBM_CLIP || sq.tb_slot[set.lane] != ui.tsel + 1u)
+            return -1;
+        return (int)(sq.tb_lt[set.lane] % clip_ticks(c));
+    }
     if (!sq.playing || p < 0)
         return -1;
     pl = &arr.pl[set.lane][p];
@@ -997,6 +1010,7 @@ static uint32_t clip_sig(uint32_t part)
     h = hsh(hsh(hsh(hsh(h, model_gen), ui.cgrid), ui.cspan), ui.clen);
     h = hsh(hsh(h, ui.cv0), ui.csp16);
     h = hsh(hsh(hsh(h, ui.roll_base), (uint32_t)(cur_clip() + 1)), set.drum);
+    h = hsh(hsh(h, ui.tb_ed), ui.tsel);
     return hsh(hsh(hsh(hsh(h, anim_phase()), set.scale), set.root), set.lane ? fm1_in.notes : 0u);
 }
 
@@ -1019,10 +1033,17 @@ static void draw_clip_info(void)
     char b[40], t[16];
     int c = cur_clip();
     cv_begin(240, 24, C_NIGHT);
+    b[0] = 0;
+    if (ui.tb_ed) {                              /* a slot's clip: SLOT 3  CLIP 4  1.1.1 */
+        str_cpy(b, "SLOT ", sizeof b);
+        fmt_int(t, (int32_t)ui.tsel + 1);
+        cat(b, t, sizeof b);
+        cat(b, "  ", sizeof b);
+    }
     if (c < 0)
-        str_cpy(b, "NEW  ", sizeof b);
+        cat(b, "NEW  ", sizeof b);
     else {
-        str_cpy(b, "CLIP ", sizeof b);
+        cat(b, "CLIP ", sizeof b);
         fmt_int(t, c + 1);
         cat(b, t, sizeof b);
         cat(b, "  ", sizeof b);
@@ -2336,9 +2357,9 @@ static const help_t HELP_SCL[] = {
     {"CHORD PAGE", "A KEY, A CHORD"}, {"KEYS+PRESETS", "LEARN"}, {"SCL", "BACK"},
 };
 static const help_t HELP_TBL[] = {
-    {"WHITE KEYS", "SLOTS 1-8"}, {"HOME+KEY", "THE ROW"}, {"OCT- / OCT+", "STOP / ALL BACK"},
-    {"SELECT/ALGO", "SLOT / LANE"}, {"KNOB 1 / 2", "CLIP / QUANTIZE"}, {"KNOB 3 / 4", "LEVEL / REVERB"},
-    {"REC+EMPTY", "RECORD INTO IT"}, {"REC+LAUNCH", "INTO THE SONG"}, {"HOME+REC", "CAPTURE BAR"},
+    {"WHITE KEYS 1-5", "LANES IN ROW"}, {"HOME+KEY 1-8", "THE ROW"}, {"OCT- / OCT+", "STOP / ALL BACK"},
+    {"SELECT/ALGO", "ROW / LANE"}, {"KNOB 1 / 2", "CLIP / QUANTIZE"}, {"KNOB 3 / 4", "LEVEL / REVERB"},
+    {"SEQ", "EDIT / NEW CLIP"}, {"REC + KEY", "TAKE / INTO SONG"}, {"HOME+REC", "CAPTURE BAR"},
     {"HOME+SAVE x2", "EMPTY SLOT"},
 };
 #define HELP_N(a) (sizeof a / sizeof a[0])
@@ -3139,7 +3160,31 @@ static void tb_launch_slot(uint32_t l, uint32_t s)
     else if (sq.rec)
         tb_slot_rec(l, s);
     else
-        toast("EMPTY: KNOB 1 OR REC FILLS IT");
+        toast("EMPTY: SEQ, KNOB 1 OR REC FILLS IT");
+}
+
+/* SEQ in THE TABLE: the cursor slot's clip in the Clip view, to draw or step in (an empty slot gets a new, empty
+ * one-bar clip first, held by the slot alone: HOME+SAVE twice empties it again). SEQ there goes back to THE TABLE. */
+static void set_view(uint32_t v);
+static void tb_edit(void)
+{
+    uint32_t l = set.lane, s = ui.tsel % NSLOT;
+    if (ui.sr_on == 1u) {
+        toast("RECORDING: REC ENDS IT");
+        return;
+    }
+    if (!set.tbl[l][s]) {
+        int c = clip_new(l, 1);
+        if (c < 0) {
+            toast("ALL 64 CLIPS USED");
+            return;
+        }
+        set.tbl[l][s] = (uint8_t)(c + 1);
+        dirty |= DIRTY_SET;
+        model_gen++;
+    }
+    ui.tb_ed = 1;                                /* (first: set_view puts the cursor and the roll on its clip) */
+    set_view(V_CLIP);
 }
 
 static void tb_scene(uint32_t s)                 /* a row: every lane's slot in it (an empty one stops its lane) */
@@ -3400,6 +3445,8 @@ static void set_view(uint32_t v)
         tb_slot_rec_end();
         sq.rec = 0;
     }
+    if (v != V_CLIP)
+        ui.tb_ed = 0;                            /* (a slot's clip is shown only until the Clip view is left) */
     if (v == V_CLIP) {                           /* the cursor where the Arrangement's cursor is in the clip */
         int p = cur_pl(), c = cur_clip(), i;
         ui.ccur = p < 0 ? 0 : (uint16_t)((set.cursor - arr.pl[set.lane][p].start) % clips[c].bars * TPB);
@@ -3421,6 +3468,14 @@ static int clip_grow(int c)                      /* the shown clip one bar longe
 {
     int p = cur_pl();
     place_t *pl = p < 0 ? 0 : &arr.pl[set.lane][p];
+    if (ui.tb_ed) {                              /* a slot's clip: no placement to make room in */
+        if (clips[c].bars >= MAXCLIPBARS)
+            return 0;
+        clips[c].bars++;
+        model_gen++;
+        dirty |= DIRTY_CLIP(c);
+        return 1;
+    }
     if (!pl || clips[c].bars >= MAXCLIPBARS || pl->len != clips[c].bars ||
         !pl_free_range(set.lane, pl->start, pl->len + 1u, p))
         return 0;
@@ -3453,7 +3508,15 @@ static void step_enter_n(const uint8_t *key, uint32_t n)
 {
     int c = cur_clip(), e;
     uint32_t i;
-    if (c < 0) {                                 /* an empty bar: a new one-bar clip here */
+    if (c < 0 && ui.tb_ed) {                     /* an empty slot (ALGO went to another lane): a new clip in it */
+        c = clip_new(set.lane, 1);
+        if (c < 0) {
+            toast("ALL 64 CLIPS USED");
+            return;
+        }
+        set.tbl[set.lane][ui.tsel % NSLOT] = (uint8_t)(c + 1);
+        dirty |= DIRTY_SET;
+    } else if (c < 0) {                          /* an empty bar: a new one-bar clip here */
         c = clip_new(set.lane, 1);
         if (c < 0) {
             toast("ALL 64 CLIPS USED");
@@ -4250,12 +4313,15 @@ static void buttons(void)
     if (released & panel_mask(B_GLO)) {
         if (ui.global)
             ui.global = 0;
-        else
+        else {
             ui.view = ui.view == V_MIX ? V_ARR : V_MIX;
+            ui.tb_ed = 0;                        /* (not through set_view: the slot's clip let go here too) */
+        }
         ui.pop_until = 0;
         app_redraw = 1;
     }
-    /* HOME: a tap = the Arrangement, held = this view's help, with another button = a combination */
+    /* HOME: a tap = the Arrangement (from the Arrangement: THE TABLE, and back), held = this view's help, with
+     * another button = a combination */
     if (pressed & panel_mask(B_HOME)) {
         ui.combo_used = 0;
         ui.home_t = fm1_ms;
@@ -4271,8 +4337,8 @@ static void buttons(void)
             app_redraw = 1;
         } else if (!ui.combo_used && ui.songs)
             songs_close();
-        else if (!ui.combo_used && ui.view != V_ARR)
-            set_view(V_ARR);
+        else if (!ui.combo_used)
+            set_view(ui.view == V_ARR ? V_TBL : V_ARR);
     }
     for (b = 0; b < NB; b++) {
         if (!(pressed & panel_mask(b)) || b == B_GLO || b == B_HOME)
@@ -4318,7 +4384,12 @@ static void buttons(void)
                     ui.take_pl[l] = -1;
             }
             break;
-        case B_SEQ: set_view(ui.view == V_CLIP ? V_ARR : V_CLIP); break;
+        case B_SEQ:                              /* THE TABLE: the slot's clip (a new one in an empty slot), and back */
+            if (ui.view == V_TBL)
+                tb_edit();
+            else
+                set_view(ui.view == V_CLIP ? (ui.tb_ed ? V_TBL : V_ARR) : V_CLIP);
+            break;
         case B_EDIT: set_view(ui.view == V_SOUND ? V_ARR : V_SOUND); break;
         case B_FX: set_view(ui.view == V_FX || ui.view == V_TBL ? V_ARR : V_FX); break;
         case B_SCL: set_view(ui.view == V_SCL ? V_ARR : V_SCL); break;
@@ -4384,15 +4455,21 @@ static void keys(void)
             s = step_of_key(k);
             if (s < 0 || s >= (int)NSLOT)
                 continue;
-            if (panel_held(B_HOME)) {            /* HOME + a white key: the row */
+            if (panel_held(B_HOME)) {            /* HOME + a white key 1..8: that row */
                 ui.combo_used = 1;
                 if (ui.help) {
                     ui.help = 0;
                     app_redraw = 1;
                 }
                 tb_scene((uint32_t)s);
-            } else
-                tb_launch_slot(set.lane, (uint32_t)s);
+            } else if (s < (int)NLANES) {        /* white key 1..5: that lane's slot in the cursor's row (and the
+                                                  * lane selected: OCT-, the knobs and a slot's take are its) */
+                if (set.lane != (uint32_t)s) {
+                    set.lane = (uint8_t)s;
+                    dirty |= DIRTY_SET;
+                }
+                tb_launch_slot((uint32_t)s, ui.tsel);
+            }
         }
         return;
     }
@@ -4428,7 +4505,7 @@ static void leds(void)
 #define LED(b, on) fm1_led_key(panel.btn[b], (on) ? 1 : 0)
     LED(B_PLAY, sq.playing);
     LED(B_REC, sq.rec);
-    LED(B_HOME, ui.view == V_ARR);
+    LED(B_HOME, ui.view == V_ARR || ui.view == V_TBL);
     LED(B_SEQ, ui.view == V_CLIP);
     LED(B_EDIT, ui.view == V_SOUND);
     LED(B_GLO, ui.view == V_MIX || ui.global);
@@ -4449,11 +4526,11 @@ static void leds(void)
                 on |= clip_find((uint32_t)c, ui.ccur, ui.ccur + grid_t(), key) >= 0;
         } else if (ui.view == V_SCL && set.scale != SC_CHROM && set.smode == SM_SNAP)
             on |= in_scale(KEY0 + k);            /* the Scale view: the keys in key lit */
-        else if (ui.view == V_TBL && ui.sr_on != 1u) {   /* THE TABLE: the lane's filled slots, the playing one
-                                                          * blinking on the beat */
-            int s = step_of_key(k);
-            if (s >= 0 && s < (int)NSLOT && set.tbl[set.lane][s])
-                on |= !tb_playing(set.lane, (uint32_t)s) || tb_blink();
+        else if (ui.view == V_TBL && ui.sr_on != 1u) {   /* THE TABLE: keys 1..5 the cursor row's filled slots,
+                                                          * a playing one blinking on the beat */
+            int l = step_of_key(k);
+            if (l >= 0 && l < (int)NLANES && set.tbl[l][ui.tsel % NSLOT])
+                on |= !tb_playing((uint32_t)l, ui.tsel % NSLOT) || tb_blink();
         }
         fm1_led_key(14u + k, on);
     }
