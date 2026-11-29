@@ -143,7 +143,8 @@ lane must be POLY (Sound view, MODE).
 each slot a clip on a card. Tap HOME again to go back to the Arrangement.
 
 1. **Play the demo live:** load the demo (HOME+ARP, EDIT twice), then HOME+FX. Its first four rows are ready.
-   **HOME + the lowest white key** plays row 1, and the song starts. Hold HOME and press the 3rd white key: at the
+   **HOME + the lowest white key** plays row 1, and the song starts. Starting from THE TABLE, only the clips you
+   launch play (OCT+ brings the arrangement back in). Hold HOME and press the 3rd white key: at the
    next bar, everything comes in.
 2. **One lane at a time:** SELECT picks the row. The **five lowest white keys** are the five lanes (drums, then
    the four synths): each launches its lane's clip in that row. **OCT-** stops the selected lane, **OCT+** hands

@@ -2914,6 +2914,17 @@ static void table_test(void)
         render(4096);
         check("white key 3: the lead launches the cursor row's slot", sq.playing && set.lane == 2u &&
                                                                          sq.tb_mode[2] == TBM_CLIP && sq.tb_slot[2] == 7u);
+        for (l = 0, ok = 1; l < NLANES; l++)
+            ok &= l == 2u || sq.tb_mode[l] == TBM_STOP;
+        check("a launch from stopped: only it plays, the other lanes silent (not the arrangement)", ok);
+        tap_key(WHITE[0]);                       /* the drums' slot 7 is empty: it says so, the lane stays silent */
+        render(4096);
+        check("an empty slot launched: the lane still silent", sq.tb_mode[0] == TBM_STOP);
+        press(B_OCTUP);                          /* OCT+: the lanes back to the arrangement */
+        play_to((sq.pos / TPB + 1u) * TPB + 2u);
+        for (l = 0, ok = 1; l < NLANES; l++)
+            ok &= sq.tb_mode[l] == TBM_ARR;
+        check("OCT+ after it: every lane the arrangement's again", ok);
         press(B_PLAY);
         render(2048);
         press(B_HOME);                           /* (back to the Arrangement) */

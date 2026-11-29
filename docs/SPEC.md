@@ -264,7 +264,7 @@ THE TABLE is how it is played live and how a played version is written back.
 - **Controls:** ALGO picks the lane, SELECT the slot (the row). The **five lowest white keys** (F3 .. C4 on the
   panel, whatever the octave) are the five lanes: each launches its lane's slot in the cursor's row and selects
   that lane (their LEDs: the lanes with a clip in the row, a playing one blinking); **HOME + one of the eight lowest
-  white keys** launches that row (every lane's slot in it; an empty one stops its lane). Stopped, a launch starts the song from the cursor's bar with it. **OCT-** stops the selected lane at the
+  white keys** launches that row (every lane's slot in it; an empty one stops its lane). Stopped, a launch starts the song from the cursor's bar with it, and only what is launched plays: every other lane starts stopped, not the arrangement's (OCT+ hands them back; with REC armed they write rests). **OCT-** stops the selected lane at the
   next launch point, **OCT+** hands every lane back to the arrangement there. A playing slot pressed again restarts
   at the next launch point. An empty slot without REC says how to fill it. MIDI in still plays the selected lane.
 - **Editing a slot (SEQ):** SEQ opens the cursor slot's clip in the Clip view (the info line says SLOT 7  CLIP 7);
@@ -291,7 +291,7 @@ THE TABLE is how it is played live and how a played version is written back.
   every lane back); meanwhile the arrangement's clips on it are silent. A launched clip plays from its start and
   loops; the launch points are counted from the song's start, so clips launched apart stay in time with each other
   and with the MIDI clock, and the loop going round starts them again from their starts. Leaving THE TABLE keeps
-  them playing. Lanes nobody launched play the arrangement.
+  them playing. Lanes nobody launched play the arrangement, except when a launch started the song: then they start stopped.
 - **Recording the performance (REC armed and playing):** every launch writes a linked placement of its clip into
   the arrangement on its lane at the bar it starts (a launch between bar lines, NOW or 1 BEAT, from the next one:
   the line under the table says REC: LAUNCHES ON BARS while that quantize is set), and the placement grows bar by

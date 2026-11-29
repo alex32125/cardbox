@@ -3083,12 +3083,19 @@ static void clip_glue_next(void)
 /* --------------------------------------------------- THE TABLE: actions --- */
 static void tb_queue(uint32_t l, uint32_t v)     /* a slot (v: slot + 1), TB_STOP or TB_HOME at the next launch point */
 {
-    if (!sq.playing && v > NSLOT) {              /* stopped: nothing plays to stop */
+    if (!sq.playing && !sq.play_req && v > NSLOT) {   /* stopped: nothing plays to stop */
         sq.tb_q[l] = 0;
         return;
     }
     sq.tb_q[l] = (uint8_t)v;
-    if (!sq.playing && !sq.play_req) {           /* stopped: the song starts from the cursor, the launch with it */
+    if (!sq.playing && !sq.play_req) {           /* stopped: the song starts from the cursor, the launch with it, and
+                                                  * only what is launched plays: every other lane starts stopped (not
+                                                  * the arrangement's; OCT+ hands them back). Keys pressed before the
+                                                  * first tick replace their lane's stop with their slot. */
+        uint32_t o;
+        for (o = 0; o < NLANES; o++)
+            if (!sq.tb_q[o])
+                sq.tb_q[o] = TB_STOP;
         sq.start_tick = (uint32_t)set.cursor * TPB;
         sq.play_req = 1;
     }
