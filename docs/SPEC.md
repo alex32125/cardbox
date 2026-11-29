@@ -7,11 +7,12 @@ projects saved under the old name load.)
 
 CARDBOX is a clip-based groovebox for the M-VAVE FM-1. A song is an arrangement of five lanes: one **Drums** lane
 (eight synthesized analog-style drums) and four **Synth** lanes (two-oscillator subtractive synths, each mono or up to
-4-voice poly). There are no patterns and no session/launch view: you press REC and play the keys (or send MIDI in), and
+4-voice poly). There are no patterns: you press REC and play the keys (or send MIDI in), and
 what you play is quantized and written straight into the timeline as **clips** of 1–8 bars on the selected lane. Clips
 can then be edited step by step, moved, copied and resized in the arrangement. The project (arrangement, clips, drum
 kit, four synth sounds, mixer, settings) is kept across a power-off. MIDI clock in and out keeps it in time with a DAW;
-every lane can also send its notes out over USB-MIDI.
+every lane can also send its notes out over USB-MIDI. A launch view (THE TABLE) plays clips live and records the
+performance back into the arrangement, and a chord input mode makes one key a chord.
 
 ## Concepts
 
@@ -161,19 +162,27 @@ every lane can also send its notes out over USB-MIDI.
 - **New song (HOME+EDIT, twice within 3 s; the first press asks, as red tape):** every clip and placement goes, the
   loop returns to bars 1..4 and the cursor to bar 1; the sounds, mixer, tempo and Global's settings stay. Nothing is
   stored until SAVE, so a song cleared by mistake is still in flash until then (power off without saving).
-- **SONGS (HOME+ARP; ARP, HOME or HOME+ARP close it):** the song loader. Rows: DEMO SONG (built in), each song
+- **SAVE (any view): the song loader, to pick where the song goes.** The cursor starts on the song's own row when
+  it is a library song, else on NEW SONG (the library full: on the first song, with NO FREE SLOT: STORE OVER ONE).
+  SAVE again saves it there (below) and closes the loader ("SONG 03 SAVED"); ARP or HOME closes it without saving.
+  So saving is two presses as before, and every save is a library song. HOME+SAVE stays DELETE CLIP (EMPTY SLOT in
+  THE TABLE).
+- **SONGS (HOME+ARP, to load; ARP, HOME or HOME+ARP close it):** the same song loader, the cursor on the song's
+  own row (else DEMO SONG); a save here keeps it up. Rows: DEMO SONG (built in), each song
   in the library (SONG 01..17 with its bars, tempo and meter; the one in memory marked gold) and NEW SONG while a
   number and a block are free; SELECT, ALGO or KNOB 1 picks one. EDIT loads it in place of the song in memory
-  (asks first: EDIT again; on NEW SONG it starts an empty one), SAVE stores the song in memory there (on NEW SONG
-  as the lowest free number; over a song it asks first), REC deletes it (asks first), SEQ sends the song in memory
-  over USB (below). Under the rows, the space: a chip a block of flash (17), gold where songs are, bright for the
+  (asks first: EDIT again; on NEW SONG it starts an empty one), SAVE saves the song in memory there (on NEW SONG
+  as the lowest free number; over its own row at once; over another song it asks first: SAVE AGAIN) and always as
+  the working song too (its records, which power-on loads), even when the library copy does not fit ("SAVED. NO
+  SPACE FOR A SONG COPY"); REC deletes it (asks first), SEQ sends the song in memory over USB (below). Under the rows, the space: a chip a block of flash (17), gold where songs are, bright for the
   selected one; "n OF 17 BLOCKS FREE" and the blocks the song in memory needs. PLAY still plays.
 - **The library:** store slots 19..35, 17 blocks of 4 KB. A song is its stream (below) cut into blocks of 4060
   bytes, each with a 16-byte head (magic "CBX1", the song's number, the part and how many, the save it belongs to,
   bars, tempo, meter); a short song takes one block, the largest possible all 17. A song is the newest save whose
   parts are all there; a save takes free blocks first, so one cut off by a power loss leaves the one before. The
   song in memory keeps its own records (slots 0..18) and loads at power-on as before; the settings' `song` byte
-  (the old reserved `_r1`) says which library song it is, and SAVE then updates that copy too ("SONG 03 SAVED").
+  (the old reserved `_r1`) says which library song it is, so SAVE opens the loader on that row. The low-battery
+  save (short stack) writes only these working records, not a library copy.
 - **The song stream (version 1, little-endian; the library's format and the SysEx dump's):** u16 n + n bytes of
   the settings record; u16 n + n bytes of the sounds record; u16 placements, each lane, clip, start bar, bars; u8
   clips, each index, lane, bars, n, then n events of 8 bytes (tick u16, key, velocity, length u16, 0 u16). A
@@ -196,18 +205,176 @@ every lane can also send its notes out over USB-MIDI.
   Takes record the notes held (the chord), not the arp's, so a clip plays back through the arp again; MIDI out sends
   what the arp plays. The ARP LED is lit in the view or while the selected lane's arp is on.
 
+## Chord input
+
+One key plays a whole chord. Per synth lane, on the Scale view's second page (SCL, then SELECT: SCALE LOCK |
+CHORD), because SCALE chords are built from the song's scale.
+
+- **Page CHORD, its chips:** KNOB 1 **CHORD** (OFF, SCALE, MEMORY); KNOB 2 **TYPE** (TRIAD, 7TH, SUS2, SUS4, 6TH,
+  ADD9; SCALE, and the chords with no scale); KNOB 3 **INVERT** (ROOT, 1ST, 2ND, 3RD: each moves the lowest note up
+  an octave; 3RD on a three-note chord plays as the 2ND); KNOB 4 **VOICING** (CLOSE; DROP 2: the second note from
+  the top an octave down; WIDE: the lowest an octave down). ALGO picks the lane, as in the rest of the view. In the
+  middle: what the lane's last key plays, its notes named (C4 E4 G4) and lit gold on an octave (the lowest red);
+  above it the lane, or ONE NOTE A KEY (OFF), MONO: CHORDS NEED POLY, SYNTH LANES ONLY (the drums).
+- **SCALE:** the key, after scale lock (SNAP or FOLD), is the chord's root; the other notes are the scale's degrees
+  above it (TRIAD 3rd and 5th, 7TH adds the 7th, SUS2 / SUS4 the 2nd / 4th for the 3rd, 6TH the 6th, ADD9 the 9th).
+  The quality follows the scale: in C major D plays D minor, B plays B diminished, D 7TH plays D F A C. With the
+  scale OFF (chromatic) the chords are major (D: D F# A).
+- **MEMORY:** hold two to four keys in the CHORD page and turn PRESETS: the shape is learned (a stamp: LEARNED C4
+  D#4 G4), kept as its notes' distances above the lowest. Every key then plays that shape on its own note; scale
+  lock moves the key, not the shape. Until a shape is learned, MEMORY plays a major triad (the page says MEMORY:
+  HOLD KEYS, PRESETS). One key held, or a spread over four octaves: not learned, and a stamp says why.
+- **Size:** at most four notes, every one inside 0..127. A lane has one voice of its own and shares four with the
+  other POLY lanes, so a four-note chord takes its own voice and three shared ones: two lanes playing four-note
+  chords at once steal from each other (oldest first, as ever). On a MONO lane a key plays its one note.
+- **Where it sits:** the keys -> scale lock -> chord -> arp -> voices. With the arp on, one key arpeggiates its
+  chord (the arp's held notes are the chord's). MIDI in plays as it is sent (a keyboard plays its own chords), and
+  clips do not go through it: they already hold the notes.
+- **Recording:** a take writes the chord's notes, each with the key's velocity and length, so the note cards, the
+  piano roll, the DAW and MIDI out see real chords and the clip plays the same with CHORD OFF. Step input in the
+  Clip view writes the whole chord on the cursor's card; the same key again takes out the notes it would write.
+  MIDI out sends the chord's notes (or what the arp plays).
+- **Inside:** `chord_notes` (dbx_model.c) builds a chord from the settings alone; the audio ISR calls it on a key
+  press (dbx_seq.c key_down, which keeps the notes with the key so its release ends exactly those) and the main
+  loop for step input and the page.
+- **Stored:** per lane, eight bytes appended to the settings record: mode, type, inversion, voicing, then the
+  learned shape (how many notes, three distances). An older record loads with CHORD OFF; a damaged shape is
+  dropped.
+- **Tests:** SCALE in C major on each degree; every TYPE on C and the 7TH on D; each inversion and voicing; a chord
+  at the top of the range; no scale: major; MEMORY before and after learning, one key not learned; one key on three
+  voices and all released; MONO; a take writing D F A together; step input writing and taking out C E G; the arp
+  over a chord; the settings across a power cycle, from before chords, and out of range; the page and the help.
+
+## Performance mode: THE TABLE
+
+A launch view in the manner of a DAW's session view, and a way to record a performance into the arrangement.
+**HOME+FX** opens it (HOME, FX or HOME+FX close it; the title bar says THE TABLE). The arrangement stays the song;
+THE TABLE is how it is played live and how a played version is written back.
+
+- **The grid:** five lanes (columns, their suits on top: bright while THE TABLE has the lane, the selected one
+  underlined) by eight slots (rows). A slot holds a clip of the pool (an index, or empty): nothing is copied, so a
+  slot costs one byte and editing its clip anywhere changes it here. A clip only a slot holds (recorded into it) is
+  kept. A row across the lanes is a **scene**.
+- **The look:** each slot a card on the felt. Empty: a faint outline with its number. A clip: face down (the deck's
+  red back, its length in bars). Playing: face up with its lane's suit and edge, a ribbon along its bottom for how
+  far it is. Queued: its edge flashes gold on the half beat until it fires; a stop queued flashes the playing card
+  red; the slot being recorded into has a red edge. The cursor's card has a gold edge. The line under the table:
+  what the cursor's slot holds (SLOT 3  CLIP 4  2 BARS, or EMPTY), or the recording; the launch quantize at its right.
+- **Controls:** ALGO picks the lane, SELECT the slot. The **eight lowest white keys** (F3 .. F4 on the panel, the
+  drum pads' keys, whatever the octave) launch the selected lane's slots 1..8 (their LEDs: the filled slots, the
+  playing one blinking); **HOME + a white key** launches that row (every lane's slot in it; an empty one stops its
+  lane). Stopped, a launch starts the song from the cursor's bar with it. **OCT-** stops the selected lane at the
+  next launch point, **OCT+** hands every lane back to the arrangement there. A playing slot pressed again restarts
+  at the next launch point. An empty slot without REC says how to fill it. MIDI in still plays the selected lane.
+- **Filling slots:** KNOB 1 picks the cursor slot's clip from the pool (EMPTY, then the lane's clips in order; it
+  will not drop a clip only that slot holds); **HOME+REC captures**: the clip each lane plays at the arrangement's
+  cursor bar goes into the cursor's row, a scene made from that moment of the song (empty where a lane has nothing);
+  HOME+SAVE twice empties the cursor's slot (its clip goes too when nothing else shows it; the question says so).
+  KNOB 2 sets the **launch quantize** (NOW, 1 BEAT, 1 BAR (the default), 2 BARS, 4 BARS), KNOB 3 the lane's level
+  and KNOB 4 its reverb send, for playing the mix. The demo song deals four rows: the groove (drums, bass), with the
+  pad, everything, and a break (pad and piano).
+- **Recording into a slot:** REC, then a key on an empty slot (stopped, the song starts, with the count-in if it is
+  on) records a new clip there from its launch point: while it records the keys play the lane (ALGO stays), takes
+  as ever (quantized, notes with their lengths, chords; timed on a clock the loop does not turn back). REC again
+  ends it (REC goes off), as do STOP and leaving THE TABLE: its length is the bars it ran, rounded up, except a bar
+  only begun (less than a beat), 1 .. 8 bars, and it loops from there as a clip of the pool. Nothing in the
+  arrangement changes.
+- **Playback:** a lane follows THE TABLE from a launch until it is handed back (OCT+) or the song stops (STOP hands
+  every lane back); meanwhile the arrangement's clips on it are silent. A launched clip plays from its start and
+  loops; the launch points are counted from the song's start, so clips launched apart stay in time with each other
+  and with the MIDI clock, and the loop going round starts them again from their starts. Leaving THE TABLE keeps
+  them playing. Lanes nobody launched play the arrangement.
+- **Recording the performance (REC armed and playing):** every launch writes a linked placement of its clip into
+  the arrangement on its lane at the bar it starts (a launch between bar lines, NOW or 1 BEAT, from the next one:
+  the line under the table says REC: LAUNCHES ON BARS while that quantize is set), and the placement grows bar by
+  bar while it plays, a beat behind the playhead (a placement longer than its clip loops it). A stop writes a rest
+  (the bars it passes are cleared); handing the lane back writes nothing more. What the lane held there is cut where
+  the performance reaches it, and a placement starting under it goes. A clip already playing when recording starts
+  is written from its next pass. The whole performance is placements, no events: it takes no clip space. REC tapped
+  twice undoes it like a take. A lane whose 64 placements are used says FULL TABLE and its lane.
+- **Odd meters:** 1 BAR follows the time signature (a 7/8 bar is 336 ticks).
+- **Inside:** the main loop queues a request per lane (`sq.tb_q`: a slot, stop or back); the audio ISR fires it at
+  the launch point (dbx_seq.c tb_launch, tb_fire) and plays the lane's clip itself (tb_play), and tells the main
+  loop each launch and each new pass (a ring), which writes the performance (dbx_ui.c table_follow) and times a
+  slot's take.
+- **Stored:** the grid (40 bytes) and the launch quantize, appended to the settings record (an older record loads
+  with an empty table and 1 BAR), so the library and the SysEx dump carry it with the song; slots are checked
+  against the clips on load. NEW SONG empties it.
+- **Tests:** the view, its LED and help; the demo's rows; a row launched from stopped (the song starts, empty lanes
+  silent); 1 BAR, 1 BEAT and NOW (OCT-) firing on their lines, OCT+ back at the next bar, in 4/4 and 7/8; the MIDI
+  clock unbroken; STOP handing every lane back; capture, emptying, KNOB 1 and 2; a performance (two rows, rests, a
+  placement cut and one gone, no new clips) and its undo; a slot's take (its length, its note, the arrangement
+  untouched, its loop); the table across a power cycle; HOME+FX and FX. Screens: build/shots/table*.png.
+
+## Performance FX (built, 2026-11-28)
+
+Four FX on the whole mix, for playing a song live: **hold HOME and turn a knob**, in any view (HOME + a knob has no
+other meaning). Each is off at 0; the value stays where it is left when HOME is let go, so an FX keeps going until
+it is turned back to 0 (**HOME + ENV** turns all four off at once: HOME + SAVE deletes a clip).
+A knob turned while HOME is held counts as a combination, like HOME + a button: it closes the help card if the 500 ms
+hold has opened it, and letting HOME go then does not jump to the Arrangement. While HOME is held after a knob turn
+the body shows a card of what the four do (an FX that is on has its name in gold) and the four as chips on the
+rail (GLITCH 1/8 .. 1/64, FILTER LP / OFF / HP with its arc from the middle, STOP its time, THROW 0..100); the knob
+turned last rings gold. Once HOME is let go, the bar's lower edge stays gold while any FX is on. The song keeps time
+underneath all of them (the sequencer, the MIDI clock and recording run on), so letting go lands on the beat.
+Code: `firmware/app/dbx_pfx.c` (knobs, chips), `dbx_dsp.c` `pfx_run` and `dly_throw` (the sound).
+
+- **KNOB 1 GLITCH (beat repeat):** OFF, then 1/8, 1/16, 1/32, 1/64 (a detent each): the slice of the mix just before
+  a line of that grid plays over and over, a stutter that gets faster as the knob goes up. Turned to another
+  length it catches a new slice at the next line (at once while the transport is stopped); back to OFF the live
+  sound returns in 5 ms. Every pass fades in and out over 5 ms (an eighth of the slice for a short one), so nothing
+  clicks and the stutter has its edges.
+- **KNOB 2 FILTER (DJ filter):** two ways from the middle. The chip's centre (64) is OFF; down from there a
+  low-pass sweeps from 16 kHz to ~150 Hz, up from there a high-pass sweeps from ~20 Hz to ~6 kHz, both with a
+  mild peak (Q 1, never a whistle). A state variable filter (as the synth's) on the master; the cutoff glides
+  (~4 ms), and near the middle the filtered sound is mixed in from the dry, so turning it never steps.
+- **KNOB 3 STOP (tape stop):** turned up from 0 the mix slows and pitches down to a halt; the knob sets how long
+  that takes (fast at the top: 1.5 s at 1 .. 0.1 s at 127); below a fifth of the speed it fades out, so it ends
+  silent. It stays silent while the song runs on underneath. Back to 0 it spins up again (100 ms, the pitch rising)
+  while the live sound crossfades in over the same 100 ms. It reads GLITCH's buffer; with both up, STOP is heard
+  over GLITCH.
+- **KNOB 4 THROW (dub throw):** every lane (as mixed, after its own FX) is sent into the delay by the knob's amount
+  on top of the lanes' own sends, and the delay's feedback rises from its set value towards 0.97 at the top: a
+  wash that keeps going on its own. Its amount glides there and back over 50 ms; turned back to 0 the tail rings
+  out at the FX view's feedback. While THROW is up the delay runs its loop with a soft clip (`dly_throw`, at most
+  1), so 0.97 with everything sent in cannot run away; once it is down the delay's idle check works as before.
+- **Where they sit:** lanes -> their FX and sends (THROW adds to the delay send here) -> dry + delay + reverb +
+  click -> GLITCH / STOP (they catch here) -> FILTER (so a filter can be swept over a stutter or a stop) -> MASTER.
+- **Budgets:** GLITCH and STOP share one buffer of the mix at half rate (22.05 kHz, read back with linear
+  interpolation): 2 x 4800 16-bit frames, 19 KB of the pool (382416 of 391168 B after it; build.py wants 8 KB
+  free), 0.22 s. A slice is at most 0.21 s: 1/8 fits from 142 BPM, 1/16 from 71; a longer one is held at 0.21 s
+  (as the delay holds long times), still started on its line. The buffer fills while HOME is held or an FX is up
+  (`pfx_arm`), so a slice caught at once is already there; it stops filling before it would write over what
+  GLITCH or STOP read. ISR cost (tests/target_budget.txt): `pfx_run` 631 (about a third of one synth voice) only
+  while something is up, `dly_throw` 107 in place of the delay's 83 while THROW is up; all four off and at rest,
+  one test a block and the mix bit-exact (`pfx_run` is not called). The grid comes from `pfx_clock` in
+  `app_audio`, block-accurate (0.73 ms).
+- **Not stored:** a live gesture, not in the settings record (nothing to save is marked), off at power-on.
+  Recording takes the notes as played, not the FX (a take sounds dry when played back); MIDI out sends the notes.
+- **Tests (tests/pfx_test.c, in tests/run_tests.sh):** FILTER low (2 kHz down 30 dB, 60 Hz through) and high
+  (200 Hz down 30 dB), across at once without a step, back at rest in the middle; GLITCH waiting for its line,
+  its 1/16 length at 60 (held), 120 and 240 BPM, caught at once while stopped and repeating with its period, its
+  way out without a click; STOP at 127 stopped after 0.1 s and silent, its spin-up without a click, at 1 half
+  speed after 0.75 s and stopped by 1.5 s with the buffer held; THROW at the top with 30 s of a full mix bounded,
+  then rung out to an idle delay; HOME + KNOB 1..4 in the FX view, the chips (build/shots/pfx_chips*.png, layout
+  lint), HOME's release keeping the view and the values, nothing marked to save, the gold edge
+  (pfx_on_bar.png), HOME + ENV, the help card giving way to the chips; the MIDI clock unbroken while playing
+  with GLITCH, STOP and THROW up, and everything at rest (bit-exact) after.
+
 ## What is stored (flash store: 36 records of 4 KB)
 
 The song library: slots 19..35 (above, "The library"). The song in memory:
-- settings (tempo, swing, quantize, metronome, clock source, MIDI channels, mixer, FX, scale, arp, reverb): 1
-  record; the reverb's fields (`rev`, `rsend`) are appended at its end, so an older, shorter record loads with
-  the reverb at its defaults (every send 0)
+- settings (tempo, swing, quantize, metronome, clock source, MIDI channels, mixer, FX, scale, arp, reverb, chords,
+  THE TABLE): 1 record; the reverb's fields (`rev`, `rsend`), then the chords (`chord`) and THE TABLE (`tbl`, `tq`)
+  are appended at its end, so an older, shorter record loads with them at their defaults (every send 0, CHORD OFF,
+  the table empty)
 - sounds (drum kit + 4 synth instruments): 1 record, version 2 (16 bytes a drum, 64 a synth: room to grow); a
   version 1 record (8 and 32) is converted on load, the new parameters at their defaults
 - arrangement (placements: up to 64 per lane, loop range): 1 record
 - clips: up to 64 clips of up to 126 events (1012 bytes each), 4 clips per record: 16 records (slots 3..18)
 
-Saved on SAVE (confirmed); loaded at power-on; damaged or foreign records fall back to defaults.
+Saved on SAVE (in the song loader, with a library copy) and by the low-battery save; loaded at power-on; damaged
+or foreign records fall back to defaults.
 
 ## MIDI
 
@@ -260,6 +427,11 @@ Added (2026-11-27), each covered by tests/app_test.c (songs_test):
 - **SONGS and the library:** the loader (load, store, store as new, delete, each asking where it loses something),
   the space meter, a song of every size up to 17 blocks, a song stored and loaded back exactly, the library across
   a power cycle, SAVE updating a library song's copy, half a newer save left by a power loss.
+- **SAVE opens the loader (2026-11-28, save_test):** on NEW SONG for a new song or the demo, on the song's own row
+  for a library song; SAVE again into a free slot (the next number) or over its own slot without a question, over
+  another song only after SAVE AGAIN; the loader closes; ARP closes it with nothing written; HOME+ARP still loads
+  (a save there keeps the loader up); the library full; the working song back at power-on; the Arrangement's
+  help card's layout.
 - **Time signature:** Global's TIME SIG row (the rows now scroll: nine), 3/4 and 6/8 bars, the playhead kept in its
   bar when the meter changes while playing.
 
@@ -279,16 +451,27 @@ Added (2026-11-28, v0.3), covered by tests/app_test.c (battery):
   next power-on deals the BUSTED card, clears it in flash, then plays the opening from its start; the power-on after
   that has no card; USB power clears the flag and stacks gold chips. Screens: build/shots/batt_*.png.
 
+Added (2026-11-28), covered by tests/app_test.c (chord_test, table_test):
+- **Chord input** and **THE TABLE**, above. The audio ISR's budget: their rare paths (chord_notes, tb_launch,
+  tb_play, clip_events) are listed in tests/target_budget.txt.
+
 ## Open questions
 
 - Undo depth (v1: the last take only).
 - Whether clips longer than 8 bars or more than one project are wanted later.
 - Exact key layout of the 8 drum pads (lowest white keys vs. a split across the keyboard).
 - Per-step parameter changes (p-locks), automation lanes.
+- Chord input: a STRUM (the chord's notes spread over 0..100 ms) as a fifth value or a third page; whether MIDI in
+  should go through CHORD too (built: the keys only).
+- THE TABLE: whether a lane handed back by OCT+ should rejoin the arrangement at once or at the next launch point;
+  more than eight rows (scrolling); follow actions (a slot that launches the next after n passes).
+- Performance FX: a momentary mode (an FX only while HOME is held, for GLITCH and STOP); a longer GLITCH buffer
+  (1/8 at any tempo, 1/4 slices) if the delay's buffer were halved (2 x 16384, 0.37 s, frees 64 KB); GATE (a
+  tempo-synced chop) as a fifth FX on a second HOME page; whether THROW should also feed the reverb.
 
 ## Out of scope for v1
 
-Chorus, a session/launch view, song chains other than the
+Chorus, song chains other than the
 arrangement, samples, Bluetooth/WiFi. Loading a song sent from a computer (SysEx in is the update protocol's).
 
 ## Milestones

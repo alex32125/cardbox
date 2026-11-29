@@ -17,13 +17,15 @@ covers the effects, the reverb in detail. For the full list of every parameter, 
 | **SEQ** | the Clip view (note cards, piano roll, drum grid) |
 | **EDIT** | the Sound view (engine, filter, envelopes, LFOs) |
 | **FX** | the FX view: delay, lane FX, reverb |
-| **SCL** | scale lock |
+| **HOME+FX** | THE TABLE: launch clips live (section 6) |
+| **SCL** | scale lock; SELECT: the CHORD page (section 5) |
 | **ARP** | the arpeggiator |
 | **GLO** (tap / hold) | the Mixer / Global settings |
 | **ENV**, **LFO** | jump to the envelope or LFO pages of the Sound view |
 | **OCT− / OCT+** | octave of the keys |
 | **PLAY**, **REC** | transport; REC tapped twice undoes the last take |
-| **SAVE** (twice) | stores the whole project |
+| **SAVE** (twice) | saves the song: the first press opens SONGS on its slot, the second saves it there |
+| **HOME+ARP** | SONGS, to load a song or the demo |
 
 Pressing a view's button again goes back to the Arrangement. In every edit view, the same controls apply:
 
@@ -40,7 +42,7 @@ The lanes are suits: the **joker** (gold) is DRUMS, then **spades, hearts, diamo
 ## 2. Your first loop in two minutes
 
 1. **Hear the demo:** HOME+ARP opens SONGS; on DEMO SONG press EDIT, then EDIT again within 3 s. Press PLAY. This
-   replaces the song in memory, so store your own first if it matters (in SONGS: NEW SONG, then SAVE).
+   replaces the song in memory, so save your own first if it matters (SAVE, then SAVE again).
 2. **Start fresh:** HOME+EDIT twice clears the song (your sounds and mixer stay).
 3. **Drums:** with the DRUMS lane selected (ALGO), press **REC** then **PLAY**, and play the pads. Hits are
    quantized and written as a clip at the cursor. Press PLAY again to stop.
@@ -50,7 +52,10 @@ The lanes are suits: the **joker** (gold) is DRUMS, then **spades, hearts, diamo
    removes it; KNOB 1..3 set note, velocity and length.
 6. **Arrange:** in the Arrangement, HOME+SEQ copies a clip and HOME+PLAY pastes it (linked). KNOB 1/2 set its
    length and position; KNOB 3/4 set the loop.
-7. **Save:** SAVE, then SAVE again. Nothing is kept across a power-off until you do.
+7. **Save:** press SAVE: SONGS opens with the cursor on your song's slot (NEW SONG for a song that has none yet).
+   Press SAVE again to save it there ("SONG 01 SAVED") and you're back where you were. To put it in another slot,
+   move with SELECT first; over another song, SAVE asks once more. ARP or HOME closes SONGS without saving.
+   Nothing is kept across a power-off until you save; the song you saved last is the one that's there at power-on.
 
 ## 3. The FX view
 
@@ -116,7 +121,58 @@ everything except the bass.
 The reverb's settings (each lane's send, SIZE, DAMP, WIDTH) are part of the project: **SAVE twice** keeps them.
 Songs saved before the reverb existed load with every send at 0, so they sound exactly as before.
 
-## 5. More to explore
+## 5. Chords from one key
+
+In the Scale view (**SCL**), **SELECT** turns to the **CHORD** page. It works on the selected synth lane, and the
+lane must be POLY (Sound view, MODE).
+
+| KNOB 1 CHORD | KNOB 2 TYPE | KNOB 3 INVERT | KNOB 4 VOICING |
+| --- | --- | --- | --- |
+| OFF, SCALE, MEMORY | TRIAD, 7TH, SUS2, SUS4, 6TH, ADD9 | ROOT, 1ST, 2ND, 3RD | CLOSE, DROP 2, WIDE |
+
+- **SCALE:** each key plays the chord of the song's scale built on it. Set the scale to C MAJOR, and C, D and E
+  give you C major, D minor and E minor without any theory.
+- **MEMORY:** hold a chord of 2 to 4 keys and turn **PRESETS**. From then on every key plays that shape from its
+  own note.
+- The page shows what the last key played. Takes record the chord's notes, and step input writes the whole chord on
+  the cursor's card (the same key again takes it out). Turn the arp on and one key arpeggiates the chord.
+
+## 6. Playing live: THE TABLE
+
+**HOME+FX** opens THE TABLE: the five lanes across, eight slots down, each slot a clip on a card.
+
+1. **Play the demo live:** load the demo (HOME+ARP, EDIT twice), then HOME+FX. Its first four rows are ready.
+   **HOME + the lowest white key** plays row 1, and the song starts. Hold HOME and press the 3rd white key: at the
+   next bar, everything comes in.
+2. **One lane at a time:** ALGO picks the lane. The **eight lowest white keys** launch its slots 1 to 8. **OCT-**
+   stops the lane, **OCT+** hands every lane back to the arrangement.
+3. **When things start:** KNOB 2 sets the launch quantize (NOW, 1 BEAT, 1 BAR, 2 BARS, 4 BARS). Cards waiting to
+   start flash gold.
+4. **Fill slots:** KNOB 1 puts any of the lane's clips in the cursor's slot. **HOME+REC** captures the arrangement's
+   cursor bar as a whole row. **REC, then a key on an empty slot**, records a new clip right there: play it, then
+   press REC again to end it. HOME+SAVE twice empties a slot.
+5. **Record your performance:** press **REC**, then launch. Every launch is written into the arrangement as linked
+   clips, bar by bar; a stopped lane is written as a rest. It costs no clip space. **REC tapped twice** undoes it.
+
+KNOB 3 and 4 ride the lane's level and reverb send while you play. Keep the quantize on 1 BAR or longer when you
+record, so the arrangement plays back exactly what you played.
+
+### Performance FX: hold HOME, turn a knob
+
+In any view, **hold HOME and turn KNOB 1..4** for four FX on the whole mix. The chips come up while HOME is held;
+let go and the FX stay on (the bar's lower edge turns gold) until you turn them back. **HOME+ENV** turns all off.
+
+| Knob | FX | What it does |
+| --- | --- | --- |
+| 1 | GLITCH | Repeats the last 1/8, 1/16, 1/32 or 1/64 of the mix, on the beat: turn it up for a faster stutter. |
+| 2 | FILTER | Off in the middle. Turn left for a low-pass sweep, right for a high-pass. |
+| 3 | STOP | Tape stop: the mix slows to a halt (1.5 s at the bottom, 0.1 s at the top). Back to 0 spins it up. |
+| 4 | THROW | Sends everything into the delay and turns its feedback up for a wash. Back to 0 and it rings out. |
+
+The song keeps running underneath, so letting go lands on the beat. They are not saved and are not recorded:
+a take records the notes you play.
+
+## 7. More to explore
 
 - **Scale lock (SCL):** pick a root and scale. FOLD makes every key play in key.
 - **Arpeggiator (ARP):** per synth lane, with MODE, RATE, OCTAVES, GATE and LATCH. Clips store the chord, so a take

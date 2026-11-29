@@ -16,8 +16,8 @@
  * redraws a few thousand pixels, not the screen (a full one costs ~75 ms). While the dialog box shows, the body
  * under it waits and is drawn whole when the box goes. */
 
-enum { V_ARR, V_CLIP, V_SOUND, V_MIX, V_FX, V_SCL, V_ARP, NV };
-static const char *const VIEW_NAME[NV] = {"ARRANGE", "CLIP", "SOUND", "MIXER", "FX", "SCALE", "ARP"};
+enum { V_ARR, V_CLIP, V_SOUND, V_MIX, V_FX, V_SCL, V_ARP, V_TBL, NV };
+static const char *const VIEW_NAME[NV] = {"ARRANGE", "CLIP", "SOUND", "MIXER", "FX", "SCALE", "ARP", "THE TABLE"};
 enum { A_HEAD, A_B0, A_B1, A_B2, A_B3, A_POP, NA };
 #include "heist_art.h"               /* the suits, the opening's pictures (tools/gen_heist_art.py) */
 #define HEAD_H 26u
@@ -69,13 +69,25 @@ enum { A_HEAD, A_B0, A_B1, A_B2, A_B3, A_POP, NA };
 
 static struct {
     uint8_t apage;               /* the ARP view's page */
-    uint8_t view, global, help, splash, spage, dpage, fpage, gsel, msel, roll_base, save_armed;
+    uint8_t lpage;               /* the Scale view's page: 0 SCALE LOCK, 1 CHORD */
+    /* THE TABLE (HOME+FX) */
+    uint8_t tsel;                /* the slot (row) under the cursor; the lane is set.lane */
+    uint8_t sr_on;               /* a slot's take: 1 recording, 2 ended (its last notes still drain in), 0 none */
+    uint8_t sr_lane, sr_slot, sr_clip, sr_fired;   /* where; its clip; its launch has fired (sr_m0 is set) */
+    uint32_t sr_m0, sr_end;      /* sq.mono at its launch; its length in ticks once ended */
+    int16_t pf_pl[NLANES];       /* the performance being written: each lane's growing placement, -1 none */
+    int16_t pf_rest[NLANES];     /* a stopped lane: the next bar it clears, -1 none */
+    uint8_t pf_was;              /* writing a performance at the last frame */
+    uint8_t tclr_armed;          /* HOME+SAVE pressed once in THE TABLE: a second time empties the slot */
+    uint32_t tclr_t;
+    uint8_t view, global, help, splash, spage, dpage, fpage, gsel, msel, roll_base;
     uint8_t last_note;
     uint8_t cgrid, cspan, clen;  /* Clip view: grid (GRID_TICKS), zoom level (SPANQ), entry length in grid steps */
     uint8_t roll;                /* Clip view, a synth lane: the piano roll (0: the note cards) */
     uint8_t entry_pending;       /* a note was written: the cursor moves on when every key is up */
     uint8_t del_armed;           /* HOME+SAVE pressed once: a second time deletes the clip */
-    uint8_t songs;               /* the song loader is up (HOME+ARP) */
+    uint8_t songs;               /* the song loader is up (SAVE or HOME+ARP) */
+    uint8_t s_save;              /* ... opened by SAVE: a save there closes it again */
     uint8_t ssel, s_arm, s_arm_row, s_need;   /* its row; the action asked (1 load, 2 store, 3 delete) on which row;
                                                * the blocks the song in memory takes */
     uint32_t s_arm_t;
@@ -103,13 +115,20 @@ static struct {
     uint8_t pop_kind;            /* the kind on screen: 0 a dealt card, 1 tape, 2 a stamp (each its own place) */
     uint8_t kf;                  /* the knob turned last (its chip rings gold for a second), since kf_t */
     uint32_t kf_t;
-    uint32_t del_t, save_t, glo_t, home_t, rec_tap_t, pop_until, spark_t0, anim_t0, last_buttons, last_notes;
+    uint32_t del_t, glo_t, home_t, rec_tap_t, pop_until, spark_t0, anim_t0, last_buttons, last_notes;
     uint32_t sig[NA];
     uint32_t combo_used;         /* HOME held: a combination used, so its release does nothing more */
     char pop_t[40], pop_v[24];   /* the dialog box: a title (or a message) and a value ("" for a message) */
 } ui;
 
 static uint32_t hsh(uint32_t h, uint32_t v) { return (h ^ v) * 16777619u; }
+
+/* the performance FX (dbx_pfx.c, included after this file): HOME + KNOB 1..4 */
+static void pfx_encoders(int32_t *kd);
+static int pfx_panel(void);
+static void pfx_draw_body(int full);
+static int pfx_any(void);
+static void pfx_all_off(void);
 #define H0 2166136261u
 
 static void popup(const char *title, const char *val)   /* a value (or, val 0, a message) in the dialog box */
@@ -252,6 +271,10 @@ static void param_text(char *b, const pdef_t *d, uint32_t v)
     case K_AMODE: str_cpy(b, ARP_MODE_NAME[v % NAMODE], 12); break;
     case K_ARATE: str_cpy(b, ARP_RATE_NAME[v % NARATE], 12); break;
     case K_AOCT: fmt_int(b, (int32_t)(v & 3u) + 1); cat(b, v ? " OCTS" : " OCT", 12); break;
+    case K_CMODE: str_cpy(b, CM_NAME[v % NCM], 12); break;
+    case K_CTYPE: str_cpy(b, CT_NAME[v % NCT], 12); break;
+    case K_CINV: str_cpy(b, CINV_NAME[v & 3u], 12); break;
+    case K_CVOIC: str_cpy(b, CV_NAME[v % NCV], 12); break;
     default: fmt_int(b, (int32_t)v); break;
     }
 }
@@ -581,7 +604,7 @@ static uint32_t head_sig(void)
         uint32_t n;
         h = hsh(h, gauge_level(&n) + 1u);
     }
-    return hsh(hsh(h, sq.rec), sq.playing);
+    return hsh(hsh(hsh(h, sq.rec), sq.playing), (uint32_t)pfx_any());
 }
 
 static void draw_head(void)                      /* the bar: the lane's suit, the title, position, battery, transport */
@@ -591,6 +614,8 @@ static void draw_head(void)                      /* the bar: the lane's suit, th
     const char *t = head_title();
     cv_begin(240, HEAD_H, C_BAR);
     cv_rect(0, HEAD_H - 1, 240, 1, C_BORDER);    /* a hairline, not a rule */
+    if (pfx_any())                               /* a performance FX is on: the bar's edge in gold */
+        cv_rect(0, HEAD_H - 2, 240, 2, C_TEAL);
     suit_at(set.lane, 5, 5, 14, LANE_COL[set.lane], C_BAR);
     cv_text(23, CAP_IN(M, 25), &AF_M, LANE_SHORT[set.lane], C_TEXT);
     if (master_on()) {                           /* MASTER: a speaker and ten chips, gold up to the knob */
@@ -1462,7 +1487,7 @@ static uint32_t npages(void)
     if (ui.view == V_ARP)
         return 2u;
     if (ui.view == V_SCL)
-        return 1u;
+        return 2u;
     return set.lane == L_DRUMS ? NDPAGE : spage_count(NSPAGE);
 }
 static uint32_t page_now(void)
@@ -1472,7 +1497,7 @@ static uint32_t page_now(void)
     if (ui.view == V_ARP)
         return ui.apage % 2u;
     if (ui.view == V_SCL)
-        return 0;
+        return ui.lpage % 2u;
     return set.lane == L_DRUMS ? ui.dpage % NDPAGE : ui.spage % NSPAGE;
 }
 
@@ -1491,6 +1516,12 @@ static uint8_t *param_ptr(uint32_t i, const pdef_t **d)   /* the page's i-th par
         return &set.arp[set.lane][p];
     }
     if (ui.view == V_SCL) {
+        if (page_now() == 1u) {                  /* CHORD: the synth lane's */
+            if (set.lane == L_DRUMS)
+                return 0;
+            *d = &CHPAR[i];
+            return &set.chord[set.lane][i];
+        }
         if (i >= 3u)
             return 0;
         *d = &SCLPAR[i];
@@ -1519,7 +1550,7 @@ static const char *page_title(void)
     if (ui.view == V_FX)
         return page_now() == 2u ? "REVERB" : page_now() ? "LANE FX" : "DELAY";
     if (ui.view == V_SCL)
-        return "SCALE LOCK";
+        return page_now() ? "CHORD" : "SCALE LOCK";
     if (ui.view == V_ARP)
         return page_now() ? "ARP FEEL" : "ARPEGGIATOR";
     return set.lane == L_DRUMS ? DPAGE_NAME[page_now()] : SPAGE_NAME[page_now()];
@@ -1531,6 +1562,11 @@ static const char *page_note(void)               /* the info row's right side */
         return page_now() ? LANE_NAME[set.lane] : "ALL LANES";   /* (the reverb's send is this lane's) */
     if (ui.view == V_ARP)
         return LANE_NAME[set.lane];
+    if (ui.view == V_SCL && page_now() == 1u)
+        return set.lane == L_DRUMS                  ? "SYNTH LANES ONLY"
+               : !snd.syn[set.lane - 1u][SP_MODE]   ? "MONO: CHORDS NEED POLY"
+               : set.chord[set.lane][CH_MODE] == CM_OFF ? "ONE NOTE A KEY"
+                                                    : LANE_NAME[set.lane];
     if (ui.view == V_SCL)
         return set.scale == SC_CHROM ? "ALL NOTES" : set.smode == SM_FOLD ? "ALL KEYS IN KEY" : "SNAP TO KEY";
     if (set.lane == L_DRUMS)
@@ -1551,6 +1587,11 @@ static uint32_t sound_sig(uint32_t part)
     }
     if (ui.view == V_ARP && set.lane != L_DRUMS) /* the held notes (the preview shows them) */
         h = hsh(hsh(h, arp[set.lane - 1u].n), arp[set.lane - 1u].note[0] | arp[set.lane - 1u].note[1] << 8);
+    if (ui.view == V_SCL && set.lane != L_DRUMS) {   /* the chord shown: the last key's, the learned shape, POLY */
+        const uint8_t *c = set.chord[set.lane];
+        h = hsh(hsh(hsh(h, ui.last_note), c[CH_N] | c[CH_I1] << 8 | c[CH_I2] << 16 | (uint32_t)c[CH_I3] << 24),
+                snd.syn[set.lane - 1u][SP_MODE] + 2u * set.scale + 64u * set.root);
+    }
     return hsh(h, snd.preset[set.lane]);
 }
 
@@ -1585,6 +1626,7 @@ static void draw_hand(void)
 static void draw_keyboard(int32_t x, int32_t y);
 static void draw_arp_preview(int32_t x);
 static void draw_arp_held(int32_t x);
+static void draw_chord_case(void);
 
 /* the case: what this page is about, its name large (the preset, the drum, the lanes the FX go to); the Scale view's
  * keyboard; the arp's pattern and held notes */
@@ -1597,6 +1639,8 @@ static void draw_case(void)
         draw_arp_preview(2);
         pill(121, 0, 117, 86, C_CARD, C_NIGHT);
         draw_arp_held(121);
+    } else if (ui.view == V_SCL && page_now() == 1u) {
+        draw_chord_case();
     } else if (ui.view == V_SCL) {
         cv_text_in(0, 4, 240, &AF_S, page_note(), C_MUTED, C_NIGHT);
         pill(62, 20, 116, 64, C_CARD, C_NIGHT);
@@ -1664,6 +1708,45 @@ static void draw_keyboard(int32_t x, int32_t y)  /* one octave: the scale's note
         uint16_t c = n == set.root ? C_YELLOW : in_scale(n) ? C_TEAL_DK : C_NIGHT;
         cv_rect(x + (int32_t)BLACK_X[i] * 15 - 5, y, 9, 33, C_CARD);
         pill(x + (int32_t)BLACK_X[i] * 15 - 4, y, 7, 31, c, C_CARD);
+    }
+}
+
+/* the Scale view's CHORD page: what the lane's last key plays (its notes named, lit gold on an octave, the lowest
+ * one red), and a hint for MEMORY before a shape is learned */
+static void draw_chord_case(void)
+{
+    static const uint8_t WHITE_N[7] = {0, 2, 4, 5, 7, 9, 11}, BLACK_N[5] = {1, 3, 6, 8, 10}, BLACK_X[5] = {1, 2, 4, 5, 6};
+    uint8_t nt[NCHORD];
+    uint32_t n, i, lit = 0, lo;
+    char b[32], nb[6];
+    cv_text_in(0, 4, 240, &AF_S, page_note(), C_MUTED, C_NIGHT);
+    pill(10, 20, 220, 64, C_CARD, C_NIGHT);
+    if (set.lane == L_DRUMS) {
+        cv_text_in(10, 44, 220, &AF_M, "PICK A SYNTH LANE: ALGO", C_DIM, C_CARD);
+        return;
+    }
+    n = chord_notes(set.lane, ui.last_note, nt);
+    lo = nt[0] % 12u;
+    b[0] = 0;
+    for (i = 0; i < n; i++) {
+        note_name(nb, nt[i]);
+        if (i)
+            cat(b, " ", sizeof b);
+        cat(b, nb, sizeof b);
+        lit |= 1u << (nt[i] % 12u);
+    }
+    cv_text(20, 30, &AF_S, set.chord[set.lane][CH_MODE] == CM_MEM && set.chord[set.lane][CH_N] < 2u
+                               ? "MEMORY: HOLD KEYS, PRESETS" : "THE LAST KEY PLAYS", C_MUTED);
+    cv_text_fit(20, 50, &AF_T, b, C_TEXT_HI, C_CARD, 118);
+    for (i = 0; i < 7u; i++) {                   /* an octave, the chord's notes lit */
+        uint32_t k = WHITE_N[i];
+        pill(146 + (int32_t)i * 11, 28, 10, 50, lit >> k & 1u ? (k == lo ? C_RED : C_TEAL) : C_TEXT, C_CARD);
+    }
+    for (i = 0; i < 5u; i++) {
+        uint32_t k = BLACK_N[i];
+        cv_rect(146 + (int32_t)BLACK_X[i] * 11 - 4, 28, 7, 30, C_CARD);
+        pill(146 + (int32_t)BLACK_X[i] * 11 - 3, 28, 5, 28, lit >> k & 1u ? (k == lo ? C_RED : C_TEAL) : C_NIGHT,
+             C_CARD);
     }
 }
 
@@ -1921,10 +2004,12 @@ static void draw_batt_row(void)                  /* the battery check: its level
 }
 
 /* ---------------------------------------------------------------- songs --- */
-/* The song loader (HOME+ARP): the built-in demo, the songs in the library (dbx_model.c, 17 blocks of flash), and a
- * row to store the song in memory as a new one. SELECT (or ALGO, KNOB 1) picks a row; EDIT loads it in place of the
- * song in memory, SAVE stores the song in memory there (a new number on the last row), REC deletes it; each that
- * replaces or loses something asks first (red tape, the same button again). SEQ sends the song in memory over USB
+/* The song loader (SAVE, to save; HOME+ARP, to load): the built-in demo, the songs in the library (dbx_model.c, 17
+ * blocks of flash), and a row to store the song in memory as a new one. SAVE opens it on the song's own row (else
+ * NEW SONG). SELECT (or ALGO, KNOB 1) picks a row; EDIT loads it in place of the song in memory, SAVE saves the song
+ * in memory there (a new number on the last row) and as the working song power-on loads, REC deletes it; each that
+ * replaces or loses something asks first (red tape, the same button again; storing over the song's own row does
+ * not). A save closes the loader when SAVE opened it. SEQ sends the song in memory over USB
  * as one SysEx message (OpenMelodies SongMaker imports it). Below the rows, the space: a chip a block, gold where a
  * song is (bright: the selected one's), how many are free and how many the song in memory needs. ARP, HOME or
  * HOME+ARP close it. */
@@ -2024,7 +2109,7 @@ static void draw_song_rows(uint32_t from, uint32_t y0)   /* rows from .. from + 
         if (k < 0)
             str_cpy(b, "BUILT IN  8 BARS  112", sizeof b);
         else if (k == 0)
-            str_cpy(b, "SAVE: STORE IT HERE", sizeof b);
+            str_cpy(b, "SAVE: SAVE IT HERE", sizeof b);
         else
             song_info(b, (uint32_t)k);
         cv_text_r(232, y + CAP_IN(S, SROW_H), &AF_S, b, here ? C_GOLD : C_MUTED, bg);
@@ -2058,7 +2143,7 @@ static void draw_song_space(void)                /* the blocks: what is used, wh
     }
     {                                            /* the buttons: four, each its name and what it does */
         static const char *const K[4] = {"EDIT", "SAVE", "REC", "SEQ"};
-        static const char *const A[4] = {"LOAD", "STORE HERE", "DELETE", "SEND OVER USB"};
+        static const char *const A[4] = {"LOAD", "SAVE HERE", "DELETE", "SEND OVER USB"};
         for (i = 0; i < 4u; i++) {               /* two a line */
             int32_t x = 6 + (int32_t)(i & 1u) * 118, y = 38 + (int32_t)(i >> 1) * 16;
             x = cv_text(x, y + CAP_IN(S, 14), &AF_S, K[i], C_TEAL);
@@ -2071,6 +2156,147 @@ static void draw_song_space(void)                /* the blocks: what is used, wh
 static void d_songs_a(void) { draw_song_rows(0, BODY_Y); }
 static void d_songs_b(void) { draw_song_rows(3, BODY_Y + 3u * SROW_H); }   /* (rows 4 and 5) */
 
+/* ------------------------------------------------------------ THE TABLE --- */
+/* The launch view (HOME+FX): five lanes across (their suits on top), eight slots down, each a card on the felt.
+ * Empty: a faint outline with its number. A clip: face down (the deck's red back, its length in bars). Playing:
+ * face up in the lane's colour, a ribbon along its bottom for how far it is. Queued: its edge flashes gold on the
+ * half beat until it fires (a stop queued flashes the playing card red). The cursor's card has a gold edge. Under
+ * it, a line: what the cursor holds, or the recording, and the launch quantize. */
+#define TB_COL 48
+#define TB_ROW 22
+#define TB_HEAD 16
+
+static uint32_t tb_blink(void) { return (sq.playing ? sq.pos / (TPBEAT / 2u) : fm1_ms / 250u) & 1u; }
+static int tb_playing(uint32_t l, uint32_t s) { return sq.tb_mode[l] == TBM_CLIP && sq.tb_slot[l] == s + 1u; }
+
+static uint32_t tb_progress(uint32_t l)          /* the playing clip's place, 0..34 (the ribbon's pixels) */
+{
+    uint32_t c = sq.tb_clip[l], len;
+    if (!c || c > NCLIPS)
+        return 0;
+    len = (ui.sr_on == 1u && l == ui.sr_lane ? MAXCLIPBARS : (uint32_t)clips[c - 1u].bars) * TPB;
+    return len ? sq.tb_lt[l] % len * 34u / len : 0u;
+}
+
+static uint32_t table_sig(uint32_t part)         /* 0: the suits and rows 1..4, 1: rows 5..8 */
+{
+    uint32_t h = hsh(hsh(hsh(H0, part + 300u), set.lane), ui.tsel), l, s, blink = 0;
+    for (l = 0; l < NLANES; l++) {
+        h = hsh(hsh(h, sq.tb_mode[l]), sq.tb_q[l]);
+        for (s = part * 4u; s < part * 4u + 4u; s++) {
+            uint32_t c = set.tbl[l][s];
+            h = hsh(h, c ? c + 256u * clips[(c - 1u) % NCLIPS].bars : 0u);
+            if (tb_playing(l, s))
+                h = hsh(h, 1000u + tb_progress(l));
+            if (sq.tb_q[l] == s + 1u || (sq.tb_q[l] == TB_STOP && tb_playing(l, s)))
+                blink = 1;
+        }
+    }
+    return blink ? hsh(h, tb_blink() + 7u) : h;
+}
+
+static void draw_slot(uint32_t l, uint32_t s, int32_t x, int32_t y)
+{
+    const int32_t w = TB_COL - 6, h = TB_ROW - 2;
+    uint32_t c = set.tbl[l][s];
+    int cur = l == set.lane && s == ui.tsel, play = tb_playing(l, s), fl = tb_blink();
+    char b[4];
+    uint16_t edge;
+    if (!c) {
+        cv_rrect(x, y, w, h, 4, cur ? C_YELLOW : C_FELT_HI, C_FELT);
+        cv_rrect(x + 1, y + 1, w - 2, h - 2, 3, C_FELT, cur ? C_YELLOW : C_FELT_HI);
+        b[0] = (char)('1' + s);
+        b[1] = 0;
+        cv_text_in(x, y + CAP_IN(S, h), w, &AF_S, b, cur ? C_YELLOW : C_GRID_BAR, C_FELT);
+        return;
+    }
+    fmt_int(b, clips[(c - 1u) % NCLIPS].bars);
+    if (play) {                                  /* face up */
+        edge = (sq.tb_q[l] == TB_STOP && fl) || (ui.sr_on == 1u && l == ui.sr_lane && s == ui.sr_slot) ? C_RED
+               : cur                                                                               ? C_YELLOW
+                                                                                                   : LANE_COL[l];
+        cv_rrect(x, y, w, h, 4, edge, C_FELT);
+        cv_rrect(x + 2, y + 2, w - 4, h - 4, 3, C_PAPER, edge);
+        suit_at(l, x + 5, y + 5, 10, l == 1u ? C_INK : LANE_COL[l], C_PAPER);
+        cv_text_r(x + w - 6, y + CAP_IN(S, h), &AF_S, b, C_INK, C_PAPER);
+        cv_rect(x + 4, y + h - 5, (int32_t)tb_progress(l), 2, C_INK);
+        return;
+    }
+    edge = sq.tb_q[l] == s + 1u ? (fl ? C_YELLOW : C_BACK_EDGE) : cur ? C_YELLOW : C_BACK_EDGE;
+    cv_rrect(x, y, w, h, 4, edge, C_FELT);       /* face down */
+    cv_rrect(x + 2, y + 2, w - 4, h - 4, 3, C_DEEP, edge);
+    back_diamond(x + 11, y + h / 2, C_BACK_EDGE);
+    cv_text_r(x + w - 7, y + CAP_IN(S, h), &AF_S, b, C_TEXT, C_DEEP);
+}
+
+static void draw_table_rows(uint32_t s0, int head)
+{
+    uint32_t l, s;
+    int32_t top = head ? TB_HEAD : 0;
+    cv_begin(240, (uint32_t)top + 4u * TB_ROW, C_FELT);
+    if (head)
+        for (l = 0; l < NLANES; l++) {           /* the suits: bright where THE TABLE has the lane */
+            int32_t x = (int32_t)l * TB_COL;
+            suit_at(l, x + 19, 2, 10, sq.tb_mode[l] ? LANE_COL[l] : ux_mix(C_FELT, LANE_COL[l], 45), C_FELT);
+            if (l == set.lane)
+                cv_rect(x + 10, 13, TB_COL - 20, 2, C_YELLOW);
+        }
+    for (s = s0; s < s0 + 4u; s++)
+        for (l = 0; l < NLANES; l++)
+            draw_slot(l, s, (int32_t)l * TB_COL + 3, top + (int32_t)(s - s0) * TB_ROW + 1);
+    cv_blit(0, head ? BODY_Y : BODY_Y + TB_HEAD + 4u * TB_ROW);
+}
+
+static void d_table_a(void) { draw_table_rows(0, 1); }
+static void d_table_b(void) { draw_table_rows(4, 0); }
+
+static void table_info(char *b, uint32_t n, uint16_t *col)   /* the line under the table */
+{
+    uint32_t c = set.tbl[set.lane][ui.tsel];
+    *col = C_MUTED;
+    if (ui.sr_on == 1u) {
+        str_cpy(b, ui.sr_fired ? "RECORDING SLOT " : "WAITING TO RECORD SLOT ", n);
+        fmt_int(b + str_len(b), (int32_t)ui.sr_slot + 1);
+        *col = C_RED;
+        return;
+    }
+    if (sq.rec && sq.playing) {
+        str_cpy(b, set.tq < TQ_BAR ? "REC: LAUNCHES ON BARS" : "REC: LAUNCHES INTO THE SONG", n);
+        *col = C_RED;
+        return;
+    }
+    str_cpy(b, "SLOT ", n);
+    fmt_int(b + str_len(b), (int32_t)ui.tsel + 1);
+    if (!c) {
+        cat(b, sq.rec ? "  EMPTY: KEY RECORDS" : "  EMPTY", n);
+        return;
+    }
+    cat(b, "  CLIP ", n);
+    fmt_int(b + str_len(b), (int32_t)c);
+    cat(b, "  ", n);
+    bars_text(b + str_len(b), clips[c - 1u].bars);
+    *col = C_TEXT;
+}
+
+static uint32_t tinfo_sig(void)
+{
+    char b[40];
+    uint16_t col;
+    table_info(b, sizeof b, &col);
+    return hsh(hsh(str_hash(b), col), set.tq);
+}
+
+static void d_table_info(void)
+{
+    char b[40];
+    uint16_t col;
+    table_info(b, sizeof b, &col);
+    cv_begin(240, 20, C_NIGHT);
+    cv_text_fit(6, CAP_IN(S, 20), &AF_S, b, col, C_NIGHT, 170);
+    cv_text_r(234, CAP_IN(S, 20), &AF_S, TQ_NAME[set.tq % NTQ], C_TEAL, C_NIGHT);
+    cv_blit(0, BODY_Y + TB_HEAD + 8u * TB_ROW);  /* (rows 220 .. 239) */
+}
+
 /* ----------------------------------------------------------------- help --- */
 /* hold HOME: what each control does in this view */
 typedef struct {
@@ -2080,7 +2306,7 @@ static const help_t HELP_ARR[] = {
     {"SELECT / ALGO", "BAR / LANE"}, {"PRESETS", "ZOOM"}, {"KNOB 1/2", "LENGTH / MOVE"},
     {"KNOB 3/4", "LOOP START/END"}, {"HOME+SEQ/PLAY", "COPY / PASTE"}, {"HOME+REC", "MAKE UNIQUE"},
     {"HOME+OCT- / +", "SPLIT / GLUE"}, {"HOME+SAVE x2", "DELETE CLIP"}, {"HOME+EDIT x2", "NEW SONG"},
-    {"HOME+ARP", "SONGS / DEMO"},
+    {"SAVE / HOME+ARP", "SAVE / LOAD"},
 };
 static const help_t HELP_CLIP[] = {
     {"KEYS", "WRITE AT CURSOR"}, {"SAME KEY", "REMOVE IT"}, {"SELECT", "MOVE CURSOR"}, {"ALGO", "GRID"},
@@ -2106,7 +2332,14 @@ static const help_t HELP_ARP[] = {
 };
 static const help_t HELP_SCL[] = {
     {"KNOB 1", "ROOT NOTE"}, {"KNOB 2", "SCALE"}, {"KNOB 3", "SNAP / FOLD"}, {"SNAP", "NOTE BELOW"},
-    {"FOLD", "ALL KEYS IN KEY"}, {"ALGO", "LANE (TO HEAR IT)"}, {"SCL", "BACK"},
+    {"FOLD", "ALL KEYS IN KEY"}, {"ALGO", "LANE (TO HEAR IT)"}, {"SELECT", "PAGE: CHORD"},
+    {"CHORD PAGE", "A KEY, A CHORD"}, {"KEYS+PRESETS", "LEARN"}, {"SCL", "BACK"},
+};
+static const help_t HELP_TBL[] = {
+    {"WHITE KEYS", "SLOTS 1-8"}, {"HOME+KEY", "THE ROW"}, {"OCT- / OCT+", "STOP / ALL BACK"},
+    {"SELECT/ALGO", "SLOT / LANE"}, {"KNOB 1 / 2", "CLIP / QUANTIZE"}, {"KNOB 3 / 4", "LEVEL / REVERB"},
+    {"REC+EMPTY", "RECORD INTO IT"}, {"REC+LAUNCH", "INTO THE SONG"}, {"HOME+REC", "CAPTURE BAR"},
+    {"HOME+SAVE x2", "EMPTY SLOT"},
 };
 #define HELP_N(a) (sizeof a / sizeof a[0])
 
@@ -2119,6 +2352,7 @@ static const help_t *help_rows(uint32_t *n)
     case V_FX: *n = HELP_N(HELP_FX); return HELP_FX;
     case V_SCL: *n = HELP_N(HELP_SCL); return HELP_SCL;
     case V_ARP: *n = HELP_N(HELP_ARP); return HELP_ARP;
+    case V_TBL: *n = HELP_N(HELP_TBL); return HELP_TBL;
     default: *n = HELP_N(HELP_ARR); return HELP_ARR;
     }
 }
@@ -2440,6 +2674,10 @@ static void d_help_b(void) { draw_help_part(1, BODY_Y + 108u); }
 
 static void draw_body(int full)
 {
+    if (pfx_panel()) {                           /* HOME + a knob: the performance FX's chips */
+        pfx_draw_body(full);
+        return;
+    }
     if (ui.help) {
         uint32_t h = hsh(H0, ui.view);
         area(A_B0, h, full, d_help_a);
@@ -2482,6 +2720,11 @@ static void draw_body(int full)
         area(A_B0, sound_sig(0), full, draw_hand);
         area(A_B1, sound_sig(1) ^ (ui.view == V_SCL ? hsh(set.root + 1u, set.scale) : 0u), full, draw_case);
         area(A_B2, hsh(sound_sig(2), kfocus()), full, draw_rail);
+        break;
+    case V_TBL:
+        area(A_B0, table_sig(0), full, d_table_a);
+        area(A_B1, table_sig(1), full, d_table_b);
+        area(A_B2, tinfo_sig(), full, d_table_info);
         break;
     default:
         area(A_B0, mix_sig(0), full, draw_mix_lanes);
@@ -2642,6 +2885,24 @@ static void take_follow(void)
             take_grow(l, (pos - TPBEAT) / TPB);
 }
 
+/* A slot's take (THE TABLE: REC, then a key on an empty slot): its notes go into the slot's clip, timed from the
+ * launch on the clock that never wraps (sq.mono), so the loop going round does not move them; quantized as set. A
+ * hit just before the launch (its pre-roll) lands on its first tick; past its end (8 bars, or the length it got)
+ * it is dropped. */
+static void sr_note(const rec_t *r)
+{
+    uint32_t q = QUANT_TICKS[set.quant], lim = ui.sr_on == 1u ? MAXCLIPBARS * TPB : ui.sr_end, t, c = ui.sr_clip;
+    int32_t rel = (int32_t)(r->mono - ui.sr_m0);
+    if (rel < -(int32_t)(PRE_UNITS * 256u * set.bpm * TPQ / CLK_THR) - (int32_t)q)
+        return;                                  /* (well before the launch) */
+    t = rel < 0 ? 0u : ((uint32_t)rel + q / 2u) / q * q;
+    if (t >= lim || !clips[c].used)
+        return;
+    if (clip_add(c, t, r->key, r->vel ? r->vel : 100u,
+                 r->lane == L_DRUMS ? 0u : r->len < 1u ? 1u : r->len > lim - t ? lim - t : r->len) < 0)
+        toast("CLIP FULL");
+}
+
 static void rec_drain(void)                      /* what the ISR recorded, quantized into clips */
 {
     while (rq_r != rq_w) {
@@ -2652,6 +2913,13 @@ static void rec_drain(void)                      /* what the ISR recorded, quant
         rq_r++;
         if (r.lane >= NLANES)
             continue;
+        if (ui.sr_on && r.lane == ui.sr_lane) {  /* a slot's take */
+            if (ui.sr_fired)
+                sr_note(&r);
+            continue;
+        }
+        if (ui.view == V_TBL)
+            continue;                            /* (THE TABLE: only a slot's take records) */
         abs = (r.abs + q / 2u) / q * q;
         if (loop_on() && abs >= (uint32_t)set.loop_b * TPB)
             abs = (uint32_t)set.loop_a * TPB + abs - (uint32_t)set.loop_b * TPB;
@@ -2791,9 +3059,347 @@ static void clip_glue_next(void)
     sparkle("GLUED TOGETHER");
 }
 
+/* --------------------------------------------------- THE TABLE: actions --- */
+static void tb_queue(uint32_t l, uint32_t v)     /* a slot (v: slot + 1), TB_STOP or TB_HOME at the next launch point */
+{
+    if (!sq.playing && v > NSLOT) {              /* stopped: nothing plays to stop */
+        sq.tb_q[l] = 0;
+        return;
+    }
+    sq.tb_q[l] = (uint8_t)v;
+    if (!sq.playing && !sq.play_req) {           /* stopped: the song starts from the cursor, the launch with it */
+        sq.start_tick = (uint32_t)set.cursor * TPB;
+        sq.play_req = 1;
+    }
+}
+
+static void tb_slot_rec(uint32_t l, uint32_t s)  /* REC armed, a key on an empty slot: a new clip recorded there */
+{
+    int c = clip_new(l, MAXCLIPBARS);            /* (8 bars while it records; its length when it ends) */
+    char b[24];
+    if (c < 0) {
+        toast("ALL 64 CLIPS USED");
+        return;
+    }
+    set.tbl[l][s] = (uint8_t)(c + 1);
+    dirty |= DIRTY_SET;
+    ui.sr_on = 1;
+    ui.sr_lane = (uint8_t)l;
+    ui.sr_slot = (uint8_t)s;
+    ui.sr_clip = (uint8_t)c;
+    ui.sr_fired = 0;
+    ui.sr_end = 0;
+    sq.tb_recl[l] = 1;
+    tb_queue(l, s + 1u);
+    str_cpy(b, "RECORDING SLOT ", sizeof b);
+    fmt_int(b + str_len(b), (int32_t)s + 1);
+    toast(b);
+}
+
+/* REC again (or STOP, or leaving THE TABLE): the slot's take ends. Its length: the bars it ran, rounded up, but a
+ * bar only begun (less than a beat of it) does not count, as with a take; 1 .. 8 bars. It loops from there. */
+static void tb_slot_rec_end(void)
+{
+    uint32_t l = ui.sr_lane, c = ui.sr_clip, el, bars;
+    char b[24];
+    if (ui.sr_on != 1u)
+        return;
+    sq.tb_recl[l] = 0;
+    if (!ui.sr_fired) {                          /* it never started: the slot empty again */
+        if (sq.tb_q[l] == ui.sr_slot + 1u)
+            sq.tb_q[l] = 0;
+        set.tbl[l][ui.sr_slot] = 0;
+        if (!clip_users(c))
+            clips[c].used = 0;
+        ui.sr_on = 0;
+        toast("NOTHING RECORDED");
+        return;
+    }
+    el = sq.mono - ui.sr_m0;
+    bars = el / TPB + (el % TPB >= TPBEAT ? 1u : 0u);
+    bars = bars < 1u ? 1u : bars > MAXCLIPBARS ? MAXCLIPBARS : bars;
+    clips[c].bars = (uint8_t)bars;
+    dirty |= DIRTY_CLIP(c) | DIRTY_SET;
+    model_gen++;
+    ui.sr_end = bars * TPB;
+    ui.sr_on = 2;                                /* its held notes still drain in (rec_flush) */
+    ui.tclr_t = fm1_ms;
+    str_cpy(b, "SLOT ", sizeof b);
+    fmt_int(b + str_len(b), (int32_t)ui.sr_slot + 1);
+    cat(b, ": ", sizeof b);
+    bars_text(b + str_len(b), bars);
+    sparkle(b);
+}
+
+static void tb_launch_slot(uint32_t l, uint32_t s)
+{
+    ui.tsel = (uint8_t)s;
+    if (set.tbl[l][s])
+        tb_queue(l, s + 1u);
+    else if (sq.rec)
+        tb_slot_rec(l, s);
+    else
+        toast("EMPTY: KNOB 1 OR REC FILLS IT");
+}
+
+static void tb_scene(uint32_t s)                 /* a row: every lane's slot in it (an empty one stops its lane) */
+{
+    uint32_t l, any = 0;
+    for (l = 0; l < NLANES; l++)
+        any |= set.tbl[l][s];
+    if (!any) {
+        toast("THIS ROW IS EMPTY");
+        return;
+    }
+    for (l = 0; l < NLANES; l++)
+        tb_queue(l, set.tbl[l][s] ? s + 1u : TB_STOP);
+    for (l = 0; l < NLANES; l++)                 /* (stopped: the stops are dropped, the slots start the song) */
+        if (!set.tbl[l][s] && !sq.playing)
+            sq.tb_q[l] = TB_STOP;
+    ui.tsel = (uint8_t)s;                        /* (no dialog: the cards turning over are the answer) */
+}
+
+static void tb_capture(void)                     /* HOME+REC: the arrangement's cursor bar into the cursor's row */
+{
+    uint32_t l, n = 0;
+    char b[32];
+    for (l = 0; l < NLANES; l++) {
+        int p = pl_at(l, set.cursor);
+        set.tbl[l][ui.tsel] = (uint8_t)(p >= 0 ? arr.pl[l][p].clip : 0u);
+        n += p >= 0;
+    }
+    dirty |= DIRTY_SET;
+    model_gen++;
+    if (!n) {
+        toast("NOTHING PLAYS AT THE CURSOR'S BAR");
+        return;
+    }
+    str_cpy(b, "BAR ", sizeof b);
+    fmt_int(b + str_len(b), (int32_t)set.cursor + 1);
+    cat(b, " INTO ROW ", sizeof b);
+    fmt_int(b + str_len(b), (int32_t)ui.tsel + 1);
+    sparkle(b);
+}
+
+static void tb_clear(void)                       /* HOME+SAVE twice: the cursor's slot empty (its clip stays if shown) */
+{
+    uint32_t l = set.lane, v = set.tbl[l][ui.tsel];
+    if (!v) {
+        toast("THIS SLOT IS EMPTY");
+        return;
+    }
+    if (!ui.tclr_armed || fm1_ms - ui.tclr_t >= 3000u) {
+        ui.tclr_armed = 1;
+        ui.tclr_t = fm1_ms;
+        popup(clip_users(v - 1u) < 2 ? "EMPTY IT? ITS CLIP GOES" : "EMPTY THIS SLOT?", "SAVE AGAIN");
+        ui.pop_until = fm1_ms + 3000u;
+        return;
+    }
+    ui.tclr_armed = 0;
+    if (tb_playing(l, ui.tsel))
+        tb_queue(l, TB_STOP);
+    set.tbl[l][ui.tsel] = 0;
+    if (!clip_users(v - 1u)) {                   /* only the slot held it */
+        clips[v - 1u].n = 0;
+        RING_PUBLISH();
+        clips[v - 1u].used = 0;
+        dirty |= DIRTY_CLIP(v - 1u);
+    }
+    dirty |= DIRTY_SET;
+    model_gen++;
+    toast("SLOT EMPTIED");
+}
+
+static void tb_pick(int32_t d)                   /* KNOB 1: the cursor slot's clip, EMPTY then the lane's in order */
+{
+    uint32_t l = set.lane, v = set.tbl[l][ui.tsel];
+    char b[24];
+    if (v && clip_users(v - 1u) < 2) {
+        toast("ONLY THIS SLOT HOLDS IT: HOME+SAVE x2");
+        return;
+    }
+    while (d) {
+        int32_t c = (int32_t)v - 1;
+        do
+            c += d > 0 ? 1 : -1;
+        while (c >= 0 && c < (int32_t)NCLIPS && (!clips[c].used || clips[c].lane != l));
+        if (c >= (int32_t)NCLIPS)
+            break;                               /* (the last one: it stays) */
+        v = c < 0 ? 0u : (uint32_t)c + 1u;
+        d += d > 0 ? -1 : 1;
+        if (!v)
+            break;
+    }
+    set.tbl[l][ui.tsel] = (uint8_t)v;
+    dirty |= DIRTY_SET;
+    model_gen++;
+    str_cpy(b, "SLOT ", sizeof b);
+    fmt_int(b + str_len(b), (int32_t)ui.tsel + 1);
+    if (!v)
+        popup(b, "EMPTY");
+    else {
+        char t[24];
+        str_cpy(t, "CLIP ", sizeof t);
+        fmt_int(t + str_len(t), (int32_t)v);
+        cat(t, " ", sizeof t);
+        bars_text(t + str_len(t), clips[v - 1u].bars);
+        popup(b, t);
+    }
+}
+
+static void enc_table(uint32_t k, int32_t d)
+{
+    uint32_t l = set.lane;
+    if (k == 0u)
+        tb_pick(d);
+    else if (k == 1u) {
+        set.tq = (uint8_t)clampi(set.tq + d, 0, NTQ - 1);
+        popup("LAUNCH", TQ_NAME[set.tq]);
+    } else if (k == 2u) {
+        set.lvl[l] = (uint8_t)clampi(set.lvl[l] + d, 0, 127);
+        popup_num(LANE_NAME[l], set.lvl[l], 0, " LEVEL");
+    } else {
+        set.rsend[l] = (uint8_t)clampi(set.rsend[l] + d, 0, 127);
+        popup_num(LANE_NAME[l], set.rsend[l], 0, " REVERB");
+    }
+    dirty |= DIRTY_SET;
+}
+
+/* The performance into the arrangement (REC armed and playing, lanes launched from THE TABLE): each launch writes
+ * a linked placement of its clip at the bar it starts (the next bar line for a launch between them), which grows
+ * bar by bar while it plays (a beat behind the playhead, as a take); a stop writes a rest (clears the bars it
+ * passes); handing a lane back writes nothing more. What the lane held there is cut where the performance reaches
+ * it (a placement starting under it goes). A clip playing when recording begins is written from its next pass. */
+static void pf_clear(uint32_t l, uint32_t bar, int except)
+{
+    uint32_t i;
+    for (i = 0; i < NPLACE; i++) {
+        place_t *p = &arr.pl[l][i];
+        if (!p->clip || (int)i == except || bar < p->start || bar >= (uint32_t)p->start + p->len)
+            continue;
+        if (p->start < bar)
+            p->len = (uint8_t)(bar - p->start);
+        else {
+            undo_touch(p->clip - 1u, 0);         /* (pl_delete may free it: undo gives it back) */
+            pl_delete(l, i);
+        }
+        arr_gen++;
+        model_gen++;
+        dirty |= DIRTY_ARR;
+    }
+}
+
+static void pf_start(uint32_t l, uint32_t c, uint32_t bar)
+{
+    int i;
+    char b[24];
+    if (bar >= MAXBARS || c >= NCLIPS || !clips[c].used)
+        return;
+    pf_clear(l, bar, -1);
+    i = pl_new(l, c, bar, 1);
+    if (i < 0) {
+        str_cpy(b, "FULL TABLE: ", sizeof b);
+        cat(b, LANE_NAME[l], sizeof b);
+        toast(b);
+        return;
+    }
+    ui.pf_pl[l] = (int16_t)i;
+    undo.gen = model_gen;
+}
+
+static void pf_event(const tbe_t *e)
+{
+    uint32_t l = e->lane, bar = e->pos / TPB + (e->pos % TPB ? 1u : 0u);
+    if (l >= NLANES)
+        return;
+    if ((e->what & TB_WRAP) && !(e->what & 0x80u)) {   /* a clip started over */
+        const place_t *p = ui.pf_pl[l] >= 0 ? &arr.pl[l][ui.pf_pl[l]] : 0;
+        if ((p && p->clip && bar >= p->start) || e->pos % TPB || !sq.tb_clip[l])
+            return;                              /* written already (it loops), or not on a bar line */
+        pf_start(l, sq.tb_clip[l] - 1u, bar);
+        return;
+    }
+    ui.pf_pl[l] = -1;
+    ui.pf_rest[l] = -1;
+    if (e->what >= 1u && e->what <= NSLOT && set.tbl[l][e->what - 1u])
+        pf_start(l, set.tbl[l][e->what - 1u] - 1u, bar);
+    else if (e->what == TB_STOP)
+        ui.pf_rest[l] = (int16_t)bar;
+}
+
+static void pf_grow(void)                        /* every frame: the placements reach the playhead (a beat behind) */
+{
+    uint32_t pos = sq.pos, cur = pos / TPB, tgt = pos % TPB < TPBEAT && cur ? cur - 1u : cur, l;
+    int ch = 0;
+    for (l = 0; l < NLANES; l++) {
+        if (ui.pf_pl[l] >= 0) {
+            place_t *p = &arr.pl[l][ui.pf_pl[l]];
+            if (!p->clip) {
+                ui.pf_pl[l] = -1;
+                continue;
+            }
+            while (tgt >= p->start && (uint32_t)p->start + p->len <= tgt && (uint32_t)p->start + p->len < MAXBARS) {
+                pf_clear(l, (uint32_t)p->start + p->len, ui.pf_pl[l]);
+                p->len++;
+                ch = 1;
+            }
+        }
+        if (ui.pf_rest[l] >= 0) {
+            if (tgt + 1u < (uint32_t)ui.pf_rest[l])
+                ui.pf_rest[l] = (int16_t)(loop_on() ? set.loop_a : 0u);   /* (the loop went round) */
+            while ((uint32_t)ui.pf_rest[l] <= tgt && (uint32_t)ui.pf_rest[l] < MAXBARS) {
+                pf_clear(l, (uint32_t)ui.pf_rest[l], -1);
+                ui.pf_rest[l]++;
+            }
+        }
+    }
+    if (ch) {
+        arr_gen++;
+        model_gen++;
+        dirty |= DIRTY_ARR;
+    }
+    undo.gen = model_gen;
+}
+
+static void table_follow(void)                   /* every frame: THE TABLE's launches, its takes, the performance */
+{
+    uint32_t l;
+    int pf = sq.rec && sq.playing && !sq.count && ui.sr_on != 1u;
+    if (pf && !ui.pf_was)                        /* a performance begins: lanes stopped now write rests from here */
+        for (l = 0; l < NLANES; l++) {
+            ui.pf_pl[l] = -1;
+            ui.pf_rest[l] = (int16_t)(sq.tb_mode[l] == TBM_STOP ? sq.pos / TPB : -1);
+        }
+    while (tbe_r != tbe_w) {
+        tbe_t e = tbeq[tbe_r % TBQ];
+        RING_PUBLISH();
+        tbe_r++;
+        if (ui.sr_on == 1u && e.lane == ui.sr_lane && e.what == ui.sr_slot + 1u && !ui.sr_fired) {
+            ui.sr_fired = 1;                     /* the slot's take starts now */
+            ui.sr_m0 = e.mono;
+        }
+        if (pf)
+            pf_event(&e);
+    }
+    if (pf)
+        pf_grow();
+    else if (ui.pf_was)
+        for (l = 0; l < NLANES; l++)
+            ui.pf_pl[l] = ui.pf_rest[l] = -1;
+    ui.pf_was = (uint8_t)pf;
+    if (ui.sr_on == 1u && !sq.playing && !sq.play_req && ui.sr_fired)
+        tb_slot_rec_end();                       /* STOP ends a slot's take */
+    if (ui.sr_on == 2u && fm1_ms - ui.tclr_t > 200u)
+        ui.sr_on = 0;                            /* its last notes are in */
+}
+
 /* ------------------------------------------------------------- controls --- */
 static void set_view(uint32_t v)
 {
+    if (ui.view == V_TBL && v != V_TBL && ui.sr_on == 1u) {   /* leaving THE TABLE ends a slot's take */
+        tb_slot_rec_end();
+        sq.rec = 0;
+    }
     if (v == V_CLIP) {                           /* the cursor where the Arrangement's cursor is in the clip */
         int p = cur_pl(), c = cur_clip(), i;
         ui.ccur = p < 0 ? 0 : (uint16_t)((set.cursor - arr.pl[set.lane][p].start) % clips[c].bars * TPB);
@@ -2841,9 +3447,12 @@ static void entry_advance(void)                  /* after a step-recorded note: 
     ui.ccur = (uint16_t)t;
 }
 
-static void step_enter(uint32_t key)             /* a key (synth: a note, drums: a pad) at the cursor */
+/* a key (synth: its notes, a chord with CHORD on; drums: a pad) at the cursor. Its first note there already: the
+ * notes it would write are removed instead (the same key again takes its chord out). */
+static void step_enter_n(const uint8_t *key, uint32_t n)
 {
     int c = cur_clip(), e;
+    uint32_t i;
     if (c < 0) {                                 /* an empty bar: a new one-bar clip here */
         c = clip_new(set.lane, 1);
         if (c < 0) {
@@ -2858,25 +3467,74 @@ static void step_enter(uint32_t key)             /* a key (synth: a note, drums:
         ui.ccur = (uint16_t)(ui.ccur % TPB);     /* the note where the cursor is in the bar (it used to go to the
                                                   * bar's first step: a new lane's first note always landed on 1) */
     }
-    e = clip_find((uint32_t)c, ui.ccur, ui.ccur + grid_t(), (int)key);
-    if (e >= 0) {                                /* already there: removed, the cursor stays */
-        clips[c].ev[e].vel = 0;
+    if (clip_find((uint32_t)c, ui.ccur, ui.ccur + grid_t(), key[0]) >= 0) {   /* already there: removed, the cursor
+                                                                                * stays */
+        for (i = 0; i < n; i++)
+            if ((e = clip_find((uint32_t)c, ui.ccur, ui.ccur + grid_t(), key[i])) >= 0)
+                clips[c].ev[e].vel = 0;
         dirty |= DIRTY_CLIP(c);
         model_gen++;
         return;
     }
     if (set.lane == L_DRUMS)
-        clip_add((uint32_t)c, ui.ccur, key, set.key_vel, 0);
+        clip_add((uint32_t)c, ui.ccur, key[0], set.key_vel, 0);
     else {
         uint32_t len = entry_len(), room = clip_ticks(c) - ui.ccur;
-        clip_add((uint32_t)c, ui.ccur, key, set.key_vel, len < room ? len : room);
-        ui.last_note = (uint8_t)key;
-        roll_follow(key);
+        for (i = 0; i < n; i++)
+            if (clip_find((uint32_t)c, ui.ccur, ui.ccur + grid_t(), key[i]) < 0)
+                clip_add((uint32_t)c, ui.ccur, key[i], set.key_vel, len < room ? len : room);
+        roll_follow(key[0]);
     }
     ui.anim_t0 = fm1_ms ? fm1_ms : 1u;           /* the new step pops */
     ui.anim_tick = ui.ccur;
-    ui.anim_key = (uint8_t)key;
+    ui.anim_key = key[0];
     ui.entry_pending = 1;
+}
+
+static void step_enter(uint32_t key)
+{
+    uint8_t k = (uint8_t)key;
+    step_enter_n(&k, 1);
+}
+
+/* PRESETS in the CHORD page: the keys held become the lane's MEMORY shape (two to four notes, lowest first) */
+static void chord_learn(void)
+{
+    uint32_t keys = fm1_in.notes & ((1u << NKEYS) - 1u), n = 0, k, i, j;
+    int32_t v[NCHORD];
+    uint8_t *c = set.chord[set.lane];
+    char b[32], nb[6];
+    if (set.lane == L_DRUMS)
+        return;
+    for (k = 0; k < NKEYS && n < NCHORD; k++)
+        if (keys >> k & 1u) {
+            for (j = 0; j < n && v[j] != key_map[k]; j++)
+                ;
+            if (j == n)                          /* (two keys on one note with FOLD or SNAP: once) */
+                v[n++] = key_map[k];
+        }
+    if (n < 2u) {
+        toast("HOLD 2 TO 4 KEYS, THEN PRESETS");
+        return;
+    }
+    sort_notes(v, n);
+    if (v[n - 1u] - v[0] > 48) {
+        toast("SPREAD OVER 4 OCTAVES: TOO WIDE");
+        return;
+    }
+    c[CH_N] = (uint8_t)n;
+    for (i = 0; i < NCHORD - 1u; i++)
+        c[CH_I1 + i] = (uint8_t)(i + 1u < n ? v[i + 1u] - v[0] : 0);
+    c[CH_MODE] = CM_MEM;
+    ui.last_note = (uint8_t)v[0];
+    dirty |= DIRTY_SET;
+    str_cpy(b, "LEARNED ", sizeof b);
+    for (i = 0; i < n; i++) {
+        note_name(nb, (uint32_t)v[i]);
+        cat(b, i ? " " : "", sizeof b);
+        cat(b, nb, sizeof b);
+    }
+    sparkle(b);
 }
 
 static void enc_clip(uint32_t k, int32_t d)      /* KNOBS: the events at the cursor (the grid's width), the length */
@@ -3066,6 +3724,7 @@ static void encoders(void)
     uint32_t k;
     for (k = 0; k < 4u; k++)
         kd[k] = panel_enc(EN_K1 + k);
+    pfx_encoders(kd);                            /* with HOME held the knobs are the performance FX (used up) */
     if (ui.songs) {
         int32_t m = sel + alg + kd[0];
         if (m) {
@@ -3083,6 +3742,17 @@ static void encoders(void)
         return;
     }
     switch (ui.view) {
+    case V_TBL:
+        if (sel)
+            ui.tsel = (uint8_t)clampi(ui.tsel + sel, 0, NSLOT - 1);
+        if (alg && ui.sr_on != 1u) {             /* (a slot's take keeps its lane) */
+            set.lane = (uint8_t)clampi(set.lane + alg, 0, NLANES - 1);
+            dirty |= DIRTY_SET;
+        }
+        for (k = 0; k < 4u; k++)
+            if (kd[k])
+                enc_table(k, kd[k]);
+        break;
     case V_ARR:
         if (sel)
             set.cursor = (uint8_t)clampi(set.cursor + sel, 0, MAXBARS - 1);
@@ -3134,6 +3804,8 @@ static void encoders(void)
                 ui.fpage = (uint8_t)clampi(ui.fpage + sel, 0, NFXPAGE - 1);
             else if (ui.view == V_ARP)
                 ui.apage = (uint8_t)clampi(ui.apage + sel, 0, 1);
+            else if (ui.view == V_SCL)
+                ui.lpage = (uint8_t)clampi(ui.lpage + sel, 0, 1);
             else if (set.lane == L_DRUMS)
                 ui.dpage = (uint8_t)clampi(ui.dpage + sel, 0, NDPAGE - 1);
             else
@@ -3147,6 +3819,8 @@ static void encoders(void)
             else if (set.lane == L_DRUMS)
                 set.drum = (uint8_t)clampi(set.drum + alg, 0, NDRUM - 1);
         }
+        if (pre && ui.view == V_SCL && page_now() == 1u)
+            chord_learn();                       /* the keys held: the MEMORY shape */
         if (pre && ui.view == V_SOUND) {
             uint32_t n = set.lane == L_DRUMS ? NKIT : NSPRESET;
             char t[24];                          /* "SOUND 14 / 128": where it is in the list */
@@ -3183,14 +3857,35 @@ static void songs_open(void)
     ui.s_need = (uint8_t)lib_blocks();
     ui.songs = 1;
     ui.s_arm = 0;
+    ui.s_save = 0;
     ui.ssel = (uint8_t)srow_of(set.song);
     ui.pop_until = 0;
     app_redraw = 1;
 }
 
+/* SAVE: the loader, to pick where the song goes (a second SAVE stores it there, songs_button). The cursor starts on
+ * the song's own row when it is a library song, else on NEW SONG; with the library full (no NEW row) on the first
+ * song, which asks before it is stored over. */
+static void songs_open_save(void)
+{
+    uint32_t n;
+    songs_open();
+    ui.s_save = 1;
+    n = srow_n();
+    if (set.song && srow_of(set.song))
+        return;
+    if (srow_song(n - 1u) == 0)
+        ui.ssel = (uint8_t)(n - 1u);
+    else if (n > 1u) {
+        ui.ssel = 1;
+        toast("NO FREE SLOT: STORE OVER ONE");
+    }
+}
+
 static void songs_close(void)
 {
     ui.songs = 0;
+    ui.s_save = 0;
     ui.s_arm = 0;
     ui.pop_until = 0;
     app_redraw = 1;
@@ -3264,9 +3959,9 @@ static void songs_button(uint32_t b)             /* a button in the loader */
             cat(t, lr.err ? " (DAMAGED)" : " LOADED", sizeof t);
             songs_loaded(t);
         }
-    } else if (b == B_SAVE) {                    /* store the song in memory here */
+    } else if (b == B_SAVE) {                    /* save: the song in memory here, and as the working song */
         uint32_t to = k > 0 ? (uint32_t)k : lib_new_number();
-        int r;
+        int r, w;
         if (k < 0) {
             toast("THE DEMO IS BUILT IN");
             return;
@@ -3275,18 +3970,22 @@ static void songs_button(uint32_t b)             /* a button in the loader */
             toast("ALL 17 SONG NUMBERS USED");
             return;
         }
-        if (k > 0 && songs_ask(2, "STORE OVER THIS SONG?", "SAVE AGAIN"))
+        /* over another song: asked first; over its own (the song came from there) or on NEW: at once */
+        if (k > 0 && (uint32_t)k != set.song && songs_ask(2, "STORE OVER THIS SONG?", "SAVE AGAIN"))
             return;
         r = lib_store(to);
+        w = model_save();                        /* the working song too (power-on loads it): even if r failed */
         ui.s_need = (uint8_t)lib_blocks();
-        if (r == -1)
-            toast("NOT ENOUGH SPACE");
+        if (w)
+            toast("SAVE FAILED");
         else if (r)
-            toast("STORE FAILED");
+            toast(r == -1 ? "SAVED. NO SPACE FOR A SONG COPY" : "SAVED. SONG COPY FAILED");
         else {
             ui.ssel = (uint8_t)srow_of(to);
+            if (ui.s_save)                       /* (SAVE opened it: back to work) */
+                songs_close();
             song_name(t, to);
-            cat(t, " STORED", sizeof t);
+            cat(t, " SAVED", sizeof t);
             sparkle(t);
         }
     } else if (b == B_REC) {                     /* delete */
@@ -3424,6 +4123,21 @@ static void combo(uint32_t b)                    /* HOME held + b */
     ui.combo_used = 1;
     if (ui.songs && b != B_ARP && b != B_LFO)
         return;                                  /* (the loader is up: its own buttons only) */
+    if (b == B_ENV) {                            /* the performance FX, all off (any view) */
+        pfx_all_off();
+        return;
+    }
+    if (b == B_FX) {                             /* THE TABLE, open and close */
+        set_view(ui.view == V_TBL ? V_ARR : V_TBL);
+        return;
+    }
+    if (ui.view == V_TBL && b != B_LFO && b != B_ARP && b != B_EDIT) {   /* its own (no clip edits from here) */
+        if (b == B_REC)
+            tb_capture();
+        else if (b == B_SAVE)
+            tb_clear();
+        return;
+    }
     if (b == B_LFO) {                            /* the metronome, from any view */
         set.metro = !set.metro;
         dirty |= DIRTY_SET;
@@ -3565,7 +4279,8 @@ static void buttons(void)
             continue;
         if (panel_held(B_HOME) &&
             (b == B_SEQ || b == B_PLAY || b == B_REC || b == B_SAVE || b == B_OCTDN || b == B_OCTUP ||
-             b == B_ARP || b == B_LFO || b == B_EDIT)) {
+             b == B_ARP || b == B_LFO || b == B_EDIT || b == B_FX ||
+             b == B_ENV)) {
             if (ui.help) {
                 ui.help = 0;
                 app_redraw = 1;
@@ -3589,6 +4304,8 @@ static void buttons(void)
             }
             break;
         case B_REC:
+            if (ui.sr_on == 1u)
+                tb_slot_rec_end();               /* THE TABLE: a slot's take ends (and REC goes off) */
             if (fm1_ms - ui.rec_tap_t < DTAP_MS) {
                 undo_take();
                 ui.rec_tap_t = 0;
@@ -3603,7 +4320,7 @@ static void buttons(void)
             break;
         case B_SEQ: set_view(ui.view == V_CLIP ? V_ARR : V_CLIP); break;
         case B_EDIT: set_view(ui.view == V_SOUND ? V_ARR : V_SOUND); break;
-        case B_FX: set_view(ui.view == V_FX ? V_ARR : V_FX); break;
+        case B_FX: set_view(ui.view == V_FX || ui.view == V_TBL ? V_ARR : V_FX); break;
         case B_SCL: set_view(ui.view == V_SCL ? V_ARR : V_SCL); break;
         case B_ENV:
         case B_LFO:
@@ -3619,34 +4336,24 @@ static void buttons(void)
             break;
         case B_OCTDN:
         case B_OCTUP:
+            if (ui.view == V_TBL && ui.sr_on != 1u) {   /* THE TABLE: stop the lane / every lane back */
+                uint32_t l;
+                if (b == B_OCTDN) {
+                    tb_queue(set.lane, TB_STOP);
+                    toast(sq.playing ? "LANE STOPS" : "STOPPED");
+                } else {
+                    for (l = 0; l < NLANES; l++)
+                        tb_queue(l, TB_HOME);
+                    toast("ALL BACK TO THE SONG");
+                }
+                break;
+            }
             set.oct = (uint8_t)clampi(set.oct + (b == B_OCTUP ? 1 : -1), 0, 6);
             popup_num("OCTAVE", (int32_t)set.oct - 3, 1, 0);
             dirty |= DIRTY_SET;
             break;
-        case B_SAVE:
-            if (ui.save_armed && fm1_ms - ui.save_t < 3000u) {
-                ui.save_armed = 0;
-                if (model_save())
-                    toast("SAVE FAILED");
-                else if (set.song) {             /* a library song: its copy there too */
-                    char t[40];
-                    int r = lib_store(set.song);
-                    if (r == 0 && model_save() == 0) {   /* (lib_store may have touched the settings) */
-                        song_name(t, set.song);
-                        cat(t, " SAVED", sizeof t);
-                        sparkle(t);
-                    } else
-                        toast(r == -1 ? "SAVED. NO SPACE FOR ITS SONG COPY" : "SAVED. SONG COPY FAILED");
-                } else
-                    sparkle("SAVED");
-            } else {
-                ui.save_armed = 1;
-                ui.save_t = fm1_ms;
-                popup(dirty ? "SAVE THE SONG?" : "NOTHING NEW. SAVE ANYWAY?", "SAVE AGAIN");
-                ui.pop_until = fm1_ms + 3000u;
-                if (!dirty)
-                    dirty = ~0u >> 13;           /* the whole project, if asked twice */
-            }
+        case B_SAVE:                             /* the loader, on the song's slot (or NEW): SAVE again saves */
+            songs_open_save();
             break;
         case B_ARP:
             if (ui.view != V_ARP && set.lane == L_DRUMS) {
@@ -3669,6 +4376,26 @@ static void keys(void)
         ui.splash = 0;
         app_redraw = 1;
     }
+    if (ui.view == V_TBL && !ui.global && !ui.songs && ui.sr_on != 1u) {   /* THE TABLE: the white keys launch */
+        while (pressed) {
+            int s;
+            k = (uint32_t)__builtin_ctz(pressed);
+            pressed &= pressed - 1u;
+            s = step_of_key(k);
+            if (s < 0 || s >= (int)NSLOT)
+                continue;
+            if (panel_held(B_HOME)) {            /* HOME + a white key: the row */
+                ui.combo_used = 1;
+                if (ui.help) {
+                    ui.help = 0;
+                    app_redraw = 1;
+                }
+                tb_scene((uint32_t)s);
+            } else
+                tb_launch_slot(set.lane, (uint32_t)s);
+        }
+        return;
+    }
     while (pressed) {
         k = (uint32_t)__builtin_ctz(pressed);
         pressed &= pressed - 1u;
@@ -3680,10 +4407,11 @@ static void keys(void)
             if (entry)
                 step_enter((uint32_t)d);
         } else {
-            uint32_t note = key_map[k];
-            ui.last_note = (uint8_t)note;
+            uint8_t nt[NCHORD];
+            uint32_t n = chord_notes(set.lane, key_map[k], nt);   /* (a chord with the lane's CHORD on) */
+            ui.last_note = (uint8_t)key_map[k];
             if (entry)
-                step_enter(note);
+                step_enter_n(nt, n);
         }
     }
     if (ui.entry_pending && !now) {              /* the chord is complete: on to the next step */
@@ -3709,7 +4437,7 @@ static void leds(void)
     LED(B_LFO, ui.view == V_SOUND && set.lane != L_DRUMS && (ui.spage == PG_LFO || ui.spage == PG_LFO2));
     LED(B_OCTDN, set.oct < 3u);
     LED(B_OCTUP, set.oct > 3u);
-    LED(B_FX, ui.view == V_FX);
+    LED(B_FX, ui.view == V_FX || ui.view == V_TBL);
     LED(B_SCL, ui.view == V_SCL || set.scale != SC_CHROM);
     LED(B_ARP, ui.songs || ui.view == V_ARP || (set.lane != L_DRUMS && set.arp[set.lane][ARP_ON]));
 #undef LED
@@ -3721,6 +4449,12 @@ static void leds(void)
                 on |= clip_find((uint32_t)c, ui.ccur, ui.ccur + grid_t(), key) >= 0;
         } else if (ui.view == V_SCL && set.scale != SC_CHROM && set.smode == SM_SNAP)
             on |= in_scale(KEY0 + k);            /* the Scale view: the keys in key lit */
+        else if (ui.view == V_TBL && ui.sr_on != 1u) {   /* THE TABLE: the lane's filled slots, the playing one
+                                                          * blinking on the beat */
+            int s = step_of_key(k);
+            if (s >= 0 && s < (int)NSLOT && set.tbl[set.lane][s])
+                on |= !tb_playing(set.lane, (uint32_t)s) || tb_blink();
+        }
         fm1_led_key(14u + k, on);
     }
 }
@@ -3786,7 +4520,7 @@ static void app_init(void)
     ui.last_note = 60;
     ui.copy_clip = -1;
     for (l = 0; l < NLANES; l++)
-        ui.take_pl[l] = -1;
+        ui.take_pl[l] = ui.pf_pl[l] = ui.pf_rest[l] = -1;
     seq_init();
     if (set.BUSTED) {                            /* the battery ran out last time: the card first, then forgotten */
         set.BUSTED = 0;
@@ -3804,6 +4538,7 @@ static void app_frame(void)
     keys();
     encoders();
     take_follow();                               /* (first: a new pass starts new takes before its notes go in) */
+    table_follow();                              /* (a slot's take starts before its notes go in) */
     rec_drain();
     master_poll(0);
     batt_poll();
@@ -3812,9 +4547,8 @@ static void app_frame(void)
     dump_frame();
     key_map_build();                             /* the octave or the scale may have moved */
     sq.lane = set.lane;
-    sq.keys_play = 1;
-    if (ui.save_armed && fm1_ms - ui.save_t >= 3000u)
-        ui.save_armed = 0;
+    sq.keys_play = ui.view != V_TBL || ui.sr_on == 1u;   /* THE TABLE: the keys launch (but play a slot's take) */
+    sq.no_take = ui.view == V_TBL && !ui.sr_on;
     leds();
     if (ui.splash && ui.busted) {                /* the BUSTED card, then the opening from its start */
         if (fm1_ms - ui.splash_t0 < BUST_MS) {

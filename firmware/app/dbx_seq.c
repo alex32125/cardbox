@@ -50,6 +50,7 @@ static int drum_of_note(uint32_t note)
 /* takes: what was played while recording, for the main loop to write into clips (dbx_ui.c rec_drain) */
 typedef struct {
     uint32_t abs;                /* song tick where it was played (not quantized yet) */
+    uint32_t mono;               /* the same moment on the clock that never wraps (sq.mono: a slot's take) */
     uint16_t len;                /* synth notes: ticks held */
     uint8_t lane, key, vel, _r;
 } rec_t;
@@ -78,7 +79,7 @@ static struct {
     uint8_t was_rec;             /* recording at the end of the last block (rec_flush when a take ends) */
     uint8_t gen;
     int16_t cur_pl[NLANES];
-    uint8_t key_on[NKEYS], key_lane[NKEYS], key_note[NKEYS];
+    uint8_t key_on[NKEYS], key_lane[NKEYS], key_note[NKEYS][NCHORD], key_n[NKEYS];   /* a key's notes (its chord) */
     uint32_t key_start[NKEYS];
     uint8_t midi_on[128];        /* lane + 1 a MIDI note plays, 0: off */
     uint8_t midi_vel[128];       /* its note-on velocity, for the take */
@@ -96,7 +97,34 @@ static struct {
      * units of 256 samples (5.8 ms, bit 0 set: 0 is never), and the drum's velocity */
     uint16_t drum_at[NDRUM], key_at[NKEYS], midi_at[128];
     uint8_t drum_vel[NDRUM];
+    /* THE TABLE (tb_tick): main loop -> ISR */
+    volatile uint8_t tb_q[NLANES];     /* queued for the next launch point: slot + 1, TB_STOP, TB_HOME; 0 none (the
+                                        * ISR clears it as it fires: a byte, and the ISR is not interrupted by the
+                                        * main loop, so a request written meanwhile is never lost) */
+    volatile uint8_t tb_recl[NLANES];  /* the lane's slot is being recorded into: its clip runs on to 8 bars */
+    volatile uint8_t no_take;          /* THE TABLE is up and nothing is recorded into a slot: no takes */
+    /* ISR -> main loop */
+    volatile uint8_t tb_mode[NLANES];  /* TBM_ARR the arrangement, TBM_CLIP a slot's clip, TBM_STOP silent */
+    volatile uint8_t tb_slot[NLANES];  /* the slot playing + 1 */
+    volatile uint32_t tb_lt[NLANES];   /* where it is in its clip (ticks) */
+    volatile uint32_t mono;            /* ticks played since boot: never wraps with the loop (a slot's take) */
+    uint8_t tb_clip[NLANES];           /* its clip + 1 */
+    uint8_t tb_first;                  /* the transport has just started: what is queued fires on the first tick */
 } sq;
+
+/* THE TABLE's launches, for the main loop (dbx_ui.c table_follow: the performance into the arrangement, a slot's
+ * take): what fired or started over, where. */
+#define TB_STOP 0x80u
+#define TB_HOME 0x81u
+#define TB_WRAP 0x40u            /* | the slot: its clip started over (its end, or the loop's) */
+enum { TBM_ARR, TBM_CLIP, TBM_STOP };
+typedef struct {
+    uint32_t pos, mono;
+    uint8_t lane, what, _r[2];
+} tbe_t;
+#define TBQ 32u
+static tbe_t tbeq[TBQ];
+static volatile uint32_t tbe_w, tbe_r;
 
 static int recording(void) { return sq.rec && sq.playing && !sq.count; }
 
@@ -108,13 +136,17 @@ static int recording(void) { return sq.rec && sq.playing && !sq.count; }
 static uint16_t pre_stamp(void) { return (uint16_t)((sq.samples >> 8) | 1u); }
 static int pre_fresh(uint16_t at) { return at && (uint16_t)(pre_stamp() - at) <= PRE_UNITS; }
 
+static uint32_t span(uint32_t from, uint32_t to);
+
 static __attribute__((noinline)) void rec_push(uint32_t lane, uint32_t key, uint32_t vel, uint32_t abs, uint32_t len)
 {
     rec_t *r;
-    if (rq_w - rq_r >= RQ)
-        return;                                  /* the main loop is behind: a hit is lost, never a crash */
+    if (rq_w - rq_r >= RQ || sq.no_take)
+        return;                                  /* the main loop is behind: a hit is lost, never a crash; THE
+                                                  * TABLE up and no slot recording: nothing is a take */
     r = &recq[rq_w % RQ];
     r->abs = abs;
+    r->mono = sq.mono - span(abs, sq.pos);       /* (abs is now, or a held note's start) */
     r->len = (uint16_t)(len > 0xFFFFu ? 0xFFFFu : len);
     r->lane = (uint8_t)lane;
     r->key = (uint8_t)key;
@@ -123,18 +155,17 @@ static __attribute__((noinline)) void rec_push(uint32_t lane, uint32_t key, uint
     rq_w++;
 }
 
-static uint32_t span(uint32_t from, uint32_t to);
-
 /* A take ends (STOP, REC off, PLAY again) with synth notes still held: they go into it as long as they were held up
  * to now, and are not recorded again when they let go (their start forgotten). Without this the last held note of
  * a take, or a chord held through STOP, was lost. A rare path: noinline, out of the block's loop. */
 static __attribute__((noinline)) void rec_flush(void)
 {
-    uint32_t k, len;
+    uint32_t k, len, i;
     for (k = 0; k < NKEYS; k++)
         if (sq.key_on[k] && sq.key_lane[k] != L_DRUMS && sq.key_start[k] != 0xFFFFFFFFu) {
             len = span(sq.key_start[k], sq.pos);
-            rec_push(sq.key_lane[k], sq.key_note[k], set.key_vel, sq.key_start[k], len ? len : 1u);
+            for (i = 0; i < sq.key_n[k]; i++)    /* (a chord: each of its notes) */
+                rec_push(sq.key_lane[k], sq.key_note[k][i], set.key_vel, sq.key_start[k], len ? len : 1u);
             sq.key_start[k] = 0xFFFFFFFFu;
         }
     for (k = 0; k < 128u; k++)
@@ -433,6 +464,30 @@ static __attribute__((noinline)) void live_off(uint32_t lane, uint32_t note, uin
     }
 }
 
+/* A key on a synth lane: its note (octave and scale lock: dbx_model.c key_map_build), or with the lane's CHORD on
+ * the chord built on it (chord_notes); each note through the arp and to MIDI out as if played on its own, and kept
+ * with the key so its release ends exactly those (the settings may change while it is held). */
+static __attribute__((noinline)) void key_down(uint32_t k, uint32_t lane)
+{
+    uint32_t i, n = chord_notes(lane, key_map[k], sq.key_note[k]);
+    sq.key_n[k] = (uint8_t)n;
+    sq.key_on[k] = 1;
+    sq.key_lane[k] = (uint8_t)lane;
+    sq.key_start[k] = recording() ? sq.pos : 0xFFFFFFFFu;
+    sq.key_at[k] = pre_stamp();
+    for (i = 0; i < n; i++)
+        live_on(lane, sq.key_note[k][i], set.key_vel);
+}
+
+static __attribute__((noinline)) void key_up(uint32_t k)
+{
+    uint32_t i;
+    sq.key_on[k] = 0;
+    if (sq.key_lane[k] != L_DRUMS)
+        for (i = 0; i < sq.key_n[k]; i++)
+            live_off(sq.key_lane[k], sq.key_note[k][i], set.key_vel, sq.key_start[k]);
+}
+
 static void keys_block(void)
 {
     uint32_t keys = fm1_in.notes & ((1u << NKEYS) - 1u), pressed = keys & ~sq.prev_keys,
@@ -441,11 +496,8 @@ static void keys_block(void)
     while (released) {
         k = (uint32_t)__builtin_ctz(released);
         released &= released - 1u;
-        if (sq.key_on[k]) {
-            sq.key_on[k] = 0;
-            if (sq.key_lane[k] != L_DRUMS)
-                live_off(sq.key_lane[k], sq.key_note[k], set.key_vel, sq.key_start[k]);
-        }
+        if (sq.key_on[k])
+            key_up(k);
     }
     if (!sq.keys_play)
         return;
@@ -457,15 +509,8 @@ static void keys_block(void)
             int d = pad_of_key(k);
             if (d >= 0)
                 live_drum((uint32_t)d, set.key_vel);
-        } else {
-            int32_t note = key_map[k];           /* octave and scale lock (dbx_model.c key_map_build) */
-            sq.key_on[k] = 1;
-            sq.key_lane[k] = (uint8_t)lane;
-            sq.key_note[k] = (uint8_t)note;
-            sq.key_start[k] = recording() ? sq.pos : 0xFFFFFFFFu;
-            sq.key_at[k] = pre_stamp();
-            live_on(lane, (uint32_t)note, set.key_vel);
-        }
+        } else
+            key_down(k, lane);
     }
 }
 
@@ -553,18 +598,23 @@ static __attribute__((noinline)) void midi_in_one(uint32_t pkt, uint32_t src)
 }
 
 /* ------------------------------------------------------------ playback --- */
-static __attribute__((noinline)) void seq_release(void)   /* the arrangement's synth notes off (stop, loop wrap) */
+static __attribute__((noinline)) void seq_release_lane(uint32_t s)   /* synth lane s: what its clips play, off */
+{
+    uint32_t k;
+    for (k = 0; k < NPOLY; k++)
+        if (sq.seq_note[s][k] != 0xFFu) {
+            lane_off(s, sq.seq_note[s][k]);
+            if (!arp_live(s))
+                midi_note(s + 1u, sq.seq_note[s][k], 0);
+            sq.seq_note[s][k] = 0xFFu;
+        }
+}
+
+static __attribute__((noinline)) void seq_release(void)   /* the clips' synth notes off (stop, loop wrap) */
 {
     uint32_t s;
-    uint32_t k;
     for (s = 0; s < NSYN; s++)
-        for (k = 0; k < NPOLY; k++)
-            if (sq.seq_note[s][k] != 0xFFu) {
-                lane_off(s, sq.seq_note[s][k]);
-                if (!arp_live(s))
-                    midi_note(s + 1u, sq.seq_note[s][k], 0);
-                sq.seq_note[s][k] = 0xFFu;
-            }
+        seq_release_lane(s);
 }
 
 static __attribute__((noinline)) void seq_resolve(uint32_t bar)   /* the placement under the playhead, per lane */
@@ -619,6 +669,117 @@ static __attribute__((noinline)) void seq_event(uint32_t lane, const ev_t *e, ui
     }
 }
 
+/* the events of clip c that play at its tick lt (song tick t), with swing (seq_tick's rule) */
+static __attribute__((noinline)) void clip_events(uint32_t l, const clip_t *c, uint32_t lt, uint32_t t)
+{
+    uint32_t sw = swing_ticks(), here = sw && lt % (2u * T16) == T16 ? 0xFFFFFFFFu : lt,
+             from = sw && lt >= sw && (lt - sw) % (2u * T16) == T16 ? lt - sw : 0xFFFFFFFFu, n = c->n, i;
+    for (i = 0; i < n && i < CLIPEV; i++)
+        if (c->ev[i].vel && (c->ev[i].tick == here || c->ev[i].tick == from))
+            seq_event(l, &c->ev[i], t);
+}
+
+/* ------------------------------------------------------------ THE TABLE --- */
+/* A lane follows THE TABLE from a slot's launch (dbx_ui.c queues it in tb_q) until it is handed back (TB_HOME) or
+ * the transport stops: it plays that slot's clip from its start, looping, in place of the arrangement (TBM_STOP:
+ * nothing). What is queued fires at the next launch point (set.tq: now, a beat, 1, 2 or 4 bars, counted from the
+ * song's start, so clips launched apart stay in time). Every launch and every new pass of a clip goes to the main
+ * loop (tbeq), which writes a performance into the arrangement and times a slot's take. Rare paths: noinline. */
+static __attribute__((noinline)) void tb_push(uint32_t lane, uint32_t what, uint32_t pos, uint32_t mono)
+{
+    tbe_t *e;
+    if (tbe_w - tbe_r >= TBQ)
+        return;                                  /* the main loop is behind: a launch is not written, never a crash */
+    e = &tbeq[tbe_w % TBQ];
+    e->pos = pos;                                /* the song tick where it plays its start */
+    e->mono = mono;
+    e->lane = (uint8_t)lane;
+    e->what = (uint8_t)what;
+    RING_PUBLISH();
+    tbe_w++;
+}
+
+static __attribute__((noinline)) void tb_fire(uint32_t l)
+{
+    uint32_t v = sq.tb_q[l], c;
+    sq.tb_q[l] = 0;
+    if (l != L_DRUMS)
+        seq_release_lane(l - 1u);                /* what it played: off (the arrangement's or the last slot's) */
+    if (v == TB_HOME) {
+        sq.tb_mode[l] = TBM_ARR;
+        sq.gen = (uint8_t)(arr_gen + 1u);        /* its placements looked up again */
+    } else if (v == TB_STOP || v > NSLOT) {
+        sq.tb_mode[l] = TBM_STOP;
+        sq.tb_slot[l] = 0;
+    } else {
+        c = set.tbl[l][v - 1u];
+        if (!c || c > NCLIPS || !clips[c - 1u].used) {
+            sq.tb_mode[l] = TBM_STOP;            /* (emptied since it was queued) */
+            sq.tb_slot[l] = 0;
+        } else {
+            sq.tb_clip[l] = (uint8_t)c;
+            sq.tb_slot[l] = (uint8_t)v;
+            sq.tb_lt[l] = 0;
+            sq.tb_mode[l] = TBM_CLIP;
+        }
+    }
+    tb_push(l, v, sq.pos, sq.mono);              /* (in seq_tick of the tick sq.pos: it plays from this one) */
+}
+
+static const uint8_t TQ_BARS[NTQ] = {0, 0, 1, 2, 4};
+
+static __attribute__((noinline)) void tb_launch(uint32_t t)   /* a tick with something queued */
+{
+    uint32_t q = set.tq < NTQ ? set.tq : TQ_BAR, l;
+    if (!sq.tb_first && q != TQ_NOW && t % (q == TQ_BEAT ? TPBEAT : TQ_BARS[q] * TPB))
+        return;
+    for (l = 0; l < NLANES; l++)
+        if (sq.tb_q[l])
+            tb_fire(l);
+}
+
+static __attribute__((noinline)) void tb_play(uint32_t l, uint32_t t)   /* a lane playing a slot's clip: a tick */
+{
+    const clip_t *c = &clips[(sq.tb_clip[l] - 1u) % NCLIPS];
+    uint32_t len, lt = sq.tb_lt[l];
+    if (!c->used || !c->bars || c->bars > MAXCLIPBARS) {
+        sq.tb_mode[l] = TBM_STOP;
+        return;
+    }
+    len = (sq.tb_recl[l] ? MAXCLIPBARS : (uint32_t)c->bars) * TPB;
+    if (lt >= len)
+        lt %= len;                               /* (a slot's take just ended shorter than it ran) */
+    if (!(dsp_mute_mask & (1u << l)))
+        clip_events(l, c, lt, t);
+    if (++lt >= len) {                           /* its next pass starts on the next tick (unless the loop goes round
+                                                  * there: tb_wrap_all says so, where it is) */
+        lt = 0;
+        if (!(loop_on() && sq.pos + 1u == (uint32_t)set.loop_b * TPB) && sq.pos + 1u < MAXBARS * TPB)
+            tb_push(l, TB_WRAP | (sq.tb_slot[l] - 1u), sq.pos + 1u, sq.mono + 1u);
+    }
+    sq.tb_lt[l] = lt;
+}
+
+static __attribute__((noinline)) void tb_wrap_all(void)   /* the loop (or the song's end) went round */
+{
+    uint32_t l;
+    for (l = 0; l < NLANES; l++)
+        if (sq.tb_mode[l] == TBM_CLIP && !sq.tb_recl[l]) {   /* from their starts again, in step with the bar */
+            sq.tb_lt[l] = 0;
+            tb_push(l, TB_WRAP | (sq.tb_slot[l] - 1u), sq.pos, sq.mono);
+        }
+}
+
+static void tb_reset(void)                       /* the transport stopped: every lane the arrangement's again */
+{
+    uint32_t l;
+    for (l = 0; l < NLANES; l++) {
+        sq.tb_mode[l] = TBM_ARR;
+        sq.tb_slot[l] = 0;
+        sq.tb_q[l] = 0;
+    }
+}
+
 static __attribute__((noinline)) void seq_tick(uint32_t t)
 {
     uint32_t bar = t / TPB, in_bar = t % TPB, l, s, i;
@@ -638,10 +799,17 @@ static __attribute__((noinline)) void seq_tick(uint32_t t)
             }
     if (bar != sq.cur_bar || sq.gen != arr_gen)
         seq_resolve(bar);
+    if (sq.tb_q[0] | sq.tb_q[1] | sq.tb_q[2] | sq.tb_q[3] | sq.tb_q[4])
+        tb_launch(t);
+    sq.tb_first = 0;
     for (l = 0; l < NLANES; l++) {
         const place_t *p;
         const clip_t *c;
-        uint32_t lt, n;
+        if (sq.tb_mode[l]) {                     /* THE TABLE has the lane */
+            if (sq.tb_mode[l] == TBM_CLIP)
+                tb_play(l, t);
+            continue;
+        }
         if (sq.cur_pl[l] < 0 || (dsp_mute_mask & (1u << l)))
             continue;
         p = &arr.pl[l][sq.cur_pl[l]];
@@ -650,15 +818,7 @@ static __attribute__((noinline)) void seq_tick(uint32_t t)
         c = &clips[p->clip - 1u];
         if (!c->used || !c->bars || c->bars > MAXCLIPBARS)
             continue;
-        lt = ((bar - p->start) % c->bars) * TPB + in_bar;
-        {
-            uint32_t sw = swing_ticks(), here = sw && lt % (2u * T16) == T16 ? 0xFFFFFFFFu : lt,
-                     from = sw && lt >= sw && (lt - sw) % (2u * T16) == T16 ? lt - sw : 0xFFFFFFFFu;
-            n = c->n;
-            for (i = 0; i < n && i < CLIPEV; i++)
-                if (c->ev[i].vel && (c->ev[i].tick == here || c->ev[i].tick == from))
-                    seq_event(l, &c->ev[i], t);
-        }
+        clip_events(l, c, ((bar - p->start) % c->bars) * TPB + in_bar, t);
     }
 }
 
@@ -691,6 +851,7 @@ static void transport_block(uint32_t n)
         if (sq.playing) {
             sq.playing = 0;
             seq_release();
+            tb_reset();
             arp_restart();
             if (set.clock == CLK_INT)
                 midi_out(0xFCu, 0, 0);
@@ -705,6 +866,7 @@ static void transport_block(uint32_t n)
         sq.gen = (uint8_t)(arr_gen + 1u);        /* look the placements up */
         sq.count = sq.rec && set.countin ? TPB : 0u;   /* REC + PLAY with COUNT-IN: a bar of clicks first (its beats) */
         sq.count_beat = 0;
+        sq.tb_first = 1;                         /* THE TABLE: what was queued while stopped starts with the song */
         sq.playing = 1;
         if (set.clock == CLK_INT && !sq.count)
             midi_out(0xFAu, 0, 0);
@@ -743,12 +905,17 @@ static void transport_block(uint32_t n)
                     arp_tick(s, t, 0);           /* playing: the arp on the song's grid */
         }
         t++;
+        sq.mono++;
         if (loop_on() && t == (uint32_t)set.loop_b * TPB) {   /* reaching its end (a start past it plays on) */
             t = (uint32_t)set.loop_a * TPB;
             seq_release();
+            sq.pos = t;
+            tb_wrap_all();
         } else if (t >= MAXBARS * TPB) {
             t = 0;
             seq_release();
+            sq.pos = t;
+            tb_wrap_all();
         }
         sq.pos = t;
     }
@@ -768,6 +935,7 @@ static void app_audio(int32_t *out, uint32_t n)
         memset(sq.key_on, 0, sizeof sq.key_on);
         memset(sq.midi_on, 0, sizeof sq.midi_on);
         memset(sq.seq_note, 0xFF, sizeof sq.seq_note);
+        tb_reset();
         sq.prev_keys = fm1_in.notes;             /* keys held now do not start a note */
         memset(arp, 0, sizeof arp);
         for (s = 0; s < NSYN; s++)
@@ -798,6 +966,7 @@ static void app_audio(int32_t *out, uint32_t n)
     if (dumpq_r != dumpq_w)
         sysex_block();
     rec_edge();
+    pfx_clock(sq.pos, sq.playing);                /* the performance FX's grid (GLITCH's lines) */
     dsp_render(out, n);
 }
 
@@ -818,4 +987,5 @@ static void seq_init(void)                       /* app_init, before the audio s
     sq.meter = set.meter;                        /* (model_load set the bar for it: meter_now) */
     sq.bar_len = TPB;
     rq_r = rq_w;
+    tbe_r = tbe_w;
 }

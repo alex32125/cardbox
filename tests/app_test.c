@@ -626,7 +626,7 @@ static void arrangement(void)
     host_press(B_HOME, 1);
     host_frame();
     press(B_SAVE);
-    check("HOME+SAVE once: asks to confirm, nothing deleted", pl_at(0, 5) >= 0 && ui.del_armed);
+    check("HOME+SAVE once: asks to confirm, nothing deleted (no loader)", pl_at(0, 5) >= 0 && ui.del_armed && !ui.songs);
     press(B_SAVE);
     host_press(B_HOME, 0);
     host_frame();
@@ -1271,12 +1271,16 @@ static void persistence(void)
     clip_add((uint32_t)c, 100, 64, 90, 30);
     pl_new(3, (uint32_t)c, 7, 4);
     press(B_SAVE);
-    check("SAVE once: asks again, nothing written", host_erases == 0u && dirty);
+    check("SAVE once: the song loader, on NEW SONG (a new song has no slot), nothing written",
+          ui.songs && srow_song(ui.ssel) == 0 && host_erases == 0u && dirty);
     press(B_SAVE);
-    check("SAVE twice: stored, SAVED shown", host_erases > 0u && !dirty && str_eq(ui.pop_t, "SAVED"));
+    check("SAVE twice: stored as SONG 01 and as the working song, the loader closed, a stamp says so",
+          host_erases > 0u && !dirty && !ui.songs && lib[1].parts && set.song == 1u &&
+              str_eq(ui.pop_t, "SONG 01 SAVED"));
     power_cycle();
     {
         int p = pl_at(3, 8);
+        check("power-on: the working song is SONG 01", set.song == 1u);
         check("power-on: tempo and sound back", set.bpm == 133u && snd.syn[2][SP_CUT] == 11u);
         check("power-on: the reverb's send and damp back", set.rsend[2] == 45u && set.rev[1] == 99u);
         check("power-on: the clip and its placement back", p >= 0 && arr.pl[3][p].len == 4u &&
@@ -1342,7 +1346,7 @@ static void persistence(void)
     dirty |= DIRTY_SET;
     press(B_SAVE);
     press(B_SAVE);
-    check("no flash: SAVE fails visibly", str_eq(ui.pop_t, "SAVE FAILED") && dirty);
+    check("no flash: SAVE fails visibly, the loader still up", str_eq(ui.pop_t, "SAVE FAILED") && dirty && ui.songs);
     flash_ok = 1;
 }
 
@@ -1927,8 +1931,8 @@ static void songs_test(void)
     ui.ssel = (uint8_t)(srow_n() - 1u);          /* NEW */
     host_frame();
     press(B_SAVE);
-    check("songs: with SONG 01 there (16 free): NOT ENOUGH SPACE, nothing written",
-          str_eq(ui.pop_t, "NOT ENOUGH SPACE") && lib_free() == 16u && lib[1].parts == 1u && !lib[2].parts);
+    check("songs: with SONG 01 there (16 free): no space for the copy, nothing written in the library",
+          str_eq(ui.pop_t, "SAVED. NO SPACE FOR A SONG COPY") && lib_free() == 16u && lib[1].parts == 1u && !lib[2].parts);
     ui.ssel = (uint8_t)srow_of(1);
     host_frame();
     press(B_REC);
@@ -2090,6 +2094,98 @@ static void songs_test(void)
     render(FS / 2u);
     render(FS);
     check("the opening's sounds ring out to silence", peak(buf, FS) == 0);
+}
+
+/* SAVE opens the song loader on the song's own slot (else NEW SONG); SAVE there saves it into the library and as the
+ * working song, and closes the loader. HOME+ARP opens the same loader to load (a save there keeps it up). */
+static void save_test(void)
+{
+    uint32_t h, e, k;
+    int c;
+    fresh();
+    load_demo();
+    press(B_SAVE);
+    check("SAVE: the song loader, on NEW SONG (the demo has no slot), nothing stored yet",
+          ui.songs && ui.s_save && str_eq(head_title(), "SONGS") && srow_song(ui.ssel) == 0 && lib_free() == 17u);
+    host_png("build/shots/save_loader.png");
+    press(B_SAVE);
+    check("SAVE again: into a free slot, SONG 01, and as the working song; back to the Arrangement",
+          lib[1].parts == 1u && set.song == 1u && !dirty && !ui.songs && ui.view == V_ARR &&
+              str_eq(ui.pop_t, "SONG 01 SAVED"));
+    frames(120);                                 /* (the stamp gone) */
+    host_press(B_HOME, 1);
+    frames(40);
+    check("HOME held in the Arrangement: its help", ui.help && ui.view == V_ARR);
+    lint("the Arrangement's help (SAVE / HOME+ARP)", "build/shots/arr_help.png");
+    host_press(B_HOME, 0);
+    host_frame();
+
+    /* its own slot: no question, stored over in place */
+    set.bpm = 97;
+    dirty |= DIRTY_SET;
+    press(B_SAVE);
+    check("SAVE on a library song: the loader on its own row", ui.songs && ui.ssel == srow_of(1) && srow_of(1) != 0u);
+    press(B_SAVE);
+    check("SAVE again: over its own slot at once (no question), the same one block, the loader closed",
+          lib[1].bpm == 97u && lib_free() == 16u && !ui.songs && !dirty && str_eq(ui.pop_t, "SONG 01 SAVED"));
+
+    /* a new song with another in the library: the next free number */
+    song_clear();
+    c = clip_new(2, 1);
+    clip_add((uint32_t)c, 0, 60, 100, 48);
+    pl_new(2, (uint32_t)c, 0, 1);
+    press(B_SAVE);
+    check("SAVE on a new song: the loader on NEW SONG", ui.songs && srow_song(ui.ssel) == 0);
+    press(B_SAVE);
+    check("SAVE again: SONG 02, SONG 01 untouched", lib[2].parts && set.song == 2u && lib[1].bpm == 97u && !ui.songs);
+
+    /* over another song: asked first */
+    press(B_SAVE);
+    ui.ssel = (uint8_t)srow_of(1);
+    host_frame();
+    press(B_SAVE);
+    check("SAVE on another song's row asks first, nothing stored", pop_tape() && ui.songs && lib[1].bpm == 97u);
+    set.bpm = 101;                               /* (lib_store reads the settings: this marks SONG 01's new copy) */
+    dirty |= DIRTY_SET;
+    press(B_SAVE);
+    check("SAVE again stores over it: SONG 01 is the song in memory now", lib[1].bpm == 101u && set.song == 1u &&
+                                                                          !ui.songs);
+    h = song_events();
+
+    /* power-on: the working song back */
+    power_cycle();
+    check("power-on after SAVE: the working song (SONG 01, 101 BPM, its clip) back",
+          set.song == 1u && set.bpm == 101u && song_events() == h && pl_at(2, 0) >= 0);
+
+    /* closing it without a save writes nothing */
+    press(B_SAVE);
+    e = host_erases;
+    press(B_ARP);
+    check("SAVE, then ARP: the loader closed, nothing written", !ui.songs && host_erases == e);
+
+    /* HOME+ARP: still the way to load; a save there keeps the loader up */
+    combo_press(B_ARP);
+    check("HOME+ARP: the loader on the song's row (to load)", ui.songs && !ui.s_save && ui.ssel == srow_of(1));
+    ui.ssel = (uint8_t)(srow_n() - 1u);          /* NEW */
+    host_frame();
+    press(B_SAVE);
+    check("HOME+ARP, SAVE on NEW: SONG 03, the loader still up", lib[3].parts && set.song == 3u && ui.songs);
+    ui.ssel = (uint8_t)srow_of(2);
+    host_frame();
+    press(B_EDIT);
+    press(B_EDIT);
+    check("HOME+ARP, EDIT twice: SONG 02 loaded", set.song == 2u && !ui.songs && set.bpm != 101u);
+
+    /* the library full: the loader on the first song, which asks before it is stored over */
+    for (k = 4; k <= NSONG; k++)
+        lib_store(k);
+    song_clear();
+    press(B_SAVE);
+    check("SAVE with all 17 numbers used: no NEW row, the first song picked, a note says so",
+          ui.songs && srow_song(ui.ssel) == 1 && str_eq(ui.pop_t, "NO FREE SLOT: STORE OVER ONE"));
+    press(B_SAVE);
+    check("... and SAVE there asks first", pop_tape() && ui.songs);
+    press(B_ARP);
 }
 
 /* --------------------------------------------------------------- battery --- */
@@ -2353,6 +2449,439 @@ static void demo(void)
     demo_shot("22_saved");
 }
 
+/* ---------------------------------------------------------------- chords --- */
+static int notes_are(const uint8_t *got, uint32_t n, uint32_t want_n, int a, int b, int c, int d)
+{
+    const int w[4] = {a, b, c, d};
+    uint32_t i;
+    if (n != want_n)
+        return 0;
+    for (i = 0; i < n; i++)
+        if (got[i] != w[i])
+            return 0;
+    return 1;
+}
+
+static void chord_test(void)
+{
+    static const int TRI[7][3] = {{60, 64, 67}, {62, 65, 69}, {64, 67, 71}, {65, 69, 72},
+                                  {67, 71, 74}, {69, 72, 76}, {71, 74, 77}};   /* C major's seven triads */
+    static const uint8_t DEG[7] = {60, 62, 64, 65, 67, 69, 71};
+    uint8_t nt[NCHORD], *ch;
+    uint32_t n, i, ok;
+    int c, e;
+    fresh();
+    set.metro = 0;
+    set.loop_a = set.loop_b = 0;
+    host_turn(EN_ALGO, 1);                       /* SYN 1, POLY */
+    host_frame();
+    snd.syn[0][SP_MODE] = 1;
+    press(B_SCL);
+    host_turn(EN_SELECT, 1);
+    host_frame();
+    check("SCL then SELECT: the CHORD page", ui.view == V_SCL && page_now() == 1u && str_eq(head_title(), "CHORD"));
+    host_turn(EN_K1, 1);
+    host_frame();
+    ch = set.chord[1];
+    check("KNOB 1: CHORD SCALE on SYN 1", ch[CH_MODE] == CM_SCALE && chord_on(1));
+    set.scale = SC_MAJOR;
+    set.root = 0;
+    set.smode = SM_SNAP;                         /* (the keys as they are: key 7 is C4, key 9 D4) */
+    for (i = 0, ok = 1; i < 7u; i++) {
+        n = chord_notes(1, DEG[i], nt);
+        ok &= notes_are(nt, n, 3, TRI[i][0], TRI[i][1], TRI[i][2], 0);
+    }
+    check("SCALE in C major: each degree its triad (D minor on D, B diminished on B)", ok);
+    {
+        static const int T[NCT][4] = {{60, 64, 67, 0}, {60, 64, 67, 71}, {60, 62, 67, 0},
+                                      {60, 65, 67, 0}, {60, 64, 67, 69}, {60, 64, 67, 74}};
+        static const uint8_t TN[NCT] = {3, 4, 3, 3, 4, 4};
+        for (i = 0, ok = 1; i < NCT; i++) {
+            ch[CH_TYPE] = (uint8_t)i;
+            n = chord_notes(1, 60, nt);
+            ok &= notes_are(nt, n, TN[i], T[i][0], T[i][1], T[i][2], T[i][3]);
+        }
+        check("TYPE: TRIAD 7TH SUS2 SUS4 6TH ADD9 on C (in C major)", ok);
+        ch[CH_TYPE] = CT_7TH;
+        n = chord_notes(1, 62, nt);
+        check("TYPE 7TH on D in C major: D minor 7 (D F A C)", notes_are(nt, n, 4, 62, 65, 69, 72));
+        ch[CH_TYPE] = CT_TRIAD;
+    }
+    ch[CH_INV] = 1;
+    n = chord_notes(1, 60, nt);
+    check("INVERSION 1ST: E G C", notes_are(nt, n, 3, 64, 67, 72, 0));
+    ch[CH_INV] = 2;
+    n = chord_notes(1, 60, nt);
+    check("INVERSION 2ND: G C E", notes_are(nt, n, 3, 67, 72, 76, 0));
+    ch[CH_INV] = 3;
+    n = chord_notes(1, 60, nt);
+    check("INVERSION 3RD on a triad: as the 2ND", notes_are(nt, n, 3, 67, 72, 76, 0));
+    ch[CH_INV] = 0;
+    ch[CH_VOIC] = CV_DROP2;
+    n = chord_notes(1, 60, nt);
+    check("VOICING DROP 2: the middle note an octave down (E C G)", notes_are(nt, n, 3, 52, 60, 67, 0));
+    ch[CH_VOIC] = CV_WIDE;
+    n = chord_notes(1, 60, nt);
+    check("VOICING WIDE: the root an octave down", notes_are(nt, n, 3, 48, 64, 67, 0));
+    ch[CH_VOIC] = CV_CLOSE;
+    n = chord_notes(1, 126, nt);
+    check("a chord at the top stays inside 0..127", n == 3u && nt[0] <= 127u && nt[1] <= 127u && nt[2] <= 127u);
+    set.scale = SC_CHROM;
+    n = chord_notes(1, 62, nt);
+    check("SCALE with no scale: major (D F# A)", notes_are(nt, n, 3, 62, 66, 69, 0));
+
+    /* MEMORY: hold C Eb G (keys 7, 10, 14) and PRESETS */
+    host_turn(EN_K1, 1);
+    host_frame();
+    n = chord_notes(1, 62, nt);
+    check("MEMORY before a shape is learned: a major triad", ch[CH_MODE] == CM_MEM && notes_are(nt, n, 3, 62, 66, 69, 0));
+    fm1_in.notes = 1u << 7 | 1u << 10 | 1u << 14;
+    render(2048);
+    host_turn(EN_PRESET, 1);
+    host_frame();
+    fm1_in.notes = 0;
+    render(4096);
+    check("PRESETS with C Eb G held: the shape learned (3, 7)", ch[CH_N] == 3u && ch[CH_I1] == 3u && ch[CH_I2] == 7u);
+    n = chord_notes(1, 62, nt);
+    check("MEMORY: every key plays the shape on its note (D minor on D)", notes_are(nt, n, 3, 62, 65, 69, 0));
+    ui.pop_until = 0;                            /* (the stamp gone: the page itself) */
+    lint("Scale view, CHORD page (MEMORY, C minor learned)", "build/shots/chord.png");
+    host_press(B_HOME, 1);                       /* its help card: ten rows */
+    frames(40);
+    check("HOME held in the Scale view: its help", ui.help && ui.view == V_SCL);
+    lint("the Scale view's help (with the chord's rows)", "build/shots/chord_help.png");
+    host_press(B_HOME, 0);
+    host_frame();
+    fm1_in.notes = 1u << 7;
+    host_frame();
+    fm1_in.notes = 0;
+    host_frame();
+    fm1_in.notes = 0;
+    host_turn(EN_PRESET, 1);                     /* one key: not a chord */
+    host_frame();
+    check("PRESETS with one key: not learned (the shape kept)", ch[CH_N] == 3u && ch[CH_I2] == 7u);
+
+    /* the keys: a chord on the voices */
+    ch[CH_MODE] = CM_SCALE;
+    set.scale = SC_MAJOR;
+    fm1_in.notes = 1u << 7;                      /* C4 */
+    render(4096);
+    {
+        uint32_t s, got = 0;
+        for (s = 0; s < NVOICE; s++)
+            if (sv[s].lane == 0u && (sv[s].ast == 1u || sv[s].ast == 2u))
+                got |= sv[s].note == 60u ? 1u : sv[s].note == 64u ? 2u : sv[s].note == 67u ? 4u : 8u;
+        check("one key with CHORD SCALE: C E G on three voices", got == 7u && voices_on(0) == 3u);
+    }
+    fm1_in.notes = 0;
+    render(FS / 2u);
+    check("the key let go: every note of its chord released", voices_on(0) == 0u);
+    snd.syn[0][SP_MODE] = 0;                     /* MONO */
+    n = chord_notes(1, 60, nt);
+    check("a MONO lane: one note (the page says so)", n == 1u && nt[0] == 60u && !chord_on(1));
+    app_redraw = 1;
+    host_frame();
+    check("CHORD page on MONO: MONO: CHORDS NEED POLY", str_eq(page_note(), "MONO: CHORDS NEED POLY"));
+    snd.syn[0][SP_MODE] = 1;
+
+    /* a take: the chord's notes are written */
+    press(B_SCL);
+    press(B_REC);
+    press(B_PLAY);
+    play_to(TPQ);
+    fm1_in.notes = 1u << 9;                      /* D4: D F A in C major */
+    play_to(2u * TPQ);
+    fm1_in.notes = 0;
+    play_to(TPB + TPQ / 2u);
+    press(B_PLAY);
+    press(B_REC);
+    render(2048);
+    c = cur_clip();
+    {
+        uint32_t k, got = 0, ticks = 1;
+        uint16_t t0 = 0xFFFF;
+        c = pl_at(1, 0) >= 0 ? (int)arr.pl[1][pl_at(1, 0)].clip - 1 : -1;
+        for (k = 0; c >= 0 && k < clips[c].n; k++)
+            if (clips[c].ev[k].vel) {
+                got |= clips[c].ev[k].key == 62u ? 1u : clips[c].ev[k].key == 65u ? 2u : clips[c].ev[k].key == 69u ? 4u : 8u;
+                if (t0 == 0xFFFF)
+                    t0 = clips[c].ev[k].tick;
+                ticks &= clips[c].ev[k].tick == t0 && clips[c].ev[k].len >= TPQ - T16;
+            }
+        check("a take with a chord key: D F A written, together, held as long", c >= 0 && got == 7u && ticks);
+    }
+
+    /* step input: the whole chord on the cursor's card, the same key again takes it out */
+    set.cursor = 3;
+    press(B_SEQ);
+    ui.ccur = 0;
+    tap_key(7);                                  /* C4 on bar 4 (empty): C E G */
+    c = cur_clip();
+    check("step input with CHORD: C E G at the cursor", c >= 0 && clip_find((uint32_t)c, 0, T16, 60) >= 0 &&
+                                                         clip_find((uint32_t)c, 0, T16, 64) >= 0 &&
+                                                         clip_find((uint32_t)c, 0, T16, 67) >= 0);
+    ui.ccur = 0;
+    tap_key(7);
+    check("the same key again: its chord taken out", c >= 0 && clip_find((uint32_t)c, 0, T16, 60) < 0 &&
+                                                         clip_find((uint32_t)c, 0, T16, 64) < 0 &&
+                                                         clip_find((uint32_t)c, 0, T16, 67) < 0);
+    press(B_SEQ);
+
+    /* the arp over a chord: one key fills its held set */
+    set.arp[1][ARP_ON] = 1;
+    render(1024);
+    fm1_in.notes = 1u << 7;
+    render(2048);
+    check("ARP on: one chord key holds C E G in the arp", arp[0].n == 3u);
+    fm1_in.notes = 0;
+    render(4096);
+    set.arp[1][ARP_ON] = 0;
+    render(FS);
+    (void)e;
+
+    /* stored: across a power cycle; an older record: CHORD OFF */
+    ch[CH_MODE] = CM_MEM;
+    dirty |= DIRTY_SET;
+    model_save();
+    power_cycle();
+    check("chord settings across a power cycle (MEMORY, C minor)", set.chord[1][CH_MODE] == CM_MEM &&
+                                                                     set.chord[1][CH_N] == 3u &&
+                                                                     set.chord[1][CH_I2] == 7u);
+    {
+        set_t s = set;
+        host_nor_erase();
+        s.bpm = 101;
+        store_save(SLOT_SET, APP_ID, &s, (uint32_t)offsetof(set_t, chord));
+        power_cycle();
+        check("settings from before chords and THE TABLE: CHORD OFF, the table empty, 1 BAR",
+              set.bpm == 101u && set.chord[1][CH_MODE] == CM_OFF && set.chord[1][CH_N] == 0u &&
+              set.tbl[0][0] == 0u && set.tq == TQ_BAR);
+    }
+    {
+        set_t s = set;                           /* a damaged shape: dropped */
+        host_nor_erase();
+        s.chord[2][CH_MODE] = 9;
+        s.chord[2][CH_N] = 3;
+        s.chord[2][CH_I1] = 7;
+        s.chord[2][CH_I2] = 4;                   /* (not rising) */
+        s.tq = 40;
+        store_save(SLOT_SET, APP_ID, &s, sizeof s);
+        power_cycle();
+        check("chord values out of range: OFF, the shape dropped; the quantize 1 BAR",
+              set.chord[2][CH_MODE] == CM_OFF && set.chord[2][CH_N] == 0u && set.tq == TQ_BAR);
+    }
+}
+
+/* ------------------------------------------------------------ THE TABLE --- */
+static void table_test(void)
+{
+    uint32_t l, ok, c0;
+    int p;
+    fresh();
+    load_demo();
+    render(2048);                                /* (the demo loads stopped; make sure) */
+    if (sq.playing)
+        press(B_PLAY);
+    render(2048);
+    set.metro = 0;
+    combo_press(B_FX);
+    check("HOME+FX: THE TABLE, the FX LED lit", ui.view == V_TBL && host_led[panel.btn[B_FX]] &&
+                                                     str_eq(head_title(), "THE TABLE"));
+    check("the demo deals THE TABLE: row 1 drums and bass, the lead not",
+          set.tbl[0][0] && set.tbl[1][0] && !set.tbl[2][0] && set.tbl[2][2] && set.tbl[3][3] && set.tbl[4][3]);
+    lint("THE TABLE (the demo's hands)", "build/shots/table.png");
+    host_press(B_HOME, 1);
+    frames(40);
+    check("HOME held in THE TABLE: its help", ui.help && ui.view == V_TBL);
+    lint("THE TABLE's help", "build/shots/table_help.png");
+    host_press(B_HOME, 0);
+    host_frame();
+    check("HOME let go after the help: still THE TABLE", !ui.help && ui.view == V_TBL);
+    host_press(B_HOME, 1);                       /* HOME + the first white key: row 1, the song starts */
+    host_frame();
+    tap_key(0);
+    host_press(B_HOME, 0);
+    host_frame();
+    render(4096);
+    check("HOME + a white key: the row launched, the song playing, THE TABLE still up",
+          sq.playing && ui.view == V_TBL && sq.tb_mode[0] == TBM_CLIP && sq.tb_slot[0] == 1u &&
+              sq.tb_mode[1] == TBM_CLIP && sq.tb_mode[2] == TBM_STOP && sq.tb_mode[3] == TBM_STOP);
+    lint("THE TABLE playing row 1", "build/shots/table_play.png");
+    c0 = sq.clock_out;
+    set.loop_a = set.loop_b = 0;                 /* no loop: the song runs on */
+    play_to(TPB + TPQ);
+    set.lane = 3;                                /* the pad: slot 3 at the next bar */
+    host_frame();
+    tap_key(4);
+    check("a white key: its slot queued, not yet playing (1 BAR)", sq.tb_q[3] == 3u && sq.tb_mode[3] == TBM_STOP);
+    lint("THE TABLE with a slot queued", "build/shots/table_queued.png");
+    play_to(2u * TPB - 8u);
+    ok = sq.tb_mode[3] == TBM_STOP;
+    play_to(2u * TPB + 4u);
+    check("1 BAR: it fires on the bar line (bar 3)", ok && sq.tb_mode[3] == TBM_CLIP && sq.tb_slot[3] == 3u &&
+                                                         sq.tb_lt[3] == sq.pos - 2u * TPB);
+    set.tq = TQ_BEAT;
+    host_turn(EN_ALGO, 1);                       /* the piano */
+    host_frame();
+    tap_key(6);                                  /* its slot 4 */
+    play_to(sq.pos + 2u);
+    ok = sq.tb_q[4] == 4u;
+    play_to((sq.pos / TPBEAT + 1u) * TPBEAT + 2u);
+    check("1 BEAT: it fires on the next beat", ok && sq.tb_mode[4] == TBM_CLIP && sq.tb_lt[4] == sq.pos % TPBEAT);
+    set.tq = TQ_NOW;
+    press(B_OCTDN);                              /* stop the piano now */
+    render(CTL * 8u);
+    check("OCT- with NOW: the lane stops at once", sq.tb_mode[4] == TBM_STOP);
+    set.tq = TQ_BAR;
+    press(B_OCTUP);
+    render(CTL * 8u);
+    ok = sq.tb_mode[0] == TBM_CLIP;
+    play_to((sq.pos / TPB + 1u) * TPB + 2u);
+    for (l = 0; l < NLANES; l++)
+        ok &= sq.tb_mode[l] == TBM_ARR;
+    check("OCT+: every lane back to the arrangement at the next bar", ok);
+    check("the MIDI clock unbroken across the launches", sq.clock_out - c0 >= (sq.pos - TPB - TPQ) / 4u - 2u);
+    {                                            /* an odd meter: 7/8 bars of 336 ticks */
+        set.meter = MT_78;
+        render(CTL * 8u);
+        set.lane = 0;
+        host_frame();
+        tap_key(0);
+        play_to(sq.pos + 2u);
+        p = (int)(sq.pos / 336u);
+        play_to(((uint32_t)p + 1u) * 336u - 4u);
+        ok = sq.tb_mode[0] == TBM_ARR;
+        play_to(((uint32_t)p + 1u) * 336u + 2u);
+        check("in 7/8: 1 BAR is 336 ticks, the launch on its line", ok && sq.tb_mode[0] == TBM_CLIP &&
+                                                                       sq.pos % 336u == sq.tb_lt[0]);
+        set.meter = MT_44;
+        render(CTL * 8u);
+    }
+    press(B_PLAY);                               /* STOP: every lane the arrangement's */
+    render(2048);
+    for (l = 0, ok = 1; l < NLANES; l++)
+        ok &= sq.tb_mode[l] == TBM_ARR && !sq.tb_q[l];
+    check("STOP: every lane the arrangement's, nothing queued", ok && !sq.playing);
+
+    /* filling slots */
+    set.cursor = 4;                              /* bar 5: all five play there in the demo */
+    ui.tsel = 5;
+    combo_press(B_REC);
+    for (l = 0, ok = 1; l < NLANES; l++)
+        ok &= set.tbl[l][5] == arr.pl[l][pl_at(l, 4)].clip;
+    check("HOME+REC: the cursor's bar captured into the row (each lane's clip there)", ok);
+    set.lane = 0;
+    host_frame();
+    combo_press(B_SAVE);
+    ok = set.tbl[0][5] != 0u;
+    combo_press(B_SAVE);
+    check("HOME+SAVE twice: the slot empty, its clip kept (the song shows it)", ok && !set.tbl[0][5] &&
+                                                                                 clips[set.tbl[0][0] - 1u].used);
+    ui.tsel = 6;
+    set.lane = 1;
+    host_frame();
+    host_turn(EN_K1, 1);
+    host_frame();
+    check("KNOB 1: an empty slot takes the lane's first clip", set.tbl[1][6] == arr.pl[1][pl_at(1, 0)].clip);
+    host_turn(EN_K1, -1);
+    host_frame();
+    check("KNOB 1 back: EMPTY", set.tbl[1][6] == 0u);
+    host_turn(EN_K2, -1);
+    host_frame();
+    check("KNOB 2: the launch quantize (1 BEAT)", set.tq == TQ_BEAT);
+    host_turn(EN_K2, 1);
+    host_frame();
+
+    /* a performance into the arrangement: row 1 from bar 1, row 3 from bar 4, STOP in bar 6 */
+    set.cursor = 0;
+    set.countin = 0;
+    press(B_REC);
+    host_press(B_HOME, 1);
+    host_frame();
+    tap_key(0);
+    host_press(B_HOME, 0);
+    host_frame();
+    play_to(2u * TPB + TPQ);
+    host_press(B_HOME, 1);
+    host_frame();
+    tap_key(4);                                  /* row 3: everything, from bar 4 */
+    host_press(B_HOME, 0);
+    host_frame();
+    play_to(5u * TPB + 2u * TPQ);
+    press(B_PLAY);
+    render(2048);
+    {
+        int d0 = pl_at(0, 0), d3 = pl_at(0, 3), l0 = pl_at(2, 0), l3 = pl_at(2, 3), pd = pl_at(3, 1);
+        check("the performance: drums row 1 at bars 1..3, then row 3 from bar 4",
+              d0 >= 0 && arr.pl[0][d0].start == 0u && arr.pl[0][d0].len == 3u &&
+                  arr.pl[0][d0].clip == set.tbl[0][0] && d3 >= 0 && arr.pl[0][d3].start == 3u &&
+                  arr.pl[0][d3].len == 3u && arr.pl[0][d3].clip == set.tbl[0][2]);
+        check("the performance: the lead silent (a rest) then its slot from bar 4",
+              l0 < 0 && l3 >= 0 && arr.pl[2][l3].start == 3u && arr.pl[2][l3].clip == set.tbl[2][2]);
+        check("the performance: the pad's old placement gone under its rest", pd < 0);
+        check("the performance: placements only, no new clips", song_clips() == 5u);
+    }
+    press(B_FX);                                 /* (FX: out of THE TABLE, to the Arrangement) */
+    set.zoom = 12;                               /* 8 bars across */
+    lint("Arrangement after a performance", "build/shots/table_recorded.png");
+    combo_press(B_FX);
+    press(B_REC);                                /* REC twice: the performance undone */
+    press(B_REC);
+    p = pl_at(3, 0);
+    check("REC tapped twice: the performance undone (the pad's placement back, 8 bars)",
+          p >= 0 && arr.pl[3][p].start == 0u && arr.pl[3][p].len == 8u && pl_at(2, 0) < 0 && pl_at(2, 4) >= 0);
+    if (sq.rec)
+        press(B_REC);
+
+    /* a slot's take: REC, a key on an empty slot, play an eighth, REC after a bar and a half */
+    set.lane = 1;
+    ui.tsel = 7;
+    host_frame();
+    press(B_REC);
+    tap_key(WHITE[7]);
+    check("REC + an empty slot: it records (the song starts)", ui.sr_on == 1u && set.tbl[1][7]);
+    play_to(TPQ / 2u);
+    fm1_in.notes = 1u << 7;                      /* C4, an eighth */
+    play_to(TPQ);
+    fm1_in.notes = 0;
+    play_to(TPB + 2u * TPQ);
+    lint("THE TABLE recording a slot", "build/shots/table_slotrec.png");
+    press(B_REC);
+    render(4096);
+    {
+        uint32_t c = set.tbl[1][7] - 1u, k, found = 0;
+        for (k = 0; k < clips[c].n; k++)
+            found |= clips[c].ev[k].vel && clips[c].ev[k].key == 60u && clips[c].ev[k].tick == TPQ / 2u &&
+                     clips[c].ev[k].len >= TPQ / 2u - T16;
+        check("the slot's take: 2 bars (a bar and a half, rounded up), C4 on its 1.1.3",
+              clips[c].bars == 2u && found && !sq.rec && ui.sr_on != 1u);
+        check("the slot's take: the arrangement untouched (bar 8 of the bass as it was)", pl_at(1, 7) >= 0 &&
+                                                                                            arr.pl[1][pl_at(1, 7)].clip != c + 1u);
+        play_to(sq.pos + 3u * TPB);
+        check("the slot's take loops in its 2 bars", sq.tb_mode[1] == TBM_CLIP && sq.tb_lt[1] < 2u * TPB);
+    }
+    press(B_PLAY);
+    render(2048);
+
+    /* stored with the song: across a power cycle */
+    dirty |= DIRTY_SET;
+    model_save();
+    {
+        uint8_t keep[NLANES][NSLOT];
+        memcpy(keep, set.tbl, sizeof keep);
+        power_cycle();
+        check("THE TABLE across a power cycle (and the clip only a slot holds)",
+              !memcmp(keep, set.tbl, sizeof keep) && clips[set.tbl[1][7] - 1u].used);
+    }
+    combo_press(B_FX);
+    ok = ui.view == V_TBL;
+    combo_press(B_FX);
+    check("HOME+FX twice: THE TABLE, then back to the Arrangement", ok && ui.view == V_ARR);
+    press(B_FX);
+    check("FX: the FX view (not THE TABLE)", ui.view == V_FX);
+    press(B_FX);
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);            /* (a crash keeps the lines before it) */
@@ -2373,8 +2902,11 @@ int main(void)
     presets();
     persistence();
     songs_test();
+    save_test();
     demo();
     battery();
+    chord_test();
+    table_test();
     puts(failed ? "APP TEST FAILED" : "app test passed");
     return failed ? 1 : 0;
 }

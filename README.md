@@ -8,7 +8,7 @@
 </p>
 
 <p align="center">
-  <img alt="version 0.3" src="https://img.shields.io/badge/version-0.3-e2262e?style=flat-square">
+  <img alt="version 0.4" src="https://img.shields.io/badge/version-0.4-e2262e?style=flat-square">
   <img alt="status: early beta" src="https://img.shields.io/badge/status-early%20beta-e8ba4a?style=flat-square">
   <img alt="licence GPL-3.0" src="https://img.shields.io/badge/licence-GPL--3.0-125c3e?style=flat-square">
   <img alt="for the M-VAVE FM-1" src="https://img.shields.io/badge/for-M--VAVE%20FM--1-e8ba4a?style=flat-square">
@@ -16,13 +16,13 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/alex32125/cardbox/releases/download/v0.3/cardbox_v0.3.fwsc"><img alt="Download the firmware, v0.3 beta" src="https://img.shields.io/badge/download%20firmware-v0.3%20beta-e2262e?style=for-the-badge"></a>
-  <a href="https://github.com/alex32125/cardbox/releases/tag/v0.3"><img alt="Release notes for v0.3" src="https://img.shields.io/badge/release%20notes-v0.3-125c3e?style=for-the-badge"></a><br>
-  <sub>⬇️ <a href="https://github.com/alex32125/cardbox/releases/download/v0.3/cardbox_v0.3.fwsc"><code>cardbox_v0.3.fwsc</code></a> · 596 KB · early beta</sub>
+  <a href="https://github.com/alex32125/cardbox/releases/download/v0.4/cardbox_v0.4.fwsc"><img alt="Download the firmware, v0.4 beta" src="https://img.shields.io/badge/download%20firmware-v0.4%20beta-e2262e?style=for-the-badge"></a>
+  <a href="https://github.com/alex32125/cardbox/releases/tag/v0.4"><img alt="Release notes for v0.4" src="https://img.shields.io/badge/release%20notes-v0.4-125c3e?style=for-the-badge"></a><br>
+  <sub>⬇️ <a href="https://github.com/alex32125/cardbox/releases/download/v0.4/cardbox_v0.4.fwsc"><code>cardbox_v0.4.fwsc</code></a> · 596 KB · early beta</sub>
 </p>
 
 > [!WARNING]
-> **Version 0.3: early beta.** Cardbox is young. Expect rough edges and changes between versions, and back up
+> **Version 0.4: early beta.** Cardbox is young. Expect rough edges and changes between versions, and back up
 > anything you care about. Read [Safety](#%EF%B8%8F-safety) before you install it on your FM-1: the unit has one
 > firmware bank and no recovery button. Found a bug? [Open an issue](https://github.com/alex32125/cardbox/issues). 🙏
 
@@ -66,6 +66,28 @@ when you get home you rebuild the whole thing in your DAW. Cardbox skips all tha
 
 So you can **sketch a whole song on the couch**, plug in, press play, and it's in your DAW as five clean MIDI
 tracks, in time. 🎉
+
+## 🆕 New in 0.4
+
+<p align="center">
+  <img src="docs/screenshots/24_the_table.png" alt="THE TABLE: five lanes of clip slots" width="32%">
+  <img src="docs/screenshots/25_chords.png" alt="The CHORD page: one key plays a chord" width="32%">
+  <img src="docs/screenshots/26_performance_fx.png" alt="Performance FX: GLITCH, FILTER, STOP, THROW" width="32%">
+</p>
+
+- **THE TABLE (HOME+FX): play live like a DAW's session view.** Five lanes by eight slots, each slot a clip. The
+  eight lowest white keys launch the lane's slots and HOME + a white key launches a whole row, now or on the next
+  beat, bar, 2 or 4 bars. Capture a row from the arrangement (HOME+REC), record a new clip straight into a slot,
+  and press REC before you play to write the whole performance back into the arrangement as linked clips.
+- **Chords from one key (SCL, then SELECT):** on a POLY lane each key plays a chord. **SCALE** builds it from the
+  song's scale (triad, 7th, sus2, sus4, 6th, add9), **MEMORY** learns any shape you hold, with inversions and
+  voicings. Takes record the chord's notes, and the arp plays them.
+- **Performance FX: hold HOME, turn a knob.** Four FX on the whole mix, in any view: **GLITCH** (a beat repeat from
+  1/8 to 1/64, locked to the beat), **FILTER** (low-pass to the left, high-pass to the right), **STOP** (a tape stop,
+  1.5 s to 0.1 s) and **THROW** (everything into the delay for a wash). They stay on when you let go of HOME, and
+  HOME+ENV turns them all off.
+- **SAVE picks the slot:** SAVE opens SONGS on your song's own slot (NEW SONG for a new one), and a second SAVE
+  stores it there, so a new song or the demo lands in the library instead of only in memory.
 
 ## 🆕 New in 0.3
 
@@ -121,6 +143,9 @@ keys); a piano roll; a drum grid; quantize, swing (50–75 %), count-in and a me
 - **Per-lane effects:** drive, crush and lo-fi.
 - **Arpeggiator:** 5 modes, rates from 1/4 to 1/32 with triplets, latch.
 - **Scale lock:** SNAP or FOLD, so every key plays in key.
+- **Chords:** one key plays a chord from the scale or a learned shape.
+- **Performance FX:** GLITCH, FILTER, STOP and THROW on the whole mix, from HOME + the four knobs.
+- **THE TABLE:** a launch view for playing clips live and recording the performance into the arrangement.
 - **The MASTER pot:** an output level that never clicks.
 
 Want the full tour? There's a **[player's guide](docs/GUIDE.md)** (your first loop in two minutes, plus reverb
@@ -146,24 +171,24 @@ sh web/emu/build.sh && python3 -m http.server -d build/emu 8000   # then open ht
 
 **2. On your FM-1 (early beta):** read [Safety](#%EF%B8%8F-safety) first, then:
 
-1. **Download** [`cardbox_v0.3.fwsc`](https://github.com/alex32125/cardbox/releases/download/v0.3/cardbox_v0.3.fwsc)
-   from the [v0.3 release](https://github.com/alex32125/cardbox/releases/tag/v0.3). Its SHA-256 is in
+1. **Download** [`cardbox_v0.4.fwsc`](https://github.com/alex32125/cardbox/releases/download/v0.4/cardbox_v0.4.fwsc)
+   from the [v0.4 release](https://github.com/alex32125/cardbox/releases/tag/v0.4). Its SHA-256 is in
    `SHA256SUMS.txt` next to it.
 2. **Install** it over USB (needs `pip3 install mido python-rtmidi`):
 
    ```sh
-   python3 tools/fm1_install.py cardbox_v0.3.fwsc
+   python3 tools/fm1_install.py cardbox_v0.4.fwsc
    ```
 
-3. The opening shows **v0.3** when it starts. That's Cardbox! 🃏
+3. The opening shows **v0.4** when it starts. That's Cardbox! 🃏
 
-Prefer to build it yourself? `./build.sh --release 0.3` makes the same package (see [Build from source](#%EF%B8%8F-build-from-source)).
+Prefer to build it yourself? `./build.sh --release 0.4` makes the same package (see [Build from source](#%EF%B8%8F-build-from-source)).
 
 Changed your mind? `python3 tools/fm1_install.py --stock` puts M-VAVE's official firmware back.
 
 **First steps on the unit:** hold **HOME** in any view for its help card. Press **HOME+ARP** for the **SONGS** view,
-then **EDIT** twice on DEMO SONG to load it, then **PLAY**. 🎶 The SONGS view keeps up to 17 songs in the unit's
-flash (a meter shows the space left), and **SEQ** there sends the song to
+then **EDIT** twice on DEMO SONG to load it, then **PLAY**. 🎶 **SAVE** opens the same view on your song's slot;
+SAVE again stores it there. The SONGS view keeps up to 17 songs in the unit's flash (a meter shows the space left), and **SEQ** there sends the song to
 [OpenMelodies SongMaker](https://openmelodies.ca/songmaker) over USB (File > Import from Cardbox).
 
 ## 🛠️ Build from source

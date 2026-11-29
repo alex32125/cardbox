@@ -781,6 +781,32 @@ static FM1_FPU inline int rv_send(uint32_t l, const float *xl, const float *xr, 
     return 1;
 }
 
+static float pfx_thr;            /* THROW's amount as heard, 0..1 (ISR only; the performance FX, below) */
+
+/* the delay while THROW is up (dly_run hands over): the feedback raised towards 0.97 by THROW's amount and a soft
+ * clip in the loop (its output is at most 1), so a full mix thrown in at 0.97 rings on but cannot run away. A block
+ * of its own (and its own line in tests/target_budget.txt), so the delay's usual loop stays as it was. */
+static FM1_FPU __attribute__((noinline)) void dly_throw(const float *sl, const float *sr, float *ml, float *mr,
+                                                        uint32_t n, float fb, float tone, float w)
+{
+    uint32_t i;
+    fb += (0.97f - fb) * pfx_thr;
+    for (i = 0; i < n; i++) {
+        uint32_t r = (dly.w + DLY_N - dly.len) & (DLY_N - 1u);
+        float dl = (float)dly_buf[0][r] * (1.0f / 32768.0f), dr = (float)dly_buf[1][r] * (1.0f / 32768.0f), nl, nr;
+        dly.lp_l += (dl - dly.lp_l) * tone;
+        dly.lp_r += (dr - dly.lp_r) * tone;
+        nl = softclip(sl[i] + fb * (dly.lp_r * w + dly.lp_l * (1.0f - w)));
+        nr = softclip(sr[i] + fb * (dly.lp_l * w + dly.lp_r * (1.0f - w)));
+        dly_buf[0][dly.w] = (int16_t)clampf(nl * 32768.0f, -32767.0f, 32767.0f);
+        dly_buf[1][dly.w] = (int16_t)clampf(nr * 32768.0f, -32767.0f, 32767.0f);
+        dly.w = (dly.w + 1u) & (DLY_N - 1u);
+        ml[i] += dl * 0.8f;
+        mr[i] += dr * 0.8f;
+    }
+    dly.zero_run = 0;                            /* (busy: the idle count starts again once THROW is down) */
+}
+
 static FM1_FPU __attribute__((noinline)) void dly_run(const float *sl, const float *sr, float *ml, float *mr,
                                                       uint32_t n, int fed)
 {
@@ -789,6 +815,10 @@ static FM1_FPU __attribute__((noinline)) void dly_run(const float *sl, const flo
     uint32_t i, quiet = 1;
     if (dly.bpm != set.bpm || dly.time != set.dly[0])
         dly_set_len();
+    if (pfx_thr > 0.0f) {
+        dly_throw(sl, sr, ml, mr, n, fb, tone, w);
+        return;
+    }
     for (i = 0; i < n; i++) {
         uint32_t r = (dly.w + DLY_N - dly.len) & (DLY_N - 1u);
         float dl = (float)dly_buf[0][r] * (1.0f / 32768.0f), dr = (float)dly_buf[1][r] * (1.0f / 32768.0f), nl, nr;
@@ -905,6 +935,234 @@ static FM1_FPU __attribute__((noinline)) void rv_run(const float *rl, const floa
         rv.lp0 = rv.lp1 = rv.lp2 = rv.lp3 = 0.0f;
 }
 
+/* ------------------------------------------------------ performance FX --- */
+/* HOME + KNOB 1..4 (dbx_pfx.c), on the whole mix after the delay and the reverb, before MASTER: GLITCH (a beat repeat
+ * on the song's grid), STOP (a tape stop), FILTER (a DJ filter: low-pass below the middle, high-pass above), and
+ * THROW (every lane into the delay, its feedback up: in dsp_render and dly_throw). The main loop writes pfx_req; the
+ * ISR takes it once a block and moves its own state, so nothing is edited mid-block. All four off (and their ramps
+ * run out) cost one test a block and leave the mix bit-exact.
+ *
+ * GLITCH and STOP share one buffer of the mix at half rate (two frames averaged into one, read back with linear
+ * interpolation: a little darker, as such a stutter often is): 2 x 4800 16-bit frames, 19 KB (what the pool can give
+ * and keep build.py's 8 KB of headroom), 0.22 s. It fills while pfx_arm says so (HOME held, or an FX up), so a slice caught the moment a knob
+ * turns is already there. Ring indices move by one and wrap by a compare: no divide in the sample loop.
+ *   GLITCH plays the slice just before a line of its grid (1/8 .. 1/64: 48 .. 6 ticks) over and over, a 5 ms fade
+ *   at both ends of every pass (shorter for a short slice) and a 5 ms crossfade in and out; a new length is caught
+ *   at its next line (at once while the transport is stopped). A slice is at most 0.21 s (1/8 fits from 142 BPM,
+ *   1/16 from 71; longer ones are held at that). The buffer stops filling before it would write over the slice playing.
+ *   STOP reads the mix as it arrives at a falling rate (1 .. 0 over 1.5 .. 0.1 s); its lag grows to half the stop
+ *   time, and once the buffer is about to write over what it reads the buffer holds (the sound is nearly stopped
+ *   by then). Back at 0 the rate climbs to 1 in 100 ms while the live sound crossfades in over the same 100 ms.
+ *   With both up, STOP is heard over GLITCH. */
+#define PFX_N 4800u
+#define PFX_FADE 110u                /* 5 ms at half rate */
+#define PFX_SC 8192.0f               /* the mix's scale in the buffer (it can reach ~3: up to 4 kept) */
+static int16_t pfx_buf[2][PFX_N] __attribute__((section(".pool")));
+static volatile uint8_t pfx_req[4] = {0, 64, 0, 0};   /* main loop -> ISR: GLITCH 0..4, FILTER 0..127 (64: off),
+                                                       * STOP 0..127, THROW 0..127 */
+static volatile uint8_t pfx_arm;     /* main loop -> ISR: keep the buffer filling */
+static const uint8_t PFX_TICKS[5] = {0, 48, 24, 12, 6};   /* GLITCH's slice in ticks (TPQ 96): 1/8 .. 1/64 */
+static struct {
+    uint32_t w, wr;              /* half-rate frames written (a count that wraps), and the ring index they go to */
+    float acc_l, acc_r;          /* the decimator: the first frame of a pair */
+    uint8_t odd;
+    uint8_t g_len, g_want;       /* GLITCH: the slice playing (a PFX_TICKS index, 0 none), the one waiting for a line */
+    uint32_t g_s0, g_r0, g_n;    /* the slice: its first frame (count), its ring index, its length in frames */
+    uint32_t g_k, g_ri;          /* the pass: output samples into it (two a frame), the ring index being read */
+    float g_ifade, g_mix;
+    uint8_t s_on;                /* STOP: 0 off, 1 slowing (or stopped), 2 spinning up */
+    uint32_t s_abs, s_ri;        /* the frame it reads (count, ring index) */
+    float s_frac, s_rate, s_dr, s_mix;
+    float f_u, f_l1, f_l2, f_r1, f_r2;   /* FILTER: where it is (-1 low-pass .. 0 off .. +1 high-pass), its state */
+    uint32_t last_pos, tick;     /* the grid: the song's next tick at the last block, the tick that just played */
+    uint8_t ticked, playing;
+} pfx;
+
+static void pfx_clock(uint32_t pos, int playing)  /* app_audio, each block before dsp_render: where the song is */
+{
+    pfx.ticked = (uint8_t)(playing && pos != pfx.last_pos);
+    pfx.tick = pos - 1u;
+    pfx.last_pos = pos;
+    pfx.playing = (uint8_t)playing;
+}
+
+static FM1_FPU inline uint32_t pfx_next(uint32_t ri) { return ri + 1u < PFX_N ? ri + 1u : 0u; }
+
+static FM1_FPU __attribute__((noinline)) void pfx_catch(uint32_t idx)   /* GLITCH: the slice before this line */
+{
+    float f = (float)FS * 30.0f * (float)PFX_TICKS[idx] / ((float)(set.bpm ? set.bpm : 120u) * (float)TPQ);
+    uint32_t n = (uint32_t)f, fade;
+    n = n > PFX_N - 128u ? PFX_N - 128u : n < 16u ? 16u : n;
+    pfx.g_n = n;
+    pfx.g_s0 = pfx.w - n;
+    pfx.g_r0 = pfx.wr >= n ? pfx.wr - n : pfx.wr + PFX_N - n;
+    pfx.g_k = 0;
+    pfx.g_ri = pfx.g_r0;
+    fade = n / 8u < PFX_FADE ? n / 8u : PFX_FADE;
+    pfx.g_ifade = 1.0f / (float)(fade ? fade : 1u);
+    pfx.g_len = (uint8_t)idx;
+    pfx.g_want = 0;
+}
+
+static FM1_FPU __attribute__((noinline)) void pfx_stop_go(uint32_t v)   /* STOP turned up: 1.5 s (1) .. 0.1 s (127) */
+{
+    float t = 1.5f * ex2(-(float)(v - 1u) * (3.9069f / 126.0f));
+    if (pfx.s_on == 0u) {                        /* from the live sound: read from just behind the writing */
+        pfx.s_abs = pfx.w - 4u;
+        pfx.s_ri = pfx.wr >= 4u ? pfx.wr - 4u : pfx.wr + PFX_N - 4u;
+        pfx.s_frac = 0.0f;
+        pfx.s_rate = 1.0f;
+        pfx.s_mix = 0.0f;
+    }                                            /* (from a spin-up: on from where it is) */
+    pfx.s_dr = 1.0f / (t * (float)FS);
+    pfx.s_on = 1;
+}
+
+static FM1_FPU inline float pfx_rd(const int16_t *b, uint32_t ri, float fr)
+{
+    float a = (float)b[ri], c = (float)b[pfx_next(ri)];
+    return (a + (c - a) * fr) * (1.0f / PFX_SC);
+}
+
+static FM1_FPU __attribute__((noinline)) void pfx_run(float *ml, float *mr, uint32_t n)
+{
+    uint32_t i, gl = pfx_req[0] % 5u, sv = pfx_req[2] & 127u, fv = pfx_req[1] & 127u, wr_on;
+    float ut = clampf(((float)fv - 64.0f) * (1.0f / 63.0f), -1.0f, 1.0f), a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, k = 1.0f,
+          wet = 0.0f, gt = gl ? 1.0f : 0.0f;
+    int hp = 0, fon;
+    /* GLITCH: a new length waits for its line (at once while stopped) */
+    if (!gl)
+        pfx.g_want = 0;
+    else if (gl != pfx.g_len && gl != pfx.g_want)
+        pfx.g_want = (uint8_t)gl;
+    if (pfx.g_want && (!pfx.playing || (pfx.ticked && pfx.tick % PFX_TICKS[pfx.g_want] == 0u)))
+        pfx_catch(pfx.g_want);
+    /* STOP */
+    if (sv && pfx.s_on != 1u)
+        pfx_stop_go(sv);
+    else if (!sv && pfx.s_on == 1u)
+        pfx.s_on = 2;
+    /* FILTER: its place glides (a fifth of the way a block, ~4 ms), its coefficients once a block */
+    pfx.f_u += (ut - pfx.f_u) * 0.2f;
+    if (fv == 64u && pfx.f_u > -1.0e-3f && pfx.f_u < 1.0e-3f) {
+        pfx.f_u = 0.0f;
+        pfx.f_l1 = pfx.f_l2 = pfx.f_r1 = pfx.f_r2 = 0.0f;
+    }
+    fon = pfx.f_u != 0.0f;
+    if (fon) {
+        float u = pfx.f_u, cut, g;
+        hp = u > 0.0f;
+        cut = hp ? 20.0f * ex2(u * 8.2288f) : 16000.0f * ex2(u * 6.737f);   /* 20 Hz .. 6 kHz, 16 kHz .. 150 Hz */
+        g = cut * (3.14159265f / (float)FS);
+        g = g * (15.0f - g * g) / (15.0f - 6.0f * g * g);
+        k = 1.0f;                                /* a mild peak (Q 1), never a whistle */
+        a1 = 1.0f / (1.0f + g * (g + k));
+        a2 = g * a1;
+        a3 = g * a2;
+        wet = clampf((u < 0.0f ? -u : u) * 8.0f, 0.0f, 1.0f);   /* from the bypass in, no step */
+    }
+    wr_on = pfx_arm || pfx.g_len || pfx.s_on;
+    for (i = 0; i < n; i++) {
+        float x = ml[i], y = mr[i];
+        if (wr_on) {                             /* the buffer: two frames into one */
+            if (!pfx.odd) {
+                pfx.acc_l = x;
+                pfx.acc_r = y;
+                pfx.odd = 1;
+            } else {
+                pfx.odd = 0;
+                if (!(pfx.g_len && pfx.w - pfx.g_s0 >= PFX_N - 1u) && !(pfx.s_on && pfx.w - pfx.s_abs >= PFX_N - 4u)) {
+                    pfx_buf[0][pfx.wr] = (int16_t)clampf((pfx.acc_l + x) * (0.5f * PFX_SC), -32767.0f, 32767.0f);
+                    pfx_buf[1][pfx.wr] = (int16_t)clampf((pfx.acc_r + y) * (0.5f * PFX_SC), -32767.0f, 32767.0f);
+                    pfx.wr = pfx_next(pfx.wr);
+                    pfx.w++;
+                }
+            }
+        }
+        if (pfx.g_len) {                         /* GLITCH: the slice again and again */
+            float fr = (float)pfx.g_k * 0.5f, e = fr < (float)pfx.g_n - fr ? fr : (float)pfx.g_n - fr,
+                  wn = clampf(e * pfx.g_ifade, 0.0f, 1.0f), h = (float)(pfx.g_k & 1u) * 0.5f;
+            if (gt > pfx.g_mix)                  /* (held once there: not flickering about 1) */
+                pfx.g_mix = clampf(pfx.g_mix + 1.0f / 220.0f, 0.0f, 1.0f);
+            else if (gt < pfx.g_mix)
+                pfx.g_mix = clampf(pfx.g_mix - 1.0f / 220.0f, 0.0f, 1.0f);
+            x += (pfx_rd(pfx_buf[0], pfx.g_ri, h) * wn - x) * pfx.g_mix;   /* (the fades: the stutter's edges) */
+            y += (pfx_rd(pfx_buf[1], pfx.g_ri, h) * wn - y) * pfx.g_mix;
+            if (!(++pfx.g_k & 1u))               /* two output samples a frame */
+                pfx.g_ri = pfx_next(pfx.g_ri);
+            if (pfx.g_k >= 2u * pfx.g_n) {
+                pfx.g_k = 0;
+                pfx.g_ri = pfx.g_r0;
+            }
+        }
+        if (pfx.s_on) {                          /* STOP: the mix read at a falling (or climbing) rate */
+            float ga = clampf(pfx.s_rate * 5.0f, 0.0f, 1.0f),   /* (fading below a fifth of the speed: it ends silent,
+                                                                  * not on the last sample held) */
+                  tl = pfx_rd(pfx_buf[0], pfx.s_ri, pfx.s_frac) * ga, tr = pfx_rd(pfx_buf[1], pfx.s_ri, pfx.s_frac) * ga;
+            if (pfx.s_on == 1u) {
+                pfx.s_rate = pfx.s_rate > pfx.s_dr ? pfx.s_rate - pfx.s_dr : 0.0f;
+                pfx.s_mix = clampf(pfx.s_mix + 1.0f / 220.0f, 0.0f, 1.0f);
+            } else {
+                pfx.s_rate = clampf(pfx.s_rate + 1.0f / 4410.0f, 0.0f, 1.0f);
+                pfx.s_mix = clampf(pfx.s_mix - 1.0f / 4410.0f, 0.0f, 1.0f);
+            }
+            x += (tl - x) * pfx.s_mix;
+            y += (tr - y) * pfx.s_mix;
+            pfx.s_frac += pfx.s_rate * 0.5f;
+            if (pfx.s_frac >= 1.0f) {
+                if (pfx.w - pfx.s_abs > 2u) {    /* (never onto the frame being written) */
+                    pfx.s_frac -= 1.0f;
+                    pfx.s_ri = pfx_next(pfx.s_ri);
+                    pfx.s_abs++;
+                } else
+                    pfx.s_frac = 0.999f;
+            }
+        }
+        if (fon) {                               /* FILTER: the ZDF state variable filter, both sides */
+            float v1, v2, v3, o;
+            v3 = x - pfx.f_l2;
+            v1 = a1 * pfx.f_l1 + a2 * v3;
+            v2 = pfx.f_l2 + a2 * pfx.f_l1 + a3 * v3;
+            pfx.f_l1 = 2.0f * v1 - pfx.f_l1;
+            pfx.f_l2 = 2.0f * v2 - pfx.f_l2;
+            o = hp ? x - k * v1 - v2 : v2;
+            x += (o - x) * wet;
+            v3 = y - pfx.f_r2;
+            v1 = a1 * pfx.f_r1 + a2 * v3;
+            v2 = pfx.f_r2 + a2 * pfx.f_r1 + a3 * v3;
+            pfx.f_r1 = 2.0f * v1 - pfx.f_r1;
+            pfx.f_r2 = 2.0f * v2 - pfx.f_r2;
+            o = hp ? y - k * v1 - v2 : v2;
+            y += (o - y) * wet;
+        }
+        ml[i] = x;
+        mr[i] = y;
+    }
+    if (!gl && pfx.g_mix <= 0.0f)                /* out of GLITCH: live again */
+        pfx.g_len = 0;
+    if (pfx.s_on == 2u && pfx.s_mix <= 0.0f)
+        pfx.s_on = 0;
+}
+
+static FM1_FPU inline int pfx_busy(void)        /* anything for pfx_run this block */
+{
+    return pfx_arm | pfx_req[0] | pfx_req[2] | pfx.g_len | pfx.g_want | pfx.s_on | (pfx_req[1] != 64u) |
+           (pfx.f_u != 0.0f);
+}
+
+static FM1_FPU inline void pfx_throw_step(void)   /* THROW: its amount glides there in 50 ms (68 blocks) */
+{
+    float t = (float)(pfx_req[3] & 127u) * (1.0f / 127.0f);
+    pfx_thr = t > pfx_thr ? clampf(pfx_thr + 1.0f / 68.0f, 0.0f, t) : clampf(pfx_thr - 1.0f / 68.0f, t, 1.0f);
+}
+
+static void pfx_reset(void)                       /* dsp_silence: every FX's state back to rest (not the knobs) */
+{
+    memset(pfx_buf, 0, sizeof pfx_buf);
+    memset(&pfx, 0, sizeof pfx);
+    pfx_thr = 0.0f;
+}
+
 /* everything that sounds, n frames into out (Q15 stereo) */
 static FM1_FPU __attribute__((noinline)) void dsp_render(int32_t *out, uint32_t n)
 {
@@ -913,6 +1171,8 @@ static FM1_FPU __attribute__((noinline)) void dsp_render(int32_t *out, uint32_t 
     int fed = 0, rfed = 0, any = 0;
     for (i = 0; i < n; i++)
         ml[i] = mr[i] = sl[i] = sr[i] = xl[i] = xr[i] = rl[i] = rr[i] = 0.0f;
+    if (pfx_req[3] || pfx_thr > 0.0f)
+        pfx_throw_step();
     /* drums: their own bus, then the lane's level and pan, its FX */
     pan_gains(set.pan[L_DRUMS], set.lvl[L_DRUMS], &lg, &rg);
     if (dsp_mute_mask & 1u)
@@ -992,6 +1252,13 @@ static FM1_FPU __attribute__((noinline)) void dsp_render(int32_t *out, uint32_t 
             mr[i] += xr[i];
         }
     }
+    if (pfx_thr > 0.0f) {                       /* THROW: every lane (as mixed so far) into the delay as well */
+        for (i = 0; i < n; i++) {
+            sl[i] += ml[i] * pfx_thr;
+            sr[i] += mr[i] * pfx_thr;
+        }
+        fed = 1;
+    }
     if (fed || dly.zero_run < DLY_N)
         dly_run(sl, sr, ml, mr, n, fed);
     if (rfed || rv.zero_run < RV_REST)
@@ -1009,6 +1276,8 @@ static FM1_FPU __attribute__((noinline)) void dsp_render(int32_t *out, uint32_t 
         if (click.amp <= SILENT)
             click.amp = 0.0f;
     }
+    if (pfx_busy())                              /* GLITCH, STOP, FILTER */
+        pfx_run(ml, mr, n);
     {   /* MASTER: a linear ramp to the pot's level over the block (n is CTL: a constant, no divide) */
         float gt = (float)dsp_master_q12 * (1.0f / 4096.0f), g = dsp_master_g < 0.0f ? gt : dsp_master_g,
               dg = (gt - g) * (1.0f / (float)CTL);
@@ -1043,4 +1312,5 @@ static FM1_FPU __attribute__((noinline)) void dsp_silence(void)   /* app_audio_s
     dly.zero_run = DLY_N;
     dly.lp_l = dly.lp_r = 0.0f;
     rv_clear();
+    pfx_reset();
 }

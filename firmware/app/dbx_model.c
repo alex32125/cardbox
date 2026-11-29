@@ -282,6 +282,9 @@ typedef struct {
     uint8_t arp[NLANES][8];                     /* per lane (synths): ARP_* (dbx_seq.c) */
     uint8_t rev[4];                             /* the reverb: size, damp, width (FXPAR[9..11]), then BUSTED */
     uint8_t rsend[NLANES];                      /* per lane: reverb send */
+    uint8_t chord[NLANES][8];                   /* per lane (synths): CH_* (chord input, below; 0: OFF) */
+    uint8_t tbl[NLANES][8];                     /* THE TABLE: per lane, its eight slots: a clip index + 1, 0: empty */
+    uint8_t tq, _tr[3];                         /* THE TABLE's launch quantize (TQ_*), spare */
 } set_t;
 /* The reverb's spare byte (0 in every record before v0.3) is the busted flag: the battery ran short and the song
  * was saved for it (dbx_ui.c short_stack), so the next opening deals the BUSTED card first. It is not the song's:
@@ -292,7 +295,7 @@ typedef struct {
 enum { DT_16, DT_8, DT_8D, DT_4, DT_4D, DT_2, NDT };
 static const char *const DT_NAME[NDT] = {"1/16", "1/8", "1/8 DOT", "1/4", "1/4 DOT", "1/2"};
 static const uint8_t DT_SIXTEENTHS[NDT] = {1, 2, 3, 4, 6, 8};
-enum { K_SYNC = K_CHOKE + 1, K_NOTE, K_SCALE, K_SMODE, K_AMODE, K_ARATE, K_AOCT };
+enum { K_SYNC = K_CHOKE + 1, K_NOTE, K_SCALE, K_SMODE, K_AMODE, K_ARATE, K_AOCT, K_CMODE, K_CTYPE, K_CINV, K_CVOIC };
 /* page 1 DELAY (all lanes), page 2 LANE FX (this lane), page 3 REVERB (its send this lane's, the room all lanes') */
 #define NFXPAGE 3u
 static const pdef_t FXPAR[12] = {
@@ -317,6 +320,25 @@ static const pdef_t ARPPAR[NARP] = {
     {"ARP", 1, 0, K_ONOFF}, {"MODE", NAMODE - 1, ARP_UP, K_AMODE}, {"RATE", NARATE - 1, 3, K_ARATE},
     {"OCTAVES", 3, 0, K_AOCT}, {"GATE", 127, 80, K_NUM}, {"LATCH", 1, 0, K_ONOFF},
 };
+/* chord input, per synth lane (the Scale view's page 2): one key plays a chord. CH_N and CH_I1..3 are the shape
+ * MEMORY learned: how many notes (0: none yet, else 2..4) and the others' distances above its lowest */
+enum { CH_MODE, CH_TYPE, CH_INV, CH_VOIC, CH_N, CH_I1, CH_I2, CH_I3, NCHB };
+enum { CM_OFF, CM_SCALE, CM_MEM, NCM };
+enum { CT_TRIAD, CT_7TH, CT_SUS2, CT_SUS4, CT_6TH, CT_ADD9, NCT };
+enum { CV_CLOSE, CV_DROP2, CV_WIDE, NCV };
+static const char *const CM_NAME[NCM] = {"OFF", "SCALE", "MEMORY"};
+static const char *const CT_NAME[NCT] = {"TRIAD", "7TH", "SUS2", "SUS4", "6TH", "ADD9"};
+static const char *const CINV_NAME[4] = {"ROOT", "1ST", "2ND", "3RD"};
+static const char *const CV_NAME[NCV] = {"CLOSE", "DROP 2", "WIDE"};
+static const pdef_t CHPAR[4] = {
+    {"CHORD", NCM - 1, CM_OFF, K_CMODE}, {"TYPE", NCT - 1, CT_TRIAD, K_CTYPE}, {"INVERT", 3, 0, K_CINV},
+    {"VOICING", NCV - 1, CV_CLOSE, K_CVOIC},
+};
+#define NCHORD 4u                /* notes a chord at most: a lane's own voice and three of the four shared */
+/* THE TABLE (dbx_ui.c, dbx_seq.c tb_tick): eight slots a lane, the launch quantize */
+#define NSLOT 8u
+enum { TQ_NOW, TQ_BEAT, TQ_BAR, TQ_2BAR, TQ_4BAR, NTQ };
+static const char *const TQ_NAME[NTQ] = {"NOW", "1 BEAT", "1 BAR", "2 BARS", "4 BARS"};
 static set_t set;
 
 static void set_defaults(void)
@@ -353,6 +375,7 @@ static void set_defaults(void)
     set.root = 0;
     set.scale = SC_CHROM;
     set.smode = SM_FOLD;
+    set.tq = TQ_BAR;                            /* (the chords OFF and the table empty: zeros) */
 }
 
 static uint8_t clamp_u8(uint32_t v, uint32_t lo, uint32_t hi, uint32_t def)
@@ -406,6 +429,16 @@ static void set_check(void)                     /* every loaded value in range (
     for (l = 0; l < NLANES; l++)
         for (i = 0; i < NARP; i++)
             set.arp[l][i] = clamp_u8(set.arp[l][i], 0, ARPPAR[i].max, ARPPAR[i].def);
+    for (l = 0; l < NLANES; l++) {               /* (the table's slots are checked against the clips: model_fix) */
+        uint8_t *c = set.chord[l];
+        for (i = 0; i < 4u; i++)
+            c[i] = clamp_u8(c[i], 0, CHPAR[i].max, CHPAR[i].def);
+        if (c[CH_N] < 2u || c[CH_N] > NCHORD || !c[CH_I1] || c[CH_I1] > 48u ||
+            (c[CH_N] > 2u && (c[CH_I2] <= c[CH_I1] || c[CH_I2] > 48u)) ||
+            (c[CH_N] > 3u && (c[CH_I3] <= c[CH_I2] || c[CH_I3] > 48u)))
+            c[CH_N] = c[CH_I1] = c[CH_I2] = c[CH_I3] = 0;   /* no shape learned (or a damaged one) */
+    }
+    set.tq = clamp_u8(set.tq, 0, NTQ - 1u, TQ_BAR);
 }
 
 static int loop_on(void) { return set.loop_b > set.loop_a; }
@@ -448,6 +481,88 @@ static void key_map_build(void)
         }
         key_map[k] = (uint8_t)(note < 0 ? 0 : note > 127 ? 127 : note);
     }
+}
+
+/* ---------------------------------------------------------- chord input --- */
+/* The notes one key plays on a synth lane with its CHORD on (the Scale view's page 2; dbx_seq.c key_down for the
+ * keys, dbx_ui.c step_enter_n for step input). SCALE stacks the song's scale from the key (the scale's degrees: so
+ * the chord's quality is the key's, D minor on D in C major); without a scale, and MEMORY before a shape is
+ * learned, the chords are major. Then the inversion (the lowest notes an octave up) and the voicing (DROP 2: the
+ * second from the top an octave down; WIDE: the lowest an octave down), every note kept inside 0..127. A pure
+ * function of the settings: the ISR and the main loop both call it (a byte each, no torn values); at most NCHORD
+ * notes, in out[], lowest first. A MONO lane plays one note: its one voice could not hold a chord. */
+static const uint8_t CT_STEPS[NCT][4] = {{0, 2, 4, 0xFF}, {0, 2, 4, 6}, {0, 1, 4, 0xFF}, {0, 3, 4, 0xFF},
+                                         {0, 2, 4, 5},    {0, 2, 4, 8}};   /* scale degrees above the key */
+static const uint8_t CT_SEMI[NCT][4] = {{0, 4, 7, 0xFF}, {0, 4, 7, 11}, {0, 2, 7, 0xFF}, {0, 5, 7, 0xFF},
+                                        {0, 4, 7, 9},    {0, 4, 7, 14}};   /* the same, major, in semitones */
+
+static int chord_on(uint32_t lane)
+{
+    return lane != L_DRUMS && lane < NLANES && set.chord[lane][CH_MODE] != CM_OFF && snd.syn[lane - 1u][SP_MODE];
+}
+
+static uint32_t scale_up(uint32_t note, uint32_t steps)   /* the scale's note `steps` degrees above note */
+{
+    while (steps && note < 127u)
+        if (in_scale(++note))
+            steps--;
+    return note;
+}
+
+static void sort_notes(int32_t *v, uint32_t n)  /* insertion sort, n <= NCHORD */
+{
+    uint32_t i, j;
+    for (i = 1; i < n; i++) {
+        int32_t t = v[i];
+        for (j = i; j > 0u && v[j - 1u] > t; j--)
+            v[j] = v[j - 1u];
+        v[j] = t;
+    }
+}
+
+static __attribute__((noinline)) uint32_t chord_notes(uint32_t lane, uint32_t root, uint8_t *out)
+{
+    const uint8_t *c;
+    int32_t v[NCHORD];
+    uint32_t n = 0, i, inv;
+    if (!chord_on(lane)) {
+        out[0] = (uint8_t)root;
+        return 1;
+    }
+    c = set.chord[lane];
+    if (c[CH_MODE] == CM_MEM && c[CH_N] >= 2u) {
+        v[n++] = (int32_t)root;
+        for (i = 0; i + 1u < c[CH_N] && i < NCHORD - 1u; i++)
+            v[n++] = (int32_t)root + c[CH_I1 + i];
+    } else if (c[CH_MODE] == CM_SCALE && set.scale != SC_CHROM) {
+        const uint8_t *s = CT_STEPS[c[CH_TYPE] % NCT];
+        for (i = 0; i < NCHORD && s[i] != 0xFFu; i++)
+            v[n++] = (int32_t)scale_up(root, s[i]);
+    } else {
+        const uint8_t *s = CT_SEMI[c[CH_MODE] == CM_MEM ? CT_TRIAD : c[CH_TYPE] % NCT];
+        for (i = 0; i < NCHORD && s[i] != 0xFFu; i++)
+            v[n++] = (int32_t)root + s[i];
+    }
+    inv = c[CH_INV] < n ? c[CH_INV] : n - 1u;    /* (3RD on three notes: the 2ND) */
+    sort_notes(v, n);
+    for (i = 0; i < inv; i++) {                  /* each inversion: the lowest an octave up */
+        v[0] += 12;
+        sort_notes(v, n);
+    }
+    if (c[CH_VOIC] == CV_DROP2 && n >= 3u)
+        v[n - 2u] -= 12;
+    else if (c[CH_VOIC] == CV_WIDE && n >= 2u)
+        v[0] -= 12;
+    for (i = 0; i < n; i++) {
+        while (v[i] > 127)
+            v[i] -= 12;
+        while (v[i] < 0)
+            v[i] += 12;
+    }
+    sort_notes(v, n);                            /* lowest first again (DROP 2 moved one below) */
+    for (i = 0; i < n; i++)
+        out[i] = (uint8_t)v[i];
+    return n;
 }
 
 /* ------------------------------------------------------ clips, placements --- */
@@ -509,13 +624,16 @@ static int pl_free_range(uint32_t lane, uint32_t start, uint32_t len, int except
     return 1;
 }
 
-static int clip_users(uint32_t c)                /* placements that show clip c */
+static int clip_users(uint32_t c)                /* placements and THE TABLE's slots that show clip c */
 {
     uint32_t l, i;
     int n = 0;
-    for (l = 0; l < NLANES; l++)
+    for (l = 0; l < NLANES; l++) {
         for (i = 0; i < NPLACE; i++)
             n += arr.pl[l][i].clip == c + 1u;
+        for (i = 0; i < NSLOT; i++)              /* (a clip only a slot holds is kept: recorded into a slot) */
+            n += set.tbl[l][i] == c + 1u;
+    }
     return n;
 }
 
@@ -701,7 +819,13 @@ static void model_fix(void)                      /* the clips and placements mad
                 (uint32_t)p->start + p->len > MAXBARS)
                 p->clip = 0;
         }
-    for (c = 0; c < NCLIPS; c++)                 /* a clip no placement shows is free */
+    for (l = 0; l < NLANES; l++)                 /* a slot must hold a live clip of its lane */
+        for (i = 0; i < NSLOT; i++) {
+            c = set.tbl[l][i];
+            if (c && (c > NCLIPS || !clips[c - 1u].used || clips[c - 1u].lane != l))
+                set.tbl[l][i] = 0;
+        }
+    for (c = 0; c < NCLIPS; c++)                 /* a clip no placement or slot shows is free */
         if (clips[c].used && !clip_users(c))
             clips[c].used = 0;
     arr_gen++;
@@ -744,6 +868,7 @@ static void song_clear(void)
     for (l = 0; l < NLANES; l++)
         for (i = 0; i < NPLACE; i++)
             arr.pl[l][i].clip = 0;
+    memset(set.tbl, 0, sizeof set.tbl);          /* THE TABLE's slots: the clips they held are gone */
     for (c = 0; c < NCLIPS; c++)
         clips[c].used = 0;
     arr_gen++;
@@ -826,6 +951,13 @@ static void demo_song(void)
     set.rsend[2] = 40;                           /* lead, the pad and the piano, the bass dry */
     set.rsend[3] = 55;
     set.rsend[4] = 50;
+    {                                            /* THE TABLE dealt for it: four hands of the song's parts (the
+                                                  * groove; with the pad; everything; a break, pad and piano) */
+        static const uint8_t ROWS[4] = {0x03, 0x0B, 0x1F, 0x18};   /* bit l: lane l plays in the row */
+        for (k = 0; k < 4u; k++)
+            for (i = 0; i < NLANES; i++)
+                set.tbl[i][k] = (uint8_t)(ROWS[k] >> i & 1u ? arr.pl[i][0].clip : 0u);
+    }
     arr_gen++;
     model_gen++;
     dirty = ~0u >> 13;                           /* all of it, for SAVE */
