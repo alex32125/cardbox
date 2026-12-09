@@ -44,6 +44,12 @@ static void fm1_led_key(uint32_t id, int on)
     if (id < sizeof host_led)
         host_led[id] = (uint8_t)(on != 0);
 }
+static uint8_t host_glow[41];    /* the dim glow of each key id (fm1_led_key_dim); host_led stays lit / dark only */
+static void fm1_led_key_dim(uint32_t id, int on)
+{
+    if (id < sizeof host_glow)
+        host_glow[id] = (uint8_t)(on != 0);
+}
 /* the rest of the HAL's input and LED calls an app may use (hal/fm1_input.h, fm1_adc.h), as plain state */
 static __attribute__((unused)) uint8_t fm1_led[FM1_NCOL], fm1_led_dim[FM1_NCOL], fm1_led_breath[FM1_NCOL],
     fm1_led_mid[FM1_NCOL];
@@ -153,6 +159,86 @@ static int st_prog(uint32_t off, const void *src, uint32_t n)
 }
 static void host_nor_erase(void) { memset(nor, 0xFF, sizeof nor); }
 #include "store.c"
+
+/* ------------------------------------------------------------ Bluetooth --- */
+/* src/ble.c's calls as a simulated radio the test drives: host_bt_computer (a computer connects), host_bt_dev[]
+ * (the devices a scan finds, by name), host_bt_dev_ok (0: a device that wants pairing), host_bt_midi (a message
+ * from the link), host_bt_out[] (what the app sent to it). host_bt_starts counts the radio's starts. */
+static uint8_t host_bt_on, host_bt_started, host_bt_computer, host_bt_scanning, host_bt_dev_state, host_bt_fail,
+    host_bt_dev_ok = 1, host_bt_ndev;
+static uint32_t host_bt_starts;
+static char host_bt_dev[8][BT_NAME_MAX + 1], host_bt_name[BT_NAME_MAX + 1];
+static uint32_t host_bt_out[256], host_bt_nout;
+static void bt_enable(int on)
+{
+    if (on && !host_bt_started) {
+        host_bt_started = 1;
+        host_bt_starts++;
+        bt_skipped = 0;
+    }
+    host_bt_on = (uint8_t)(on != 0);
+    if (!on)
+        host_bt_scanning = host_bt_dev_state = 0;
+}
+static int bt_state(void) { return host_bt_on ? BT_ON : BT_OFF; }
+static int bt_computer(void) { return host_bt_on && host_bt_computer && host_bt_dev_state != BT_DEV_READY; }
+static void bt_scan(int on) { host_bt_scanning = (uint8_t)(host_bt_on && on); }
+static int bt_found(int i, char *name)
+{
+    if (!host_bt_on || !host_bt_scanning || i < 0 || i >= (int)host_bt_ndev)
+        return 0;
+    if (name)
+        str_cpy(name, host_bt_dev[i], BT_NAME_MAX + 1);
+    return 1;
+}
+static int bt_connect(int i)
+{
+    if (!bt_found(i, host_bt_name))
+        return -1;
+    host_bt_scanning = 0;
+    host_bt_dev_state = host_bt_dev_ok ? BT_DEV_READY : BT_DEV_IDLE;   /* (at once: the radio's timing is not here) */
+    host_bt_fail = !host_bt_dev_ok;
+    return 0;
+}
+static void bt_disconnect(void) { host_bt_dev_state = 0; }
+static int bt_device(void)
+{
+    return !host_bt_on ? BT_DEV_IDLE : host_bt_dev_state ? host_bt_dev_state
+                                     : host_bt_scanning ? BT_DEV_SCANNING : BT_DEV_IDLE;
+}
+static int bt_device_failed(void) { return host_bt_on && host_bt_fail; }
+static int bt_device_needs_pairing(void) { return host_bt_on && host_bt_fail; }
+static const char *bt_device_name(void) { return host_bt_name; }
+static void bt_midi_out(uint32_t pkt)
+{
+    if ((bt_computer() || bt_device() == BT_DEV_READY) && host_bt_nout < 256u)
+        host_bt_out[host_bt_nout++] = pkt;
+}
+/* the USB host (src/uhost.c): host_uh_on (the port asked to host), host_uh_dev (a controller plugged into the hub,
+ * by name: "" none), host_uh_news (the next UHOST_NEWS_*) */
+static uint8_t host_uh_on, host_uh_news;
+static uint32_t host_uh_switches;
+static char host_uh_dev[32];
+static void uhost_enable(int on)
+{
+    if ((uint8_t)(on != 0) != host_uh_on)
+        host_uh_switches++;
+    host_uh_on = (uint8_t)(on != 0);
+}
+static int uhost_state(void) { return !host_uh_on ? UHOST_OFF : host_uh_dev[0] ? UHOST_READY : UHOST_WAITING; }
+static int uhost_computer(void) { return !host_uh_on && usb.config; }
+static const char *uhost_name(void) { return host_uh_on ? host_uh_dev : ""; }
+static int uhost_news(void)
+{
+    int n = host_uh_news;
+    host_uh_news = UHOST_NEWS_NONE;
+    return n;
+}
+
+static void host_bt_midi(uint32_t status, uint32_t d1, uint32_t d2)
+{
+    midi_enqueue((status >> 4) | status << 8 | (d1 & 0x7Fu) << 16 | (d2 & 0x7Fu) << 24, MIDI_SRC_BT);
+}
 
 /* ------------------------------------------------------------ audio --- */
 static volatile uint32_t audio_cpu_q8;   /* (audio.c on the target; the host's renders cost nothing here) */

@@ -10,8 +10,12 @@
  * placements (a clip at a start bar for a length in bars, the clip looping inside it); a clip is a 1..8 bar loop of
  * events. Several placements may share a clip (linked: editing it edits all). */
 
-#define NLANES 5u                /* DRUMS, SYN1..SYN4 */
+#define NLANES 6u                /* the arrangement's lanes: DRUMS, SYN1..SYN4, AUTO */
+#define NSLN 5u                  /* the lanes that sound (DRUMS, SYN1..SYN4): what the mixer, FX, MIDI channels,
+                                  * arps and chords have a value for, in the records as v0.5 stored them */
 #define L_DRUMS 0u
+#define L_AUTO 5u                /* the automation lane (v0.6): its clips move the performance FX and the lane levels
+                                  * (AUTO_*, dbx_seq.c auto_event); it never sounds and has no mixer strip */
 #define NDRUM 8u
 #define NSYN 4u
 #define TPQ 96u                  /* ticks per quarter: MIDI clock (24 PPQN) x 4 */
@@ -40,15 +44,22 @@ static volatile uint32_t tpb_now = 384u, tpbeat_now = 96u;
 #define NCLIPS 64u
 #define NPLACE 64u               /* placements per lane */
 
-static const char *const LANE_NAME[NLANES] = {"DRUMS", "SYN 1", "SYN 2", "SYN 3", "SYN 4"};
-static const char *const LANE_SHORT[NLANES] = {"DRM", "S1", "S2", "S3", "S4"};
+static const char *const LANE_NAME[NLANES] = {"DRUMS", "SYN 1", "SYN 2", "SYN 3", "SYN 4", "AUTO"};
+static const char *const LANE_SHORT[NLANES] = {"DRM", "S1", "S2", "S3", "S4", "AU"};
 /* the lanes are suits (the heist look, dbx_ui.c): the joker plays drums, spades, hearts, diamonds and clubs the synths,
  * a four-colour deck so no two share a colour. LANE_COL is each suit's bright tone on the dark table (dark text on it),
  * SUIT_INK its tone printed on a card's off-white face */
 static const uint16_t LANE_COL[NLANES] = {RGB(212, 175, 90), RGB(237, 230, 214), RGB(224, 36, 46), RGB(76, 141, 255),
-                                          RGB(47, 179, 107)};
+                                          RGB(47, 179, 107), RGB(176, 122, 240)};   /* AUTO: violet, no suit */
 static const uint16_t SUIT_INK[NLANES] = {RGB(184, 137, 46), RGB(11, 11, 13), RGB(200, 30, 39), RGB(31, 95, 209),
-                                          RGB(23, 128, 74)};
+                                          RGB(23, 128, 74), RGB(118, 64, 184)};
+/* the AUTO lane's targets: an event's key (its value + 1 in len, 1..128). The four performance FX as HOME + KNOB 1..4
+ * sets them (GLITCH 0..4, FILTER 0..127 with 64 off, STOP and THROW 0..127), then the five lanes' levels 0..127 */
+enum { AT_GLITCH, AT_FILTER, AT_STOP, AT_THROW, AT_LVL0, NAUTO = AT_LVL0 + NSLN };
+static const char *const AUTO_NAME[NAUTO] = {"GLITCH", "FILTER", "STOP", "THROW", "DRM LVL", "S1 LVL", "S2 LVL",
+                                             "S3 LVL", "S4 LVL"};
+static const char *const AUTO_SHORT[NAUTO] = {"GL", "FL", "ST", "TH", "DR", "S1", "S2", "S3", "S4"};
+static const uint8_t AUTO_MAX[NAUTO] = {4, 127, 127, 127, 127, 127, 127, 127, 127};
 static const char *const DRUM_NAME[NDRUM] = {"KICK", "SNARE", "CLAP", "CL HAT", "OP HAT", "LO TOM", "HI TOM", "RIM"};
 static const char *const DRUM_SHORT[NDRUM] = {"BD", "SD", "CP", "CH", "OH", "LT", "HT", "RM"};
 static const uint8_t DRUM_GM[NDRUM] = {36, 38, 39, 42, 46, 45, 50, 37};   /* MIDI in and out: the GM drum map */
@@ -56,7 +67,9 @@ static const uint8_t DRUM_GM[NDRUM] = {36, 38, 39, 42, 46, 45, 50, 37};   /* MID
 /* ---------------------------------------------------------- parameters --- */
 /* every sound parameter is a byte 0..max; kinds say how it is shown */
 enum { K_NUM, K_BIP, K_WAVE, K_MODE, K_LFO, K_SEMI, K_ENGINE, K_FTYPE, K_MDEST, K_LDEST, K_RATIO, K_ONOFF, K_SUBOCT,
-       K_CHOKE };
+       K_CHOKE, K_ALGO };
+#define SP_PSTYLE 0xE0u          /* the PRESET page's two chips (not parameters: dbx_ui.c param_ptr) */
+#define SP_PSOUND 0xE1u
 typedef struct {
     const char *name;
     uint8_t max, def, kind;
@@ -95,41 +108,53 @@ enum {
     SP_FTYPE, SP_FDRIVE, SP_VCUT,
     SP_MA, SP_MD, SP_MAMT, SP_MDEST,
     SP_L2SHAPE, SP_L2RATE, SP_L2AMT, SP_L2DEST,
+    /* v0.6: appended (0 in every older record, which is the sound it had) */
+    SP_ALGO,                     /* FM: how its three operators are wired (ALGO_NAME) */
     NSP
 };
 #define NSP_OLD 28u              /* version 1's */
 #define NSP_STORED 64u           /* room to grow in the record */
 #define NEP 7u                   /* an engine's own parameters */
 static const pdef_t SPAR[NSP] = {
-    {"WAVE 1", 3, 0, K_WAVE}, {"WAVE 2", 3, 1, K_WAVE}, {"DETUNE", 127, 70, K_BIP}, {"COARSE", 48, 24, K_SEMI},
+    {"WAVE 1", 4, 0, K_WAVE}, {"WAVE 2", 3, 1, K_WAVE}, {"DETUNE", 127, 70, K_BIP}, {"COARSE", 48, 24, K_SEMI},
     {"OSC MIX", 127, 40, K_NUM}, {"NOISE", 127, 0, K_NUM}, {"MODE", 1, 0, K_MODE}, {"GLIDE", 127, 0, K_NUM},
     {"CUTOFF", 127, 80, K_NUM}, {"RESO", 127, 30, K_NUM}, {"ENV AMT", 127, 90, K_BIP}, {"KEY TRK", 127, 64, K_NUM},
     {"ATTACK", 127, 0, K_NUM}, {"DECAY", 127, 60, K_NUM}, {"SUSTAIN", 127, 90, K_NUM}, {"RELEASE", 127, 50, K_NUM},
     {"F ATTACK", 127, 0, K_NUM}, {"F DECAY", 127, 55, K_NUM}, {"F SUST", 127, 30, K_NUM}, {"F REL", 127, 50, K_NUM},
     {"LFO WAVE", 2, 0, K_LFO}, {"LFO RATE", 127, 60, K_NUM}, {"> PITCH", 127, 0, K_NUM}, {"> CUTOFF", 127, 0, K_NUM},
     {"LEVEL", 127, 100, K_NUM}, {"VELO", 127, 64, K_NUM}, {"PW", 127, 64, K_NUM}, {"> PW", 127, 0, K_NUM},
-    {"ENGINE", 4, 0, K_ENGINE}, {"E1", 127, 0, K_NUM}, {"E2", 127, 0, K_NUM}, {"E3", 127, 0, K_NUM},
+    {"ENGINE", 1, 0, K_ENGINE},     /* ANALOG, FM (NENG_ON) */ {"E1", 127, 0, K_NUM}, {"E2", 127, 0, K_NUM}, {"E3", 127, 0, K_NUM},
     {"E4", 127, 0, K_NUM}, {"E5", 127, 0, K_NUM}, {"E6", 127, 0, K_NUM}, {"E7", 127, 0, K_NUM},
     {"TYPE", 3, 0, K_FTYPE}, {"DRIVE", 127, 0, K_NUM}, {"VEL>CUT", 127, 0, K_NUM},
     {"M ATTACK", 127, 0, K_NUM}, {"M DECAY", 127, 50, K_NUM}, {"M AMOUNT", 127, 64, K_BIP}, {"M DEST", 3, 1, K_MDEST},
     {"LFO2 WAVE", 2, 0, K_LFO}, {"LFO2 RATE", 127, 70, K_NUM}, {"LFO2 AMT", 127, 0, K_NUM}, {"LFO2 DEST", 4, 1, K_LDEST},
+    {"ALGO", 3, 0, K_ALGO},
 };
-static const char *const WAVE_NAME[4] = {"SAW", "SQUARE", "TRI", "SINE"};
+/* WAVE 1 only: SUPER, seven detuned saws (the old SUPERSAW engine as an oscillator: SPREAD and CENTER on ENGINE 2) */
+static const char *const WAVE_NAME[5] = {"SAW", "SQUARE", "TRI", "SINE", "SUPER"};
+#define W_SUPER 4u
+/* FM's algorithms: operator 1 the carrier, 2 the modulator (RATIO, INDEX, FEEDBACK, FINE), 3 a second one (OP3
+ * RATIO, OP3 INDEX). 0 is the two-operator FM of v0.5 while OP3 INDEX is 0; in PAIR and ADD an operator that is not
+ * modulating sounds, its INDEX its level (ADD: three sines, the organ's drawbars) */
+static const char *const ALGO_NAME[4] = {"3>2>1", "2+3>1", "2>1 + 3", "1+2+3"};
 static const char *const LFO_NAME[3] = {"TRI", "SQUARE", "S+H"};
 static const char *const FTYPE_NAME[4] = {"LOW 2P", "HIGH", "BAND", "LOW 4P"};
 static const char *const MDEST_NAME[4] = {"PITCH", "CUTOFF", "PW", "TIMBRE"};
 static const char *const LDEST_NAME[5] = {"PITCH", "CUTOFF", "PW", "LEVEL", "TIMBRE"};
 
 /* the engines: what makes the sound before the filter. Each has up to seven parameters of its own (SP_E1 ..), and
- * TIMBRE (a mod destination) moves its main one: ANALOG the osc mix, FM the index, PLUCK the damping, SUPERSAW the
- * spread, ORGAN the 4' drawbar */
+ * TIMBRE (a mod destination) moves its main one: ANALOG the osc mix (the spread while WAVE 1 is SUPER), FM the index.
+ * v0.6 plays two, a subtractive and an FM synth with every part on a page; PLUCK, SUPERSAW and ORGAN were engines
+ * before it and their values are still in saved songs and in the presets' tables: snd_convert turns them into the
+ * nearest ANALOG or FM sound as they load (their numbers are never reused). */
 enum { EN_ANALOG, EN_FM, EN_PLUCK, EN_SUPER, EN_ORGAN, NENG };
+#define NENG_ON 2u               /* the engines ENGINE offers (ANALOG, FM) */
 static const char *const ENG_NAME[NENG] = {"ANALOG", "FM", "PLUCK", "SUPERSAW", "ORGAN"};
 static const pdef_t ENG_PAR[NENG][NEP] = {
     {{"SUB", 127, 0, K_NUM}, {"SUB OCT", 1, 0, K_SUBOCT}, {"SYNC", 1, 0, K_ONOFF}, {"RING", 127, 0, K_NUM},
-     {"", 0, 0, 0}, {"", 0, 0, 0}, {"", 0, 0, 0}},
+     {"SPREAD", 127, 50, K_NUM}, {"CENTER", 127, 64, K_NUM}, {"", 0, 0, 0}},
     {{"RATIO", 15, 1, K_RATIO}, {"INDEX", 127, 40, K_NUM}, {"IDX ENV", 127, 100, K_BIP}, {"FEEDBACK", 127, 0, K_NUM},
-     {"FINE", 127, 64, K_BIP}, {"", 0, 0, 0}, {"", 0, 0, 0}},
+     {"FINE", 127, 64, K_BIP}, {"OP3 RATIO", 15, 3, K_RATIO}, {"OP3 INDEX", 127, 0, K_NUM}},
     {{"RING", 127, 80, K_NUM}, {"BRIGHT", 127, 80, K_NUM}, {"PICK", 127, 30, K_NUM}, {"BODY", 127, 64, K_NUM},
      {"", 0, 0, 0}, {"", 0, 0, 0}, {"", 0, 0, 0}},
     {{"SPREAD", 127, 50, K_NUM}, {"CENTER", 127, 64, K_NUM}, {"SUB", 127, 0, K_NUM}, {"", 0, 0, 0},
@@ -142,12 +167,12 @@ static const char *const RATIO_NAME[NRATIO] = {"x0.5", "x1", "x1.5", "x2", "x2.5
                                                "x5", "x6", "x7", "x8", "x9", "x10", "x12", "x14"};
 
 /* the Sound view's pages of four (SELECT turns them; 0xFF: an empty cell) */
-enum { PG_ENGINE, PG_ENGINE2, PG_OSC, PG_MIX, PG_FILTER, PG_FILTER2, PG_AENV, PG_FENV, PG_MENV, PG_LFO, PG_LFO2,
+enum { PG_PRESET, PG_ENGINE, PG_ENGINE2, PG_ENGINE3, PG_OSC, PG_MIX, PG_FILTER, PG_FILTER2, PG_AENV, PG_FENV, PG_MENV, PG_LFO, PG_LFO2,
        PG_OUT, NSPAGE };
-static const char *const SPAGE_NAME[NSPAGE] = {"ENGINE", "ENGINE 2", "OSC", "MIX", "FILTER", "FILTER 2",
+static const char *const SPAGE_NAME[NSPAGE] = {"PRESET", "ENGINE", "ENGINE 2", "FM ALGO", "OSC", "MIX", "FILTER", "FILTER 2",
                                                "AMP ENV", "FILT ENV", "MOD ENV", "LFO", "LFO 2", "OUTPUT"};
 static const uint8_t SPAGE_P[NSPAGE][4] = {
-    {SP_ENGINE, SP_E1, SP_E2, SP_E3}, {SP_E4, SP_E5, SP_E6, SP_E7}, {SP_WAVE1, SP_WAVE2, SP_DETUNE, SP_COARSE},
+    {SP_PSTYLE, SP_PSOUND, 0xFF, 0xFF}, {SP_ENGINE, SP_E1, SP_E2, SP_E3}, {SP_E4, SP_E5, SP_E6, SP_E7}, {SP_ALGO, 0xFF, 0xFF, 0xFF}, {SP_WAVE1, SP_WAVE2, SP_DETUNE, SP_COARSE},
     {SP_MIX, SP_NOISE, SP_MODE, SP_GLIDE}, {SP_CUT, SP_RES, SP_FENV, SP_KEYTRK}, {SP_FTYPE, SP_FDRIVE, SP_VCUT, 0xFF},
     {SP_A, SP_D, SP_S, SP_R}, {SP_FA, SP_FD, SP_FS, SP_FR}, {SP_MA, SP_MD, SP_MAMT, SP_MDEST},
     {SP_LSHAPE, SP_LRATE, SP_LPITCH, SP_LCUT}, {SP_L2SHAPE, SP_L2RATE, SP_L2AMT, SP_L2DEST},
@@ -164,13 +189,13 @@ typedef struct {
     uint32_t ver;
     uint8_t drum[NDRUM][NDP_STORED];
     uint8_t syn[NSYN][NSP_STORED];
-    uint8_t preset[NLANES];      /* the built-in preset each lane started from (its name on screen) */
+    uint8_t preset[NSLN];        /* the built-in preset each lane started from (its name on screen) */
 } snd_t;
 typedef struct {                 /* version 1, read back and converted */
     uint32_t ver;
     uint8_t drum[NDRUM][8];
     uint8_t syn[NSYN][32];
-    uint8_t preset[NLANES];
+    uint8_t preset[NSLN];
 } snd_v1_t;
 static snd_t snd;
 
@@ -190,6 +215,64 @@ static void snd_engine(uint8_t *p, uint32_t e)   /* an engine, its own parameter
     p[SP_ENGINE] = (uint8_t)(e % NENG);
     for (j = 0; j < NEP; j++)
         p[SP_E1 + j] = ENG_PAR[e % NENG][j].def;
+}
+
+/* an engine v0.6 no longer has, as the nearest ANALOG or FM sound (a saved song's, or a preset's from the table):
+ * PLUCK a saw and a square through a plucked envelope (its RING the decay at the same -40 dB, BRIGHT the cutoff and a
+ * filter envelope's snap, PICK the pulse width); SUPERSAW the SUPER wave with its SPREAD and CENTER and the sub an
+ * octave down; ORGAN FM's 1+2+3 (three sines: 8' the carrier, 16' and 4' at x0.5 and x2 by their drawbars against
+ * it; 2' and the percussion go) with its vibrato on LFO 1 when that is free. */
+static uint8_t clamp127(int32_t v) { return (uint8_t)(v < 0 ? 0 : v > 127 ? 127 : v); }
+static uint32_t eng_now(uint32_t e)              /* the engine an old one plays as */
+{
+    return e == EN_ORGAN || e == EN_FM ? EN_FM : EN_ANALOG;
+}
+static void snd_convert(uint8_t *p)
+{
+    uint32_t e = p[SP_ENGINE];
+    uint8_t e1 = p[SP_E1], e2 = p[SP_E2], e3 = p[SP_E3], e6 = p[SP_E6];
+    if (e < NENG_ON || e >= NENG)
+        return;
+    if (e == EN_PLUCK) {
+        int32_t d = 55 + (int32_t)e1 * 76 / 130;  /* ptime(D) = 0.05 s x 2^(RING x 7.6/127): the string's ring */
+        int32_t c = 40 + (int32_t)e2 * 2 / 3;
+        snd_engine(p, EN_ANALOG);
+        p[SP_WAVE1] = 0;
+        p[SP_WAVE2] = 1;
+        p[SP_MIX] = 30;
+        p[SP_PW] = clamp127(64 - (int32_t)e3 / 3);
+        p[SP_A] = 0;
+        p[SP_D] = clamp127(d);
+        p[SP_S] = 0;
+        p[SP_R] = p[SP_R] < p[SP_D] ? p[SP_R] : p[SP_D];
+        p[SP_CUT] = clamp127((p[SP_CUT] < c ? p[SP_CUT] : c) - 10);
+        p[SP_FENV] = clamp127(76 + (int32_t)e2 / 5);
+        p[SP_FA] = 0;
+        p[SP_FD] = clamp127(d - 18);
+        p[SP_FS] = 0;
+        p[SP_FR] = p[SP_R];
+    } else if (e == EN_SUPER) {
+        snd_engine(p, EN_ANALOG);
+        p[SP_WAVE1] = W_SUPER;
+        p[SP_MIX] = 0;
+        p[SP_E1] = (uint8_t)(e3 * 3u / 4u);      /* the sub: 0.6 of full there, 0.8 here */
+        p[SP_E5] = e1;
+        p[SP_E6] = e2;
+    } else {                                     /* ORGAN */
+        uint32_t ref = e2 ? e2 : 127u;
+        snd_engine(p, EN_FM);
+        p[SP_ALGO] = 3;
+        p[SP_E1] = 0;                            /* x0.5: 16' */
+        p[SP_E2] = clamp127((int32_t)(e1 * 127u / ref));
+        p[SP_E3] = 64;                           /* no index envelope: the drawbars stay */
+        p[SP_E6] = 3;                            /* x2: 4' */
+        p[SP_E7] = clamp127((int32_t)(e3 * 127u / ref));
+        if (e6 && !p[SP_LPITCH]) {               /* the vibrato: 6.5 Hz, a third of a semitone at the top */
+            p[SP_LSHAPE] = 0;
+            p[SP_LRATE] = 103;
+            p[SP_LPITCH] = (uint8_t)(1u + e6 / 40u);
+        }
+    }
 }
 
 static void snd_load_preset(uint32_t lane, uint32_t idx)   /* the defaults, the engine, then the preset's changes */
@@ -212,6 +295,7 @@ static void snd_load_preset(uint32_t lane, uint32_t idx)   /* the defaults, the 
         snd_engine(s, SPRESET_ENG[idx]);
         for (c = SPRESET_AT[idx]; c < SPRESET_AT[idx + 1u]; c++)
             s[SPRESET_CH[c][0]] = SPRESET_CH[c][1];
+        snd_convert(s);
     }
     snd.preset[lane] = (uint8_t)idx;
 }
@@ -248,13 +332,14 @@ static void snd_check(void)                      /* after a load: version 1 conv
             snd.drum[i][l] = snd.drum[i][l] > DPAR[l].max ? drum_def(i, l) : snd.drum[i][l];
     for (i = 0; i < NSYN; i++) {
         uint8_t *p = snd.syn[i];
+        snd_convert(p);                          /* (before the range check, which would reset it to ANALOG) */
         for (l = 0; l < NSP; l++)
             p[l] = p[l] > SPAR[l].max ? SPAR[l].def : p[l];
         for (l = 0; l < NEP; l++)
             if (p[SP_E1 + l] > ENG_PAR[p[SP_ENGINE]][l].max)
                 p[SP_E1 + l] = ENG_PAR[p[SP_ENGINE]][l].def;
     }
-    for (l = 0; l < NLANES; l++)
+    for (l = 0; l < NSLN; l++)
         snd.preset[l] = (uint8_t)(snd.preset[l] % (l == L_DRUMS ? NKIT : NSPRESET));
 }
 
@@ -262,8 +347,8 @@ static void snd_check(void)                      /* after a load: version 1 conv
 enum { Q_8, Q_16, Q_32, Q_16T, Q_OFF, NQ };
 static const char *const QUANT_NAME[NQ] = {"1/8", "1/16", "1/32", "1/16T", "OFF"};
 static const uint8_t QUANT_TICKS[NQ] = {48, 24, 12, 16, 1};
-enum { CLK_INT, CLK_USB, CLK_TRS, NCLK };
-static const char *const CLOCK_NAME[NCLK] = {"INTERNAL", "USB", "TRS"};
+enum { CLK_INT, CLK_USB, CLK_TRS, CLK_BT, NCLK };   /* = midi_in_take's sources (1 USB, 2 TRS, 3 Bluetooth) */
+static const char *const CLOCK_NAME[NCLK] = {"INTERNAL", "USB", "TRS", "BLUETOOTH"};
 
 #define SET_VER 3u               /* 3: zoom 0..24, four to each doubling: 1..64 bars across (2: 0..6, 1: 0..3 = 8..64) */
 typedef struct {
@@ -272,19 +357,30 @@ typedef struct {
     uint8_t countin, clock, notes_out, key_vel; /* 0/1, CLK_*, 0/1, 1..127 */
     uint8_t lane, drum, oct, zoom;              /* selected lane / drum, octave 0..6 (3 = 0), zoom 0..24 */
     uint8_t cursor, loop_a, loop_b, meter;      /* cursor bar; loop bars [a, b), b <= a: no loop; MT_* (was 0) */
-    uint8_t ch[NLANES];                         /* MIDI channel per lane, 0..15 */
-    uint8_t lvl[NLANES], pan[NLANES], mute[NLANES], solo[NLANES];
+    uint8_t ch[NSLN];                         /* MIDI channel per lane, 0..15 */
+    uint8_t lvl[NSLN], pan[NSLN], mute[NSLN], solo[NSLN];
     /* appended (a shorter, older record leaves these at their defaults) */
     uint8_t dly[4];                             /* the delay: DT_* time, feedback, tone, width (FXP_*) */
-    uint8_t lfx[NLANES][4];                     /* per lane: delay send, drive, crush, lo-fi */
+    uint8_t lfx[NSLN][4];                     /* per lane: delay send, drive, crush, lo-fi */
     uint8_t root, scale, smode, song;           /* scale lock: root 0..11 (C..B), SC_*, SM_*; the library's song
                                                  * number this one is (1..NSONG, 0: none; was 0) */
-    uint8_t arp[NLANES][8];                     /* per lane (synths): ARP_* (dbx_seq.c) */
+    uint8_t arp[NSLN][8];                     /* per lane (synths): ARP_* (dbx_seq.c) */
     uint8_t rev[4];                             /* the reverb: size, damp, width (FXPAR[9..11]), then BUSTED */
-    uint8_t rsend[NLANES];                      /* per lane: reverb send */
-    uint8_t chord[NLANES][8];                   /* per lane (synths): CH_* (chord input, below; 0: OFF) */
-    uint8_t tbl[NLANES][8];                     /* THE TABLE: per lane, its eight slots: a clip index + 1, 0: empty */
+    uint8_t rsend[NSLN];                      /* per lane: reverb send */
+    uint8_t chord[NSLN][8];                   /* per lane (synths): CH_* (chord input, below; 0: OFF) */
+    uint8_t tbl[NSLN][8];                     /* THE TABLE: per lane, slots 1..8: a clip index + 1, 0: empty */
     uint8_t tq, _tr[3];                         /* THE TABLE's launch quantize (TQ_*), spare */
+    uint8_t tbl_hi[NSLN][8];                  /* THE TABLE: per lane, slots 9..16 (appended in v0.5: an older
+                                                 * record loads with them empty). Read both through TBL() */
+    uint8_t bt;                                 /* Bluetooth MIDI on (1) or off (0, the default) */
+    uint8_t uhost;                              /* USB HOST: the port hosts a USB-MIDI controller (1) or is the
+                                                 * computer's (0, the default) */
+    uint8_t keyoff, _bt;                        /* KEY LIGHT (v0.7): 0 every key glows dimly, as the lit ones stand out
+                                                 * (the default, and every older record's 0), 1 only the lit ones.
+                                                 * bt, uhost and keyoff are the unit's, not the song's: a library
+                                                 * load or the demo keeps them (v0.5) */
+    uint8_t tbl_auto[16];                       /* THE TABLE: the AUTO lane's slots 1..16 (v0.6: an older record
+                                                 * loads with them empty). Read through TBL() */
 } set_t;
 /* The reverb's spare byte (0 in every record before v0.3) is the busted flag: the battery ran short and the song
  * was saved for it (dbx_ui.c short_stack), so the next opening deals the BUSTED card first. It is not the song's:
@@ -295,7 +391,8 @@ typedef struct {
 enum { DT_16, DT_8, DT_8D, DT_4, DT_4D, DT_2, NDT };
 static const char *const DT_NAME[NDT] = {"1/16", "1/8", "1/8 DOT", "1/4", "1/4 DOT", "1/2"};
 static const uint8_t DT_SIXTEENTHS[NDT] = {1, 2, 3, 4, 6, 8};
-enum { K_SYNC = K_CHOKE + 1, K_NOTE, K_SCALE, K_SMODE, K_AMODE, K_ARATE, K_AOCT, K_CMODE, K_CTYPE, K_CINV, K_CVOIC };
+enum { K_SYNC = K_ALGO + 1, K_NOTE, K_SCALE, K_SMODE, K_AMODE, K_ARATE, K_AOCT, K_CMODE, K_CTYPE, K_CINV, K_CVOIC,
+       K_PSTYLE, K_PSOUND };
 /* page 1 DELAY (all lanes), page 2 LANE FX (this lane), page 3 REVERB (its send this lane's, the room all lanes') */
 #define NFXPAGE 3u
 static const pdef_t FXPAR[12] = {
@@ -335,8 +432,15 @@ static const pdef_t CHPAR[4] = {
     {"VOICING", NCV - 1, CV_CLOSE, K_CVOIC},
 };
 #define NCHORD 4u                /* notes a chord at most: a lane's own voice and three of the four shared */
-/* THE TABLE (dbx_ui.c, dbx_seq.c tb_tick): eight slots a lane, the launch quantize */
-#define NSLOT 8u
+/* THE TABLE (dbx_ui.c, dbx_seq.c tb_tick): sixteen slots a lane, shown a page of eight at a time; the launch
+ * quantize. Slots 1..8 live in set.tbl where v0.4 stored them, 9..16 in set.tbl_hi at the record's end (stored
+ * formats are append-only), so every slot is reached through TBL(lane, slot) */
+#define NSLOT 16u
+#define NSLOT_PG 8u              /* slots on one page of the grid (and HOME + white keys 1..8) */
+#define TBL(l, s)                                                                                                  \
+    (*((l) >= L_AUTO     ? &set.tbl_auto[(s) % NSLOT]                                                                  \
+       : (s) < NSLOT_PG ? &set.tbl[l][s]                                                                              \
+                        : &set.tbl_hi[l][((s) - NSLOT_PG) % NSLOT_PG]))
 enum { TQ_NOW, TQ_BEAT, TQ_BAR, TQ_2BAR, TQ_4BAR, NTQ };
 static const char *const TQ_NAME[NTQ] = {"NOW", "1 BEAT", "1 BAR", "2 BARS", "4 BARS"};
 static set_t set;
@@ -356,7 +460,7 @@ static void set_defaults(void)
     set.zoom = 8;                               /* 4 bars across */
     set.loop_a = 0;
     set.loop_b = 4;
-    for (l = 0; l < NLANES; l++) {
+    for (l = 0; l < NSLN; l++) {
         set.ch[l] = l == L_DRUMS ? 9u : (uint8_t)(l - 1u);
         set.lvl[l] = 100;
         set.pan[l] = 64;
@@ -370,7 +474,7 @@ static void set_defaults(void)
         set.dly[l] = FXPAR[l].def;
     for (l = 0; l < 3u; l++)
         set.rev[l] = FXPAR[9u + l].def;
-    for (l = 0; l < NLANES * NARP; l++)
+    for (l = 0; l < NSLN * NARP; l++)
         set.arp[l / NARP][l % NARP] = ARPPAR[l % NARP].def;
     set.root = 0;
     set.scale = SC_CHROM;
@@ -393,6 +497,9 @@ static void set_check(void)                     /* every loaded value in range (
     set.countin = set.countin != 0;
     set.clock = clamp_u8(set.clock, 0, NCLK - 1u, CLK_INT);
     set.notes_out = set.notes_out != 0;
+    set.bt = set.bt != 0;
+    set.uhost = set.uhost != 0;
+    set.keyoff = set.keyoff != 0;
     set.key_vel = clamp_u8(set.key_vel, 1, 127, 100);
     set.lane = clamp_u8(set.lane, 0, NLANES - 1u, 0);
     set.drum = clamp_u8(set.drum, 0, NDRUM - 1u, 0);
@@ -406,7 +513,7 @@ static void set_check(void)                     /* every loaded value in range (
     set.cursor = clamp_u8(set.cursor, 0, MAXBARS - 1u, 0);
     set.loop_a = clamp_u8(set.loop_a, 0, MAXBARS - 1u, 0);
     set.loop_b = clamp_u8(set.loop_b, 0, MAXBARS, 4);
-    for (l = 0; l < NLANES; l++) {
+    for (l = 0; l < NSLN; l++) {
         set.ch[l] &= 15u;
         set.lvl[l] = clamp_u8(set.lvl[l], 0, 127, 100);
         set.pan[l] = clamp_u8(set.pan[l], 0, 127, 64);
@@ -426,10 +533,10 @@ static void set_check(void)                     /* every loaded value in range (
     set.smode = clamp_u8(set.smode, 0, NSM - 1u, SM_FOLD);
     set.meter = clamp_u8(set.meter, 0, NMETER - 1u, MT_44);
     set.song = clamp_u8(set.song, 0, 17, 0);
-    for (l = 0; l < NLANES; l++)
+    for (l = 0; l < NSLN; l++)
         for (i = 0; i < NARP; i++)
             set.arp[l][i] = clamp_u8(set.arp[l][i], 0, ARPPAR[i].max, ARPPAR[i].def);
-    for (l = 0; l < NLANES; l++) {               /* (the table's slots are checked against the clips: model_fix) */
+    for (l = 0; l < NSLN; l++) {                 /* (the table's slots are checked against the clips: model_fix) */
         uint8_t *c = set.chord[l];
         for (i = 0; i < 4u; i++)
             c[i] = clamp_u8(c[i], 0, CHPAR[i].max, CHPAR[i].def);
@@ -498,7 +605,7 @@ static const uint8_t CT_SEMI[NCT][4] = {{0, 4, 7, 0xFF}, {0, 4, 7, 11}, {0, 2, 7
 
 static int chord_on(uint32_t lane)
 {
-    return lane != L_DRUMS && lane < NLANES && set.chord[lane][CH_MODE] != CM_OFF && snd.syn[lane - 1u][SP_MODE];
+    return lane != L_DRUMS && lane < NSLN && set.chord[lane][CH_MODE] != CM_OFF && snd.syn[lane - 1u][SP_MODE];
 }
 
 static uint32_t scale_up(uint32_t note, uint32_t steps)   /* the scale's note `steps` degrees above note */
@@ -590,6 +697,7 @@ typedef struct {
     place_t pl[NLANES][NPLACE];
 } arr_t;
 static arr_t arr;
+#define ARR_V5_SIZE (4u + NSLN * NPLACE * sizeof(place_t))   /* the record before the AUTO lane */
 static volatile uint8_t arr_gen;  /* bumped on every arrangement edit: the ISR looks its placements up again */
 static uint32_t model_gen;        /* bumped on every clip or arrangement edit: the screens' signatures include it */
 
@@ -632,7 +740,7 @@ static int clip_users(uint32_t c)                /* placements and THE TABLE's s
         for (i = 0; i < NPLACE; i++)
             n += arr.pl[l][i].clip == c + 1u;
         for (i = 0; i < NSLOT; i++)              /* (a clip only a slot holds is kept: recorded into a slot) */
-            n += set.tbl[l][i] == c + 1u;
+            n += TBL(l, i) == c + 1u;
     }
     return n;
 }
@@ -704,9 +812,11 @@ static int clip_add(uint32_t c, uint32_t tick, uint32_t key, uint32_t vel, uint3
     uint32_t i;
     if (tick >= (uint32_t)k->bars * TPB)
         return -1;
-    if (k->lane == L_DRUMS)
+    if (k->lane == L_DRUMS || k->lane == L_AUTO)
         for (i = 0; i < k->n; i++)
             if (k->ev[i].vel && k->ev[i].tick == tick && k->ev[i].key == key) {
+                if (k->lane == L_AUTO)           /* (an AUTO event's value is its len) */
+                    k->ev[i].len = (uint16_t)len;
                 k->ev[i].vel = (uint8_t)vel;
                 dirty |= DIRTY_CLIP(c); model_gen++;
                 return (int)i;
@@ -762,9 +872,13 @@ static void clip_check(clip_t *k)
     }
     for (i = 0; i < k->n; i++) {
         ev_t *e = &k->ev[i];
-        if (e->tick >= bars * TPB_MAX || e->vel > 127u || (k->lane == L_DRUMS ? e->key >= NDRUM : e->key > 127u))
+        if (e->tick >= bars * TPB_MAX || e->vel > 127u ||
+            (k->lane == L_DRUMS ? e->key >= NDRUM : k->lane == L_AUTO ? e->key >= NAUTO : e->key > 127u))
             e->vel = 0;                          /* dropped at the next compaction */
-        if (k->lane != L_DRUMS && (e->len < 1u || e->len > bars * TPB_MAX))
+        if (k->lane == L_AUTO) {                 /* its value + 1 */
+            if (e->len < 1u || e->len > AUTO_MAX[e->key % NAUTO] + 1u)
+                e->vel = 0;
+        } else if (k->lane != L_DRUMS && (e->len < 1u || e->len > bars * TPB_MAX))
             e->len = T16;
     }
     k->used = 1;
@@ -799,8 +913,12 @@ static void model_load(void)                     /* defaults, then each record o
             memset(&clips[s * CLIPS_PER_SLOT], 0, CLIPS_PER_SLOT * sizeof(clip_t));
     for (c = 0; c < NCLIPS; c++)
         clip_check(&clips[c]);
-    if (store_load(SLOT_ARR, APP_ID, &arr, sizeof arr) != (int32_t)sizeof arr)
-        memset(&arr, 0, sizeof arr);
+    {                                            /* v0.5's record has five lanes: the AUTO lane's placements, appended
+                                                  * at its end, load empty (model_defaults zeroed them) */
+        int32_t n = store_load(SLOT_ARR, APP_ID, &arr, sizeof arr);
+        if (n != (int32_t)sizeof arr && n != (int32_t)ARR_V5_SIZE)
+            memset(&arr, 0, sizeof arr);
+    }
     model_fix();
     dirty = 0;
 }
@@ -821,9 +939,9 @@ static void model_fix(void)                      /* the clips and placements mad
         }
     for (l = 0; l < NLANES; l++)                 /* a slot must hold a live clip of its lane */
         for (i = 0; i < NSLOT; i++) {
-            c = set.tbl[l][i];
+            c = TBL(l, i);
             if (c && (c > NCLIPS || !clips[c - 1u].used || clips[c - 1u].lane != l))
-                set.tbl[l][i] = 0;
+                TBL(l, i) = 0;
         }
     for (c = 0; c < NCLIPS; c++)                 /* a clip no placement or slot shows is free */
         if (clips[c].used && !clip_users(c))
@@ -856,8 +974,34 @@ static int model_save(void)                      /* everything that changed; 0 =
 }
 
 /* --------------------------------------------------------- a new song --- */
-/* HOME+EDIT twice: every clip and placement gone, the loop back to bars 1..4, the cursor home. The sounds, the
- * mixer, the tempo and Global's settings stay. Nothing is stored until SAVE (the whole project is marked to be), so a
+/* the mixer and the FX as a new song has them (the Mixer and FX views' HOME+EDIT twice, and song_new) */
+static void mix_reset(void)                      /* every lane's level, pan, mute and solo */
+{
+    uint32_t l;
+    for (l = 0; l < NSLN; l++) {
+        set.lvl[l] = 100;
+        set.pan[l] = 64;
+        set.mute[l] = set.solo[l] = 0;
+    }
+}
+static void fx_reset(void)                       /* the delay, the reverb, every lane's FX and sends */
+{
+    uint32_t l;
+    for (l = 0; l < NSLN; l++) {
+        set.lfx[l][0] = FXPAR[4].def;
+        set.lfx[l][1] = FXPAR[5].def;
+        set.lfx[l][2] = FXPAR[6].def;
+        set.lfx[l][3] = FXPAR[7].def;
+        set.rsend[l] = FXPAR[8].def;
+    }
+    for (l = 0; l < 4u; l++)
+        set.dly[l] = FXPAR[l].def;
+    for (l = 0; l < 3u; l++)
+        set.rev[l] = FXPAR[9u + l].def;
+}
+
+/* Every clip and placement gone, the loop back to bars 1..4, the cursor home (song_new below starts the rest over
+ * too; lib_load fills its song in after this). Nothing is stored until SAVE (the whole project is marked to be), so a
  * song cleared by mistake is still in flash until then. The clips are emptied first: a block may be reading them */
 static void song_clear(void)
 {
@@ -869,6 +1013,8 @@ static void song_clear(void)
         for (i = 0; i < NPLACE; i++)
             arr.pl[l][i].clip = 0;
     memset(set.tbl, 0, sizeof set.tbl);          /* THE TABLE's slots: the clips they held are gone */
+    memset(set.tbl_hi, 0, sizeof set.tbl_hi);
+    memset(set.tbl_auto, 0, sizeof set.tbl_auto);
     for (c = 0; c < NCLIPS; c++)
         clips[c].used = 0;
     arr_gen++;
@@ -878,6 +1024,37 @@ static void song_clear(void)
     set.cursor = 0;
     set.song = 0;                                /* (not a library song until it is stored as one) */
     dirty = ~0u >> 13;                           /* all of it, for SAVE */
+}
+
+/* HOME+EDIT twice, or NEW SONG in the loader: a new song is a new song, so nothing of the last one carries over into
+ * it: no clips, the sounds back to the defaults (the drum kit, BASS, LEAD, PAD, PLUCK), the mixer and the FX at their
+ * defaults, 120 BPM in 4/4 with no swing, scale lock, arps and chords off, THE TABLE empty. The unit's own setup
+ * stays (as for the demo): the MIDI channels, clock source, notes out, key velocity, count-in, Bluetooth, USB host,
+ * the metronome, the octave and the zoom. The performance FX are turned off by the caller (dbx_pfx.c). */
+static void song_new(void)
+{
+    uint8_t ch[NSLN], keep[11] = {set.clock, set.notes_out, set.key_vel, set.countin, set.BUSTED, set.bt, set.uhost,
+                                    set.metro, set.oct, set.zoom, set.keyoff};
+    song_clear();                                /* (the clips emptied first, as a block may be reading them) */
+    memcpy(ch, set.ch, sizeof ch);
+    set_defaults();
+    memcpy(set.ch, ch, sizeof ch);
+    set.clock = keep[0];
+    set.notes_out = keep[1];
+    set.key_vel = keep[2];
+    set.countin = keep[3];
+    set.BUSTED = keep[4];
+    set.bt = keep[5];
+    set.uhost = keep[6];
+    set.metro = keep[7];
+    set.oct = keep[8];
+    set.zoom = keep[9];
+    set.keyoff = keep[10];
+    meter_now();
+    snd_defaults();
+    arr_gen++;
+    model_gen++;
+    dirty = ~0u >> 13;
 }
 
 /* ------------------------------------------------------------- the demo --- */
@@ -891,7 +1068,8 @@ static void demo_song(void)
     static const uint8_t MEL[10][3] = {{0, 69, 2}, {2, 72, 2}, {4, 76, 4}, {10, 74, 2}, {12, 72, 2},
                                        {16, 71, 2}, {18, 72, 2}, {20, 74, 6}, {28, 72, 2}, {30, 69, 2}};
     static const uint8_t PAD[2][3] = {{57, 60, 64}, {53, 57, 60}};
-    uint8_t ch[NLANES], keep[5] = {set.clock, set.notes_out, set.key_vel, set.countin, set.BUSTED};
+    uint8_t ch[NSLN], keep[8] = {set.clock, set.notes_out, set.key_vel, set.countin, set.BUSTED, set.bt, set.uhost,
+                                   set.keyoff};
     int c;
     uint32_t i, k;
     memcpy(ch, set.ch, sizeof ch);
@@ -903,6 +1081,9 @@ static void demo_song(void)
     set.key_vel = keep[2];
     set.countin = keep[3];
     set.BUSTED = keep[4];
+    set.bt = keep[5];
+    set.uhost = keep[6];
+    set.keyoff = keep[7];
     set.bpm = 112;
     set.metro = 0;
     set.loop_a = 0;
@@ -956,7 +1137,7 @@ static void demo_song(void)
         static const uint8_t ROWS[4] = {0x03, 0x0B, 0x1F, 0x18};   /* bit l: lane l plays in the row */
         for (k = 0; k < 4u; k++)
             for (i = 0; i < NLANES; i++)
-                set.tbl[i][k] = (uint8_t)(ROWS[k] >> i & 1u ? arr.pl[i][0].clip : 0u);
+                TBL(i, k) = (uint8_t)(ROWS[k] >> i & 1u ? arr.pl[i][0].clip : 0u);
     }
     arr_gen++;
     model_gen++;
@@ -1325,7 +1506,7 @@ static void lr_read_into(void *dst, uint32_t have)   /* a u16 length, then that 
  * Nothing is stored until SAVE. */
 static int lib_load(uint32_t k)
 {
-    uint8_t ch[NLANES], keep[6], b[4];
+    uint8_t ch[NSLN], keep[9], b[4];
     uint32_t i, n, nl[NLANES], c;
     if (!lib_scanned)
         lib_scan();
@@ -1346,6 +1527,9 @@ static int lib_load(uint32_t k)
     keep[3] = set.countin;
     keep[4] = set.oct;
     keep[5] = set.BUSTED;
+    keep[6] = set.bt;
+    keep[7] = set.uhost;
+    keep[8] = set.keyoff;
     song_clear();                                /* the clips emptied first: a block may be reading them */
     model_defaults();
     lr_read_into(&set, sizeof set);
@@ -1356,6 +1540,9 @@ static int lib_load(uint32_t k)
     set.countin = keep[3];
     set.oct = keep[4];
     set.BUSTED = keep[5];
+    set.bt = keep[6];
+    set.uhost = keep[7];
+    set.keyoff = keep[8];
     set_check();
     set.song = (uint8_t)k;
     meter_now();

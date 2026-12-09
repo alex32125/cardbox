@@ -48,16 +48,20 @@
 #include "panel.c"
 
 /* ------------------------------------------------------- USB, MIDI --- */
+#define FELUCCA_USB_HOST 1       /* the port can host a USB-MIDI controller (usb_host.c; never in the loader) */
+#define FELUCCA_USB_HOST_NAME 1  /* ... and read its name */
 #include "usb.c"
 #if FELUCCA_UART
 #include "midi_uart.c"
 #endif
 #include "midi.c"
+#include "uhost.c"              /* the USB host for the app (platform.h uhost_*) */
 
 /* ------------------------------------------------- audio, flash, update --- */
 #include "../app/app.h"
 #include "audio.c"
 #if FELUCCA_FLASH
+#define FL_UID                   /* the flash's unique ID reader (Bluetooth's address, ble.c) */
 #include "fm1_flash.h"
 #include "storage_hw.c"
 #include "store.c"               /* records for the app: A/B copies with a CRC in the store area */
@@ -66,6 +70,10 @@
 #include "ota.c"
 #include "ota_hw.c"
 #endif
+
+/* -------------------------------------------------------- Bluetooth --- */
+#include "fm1_ble.h"
+#include "ble.c"                 /* Bluetooth MIDI on the own BLE stack (firmware/ble/), off until the app asks */
 
 /* ------------------------------------------------------------- app --- */
 #include "../app/app.c"

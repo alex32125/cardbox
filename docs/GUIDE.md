@@ -43,7 +43,9 @@ The lanes are suits: the **joker** (gold) is DRUMS, then **spades, hearts, diamo
 
 1. **Hear the demo:** HOME+ARP opens SONGS; on DEMO SONG press EDIT, then EDIT again within 3 s. Press PLAY. This
    replaces the song in memory, so save your own first if it matters (SAVE, then SAVE again).
-2. **Start fresh:** HOME+EDIT twice clears the song (your sounds and mixer stay).
+2. **Start fresh:** HOME+EDIT twice starts a new song: no clips, and the sounds, mixer and FX back to their
+   defaults, so every song starts from the same place. (In the Mixer or FX view, HOME+EDIT twice resets only that
+   view.)
 3. **Drums:** with the DRUMS lane selected (ALGO), press **REC** then **PLAY**, and play the pads. Hits are
    quantized and written as a clip at the cursor. Press PLAY again to stop.
 4. **Bass:** ALGO to SYN 1, press EDIT and pick a sound with PRESETS (try FM BASS), go back with HOME, and record
@@ -173,8 +175,20 @@ let go and the FX stay on (the bar's lower edge turns gold) until you turn them 
 | 3 | STOP | Tape stop: the mix slows to a halt (1.5 s at the bottom, 0.1 s at the top). Back to 0 spins it up. |
 | 4 | THROW | Sends everything into the delay and turns its feedback up for a wash. Back to 0 and it rings out. |
 
-The song keeps running underneath, so letting go lands on the beat. They are not saved and are not recorded:
-a take records the notes you play.
+The song keeps running underneath, so letting go lands on the beat. They are not saved, and a take on a sound lane
+records only the notes you play. To keep the moves, use the AUTO lane (below).
+
+### The AUTO lane: automating the FX and levels
+
+The sixth lane (the violet one under SYN 4) holds the moves of the four performance FX and the five lane levels.
+
+- **Record moves:** select the AUTO lane (ALGO), press REC and PLAY, then hold HOME and turn the knobs (or turn a
+  lane's level in the Mixer). The moves are written into an AUTO clip as the song plays, like a take.
+- **Draw them in:** press SEQ on the AUTO lane with the song stopped. KNOB 1 picks what to automate (GLITCH,
+  FILTER, STOP, THROW, or a lane's level), SELECT moves the cursor, KNOB 2 sets the value at the cursor, and any key
+  adds or removes a lock there. A value holds until the next lock.
+- **Play:** the clip moves the FX and levels as it plays, and they go back to your knobs when you stop. Turning a
+  knob by hand always wins while you turn it. AUTO clips loop, copy and launch from THE TABLE like any other.
 
 ## 7. More to explore
 

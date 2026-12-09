@@ -98,6 +98,25 @@ p("JAZZ ORG", "ORGAN", on(4, E1=127, E2=127, E3=0, E4=0, E5=84, E6=64, A=0, D=0,
                           FENV=64))
 N_OLD = len(P)
 
+# A style label for each preset, for the Sound view's PRESET page (a list to browse by style: BASS, LEAD, ...). The
+# first 13 are labelled one by one; the rest by their section above (the ranges in the comments there). Labels are
+# up to 5 letters (a chip's face) and the numbers of the styles are not stored: only a preset's number is.
+STYLES = ["BASS", "LEAD", "PAD", "KEYS", "PLUCK", "BELL", "ORGAN", "SUPER", "FX"]
+STYLE_OLD = ["BASS", "LEAD", "PAD", "PLUCK", "KEYS", "KEYS", "BELL", "BASS", "PLUCK", "PLUCK", "SUPER", "ORGAN",
+             "ORGAN"]
+STYLE_RANGES = [(13, "BASS"), (31, "LEAD"), (49, "PAD"), (65, "KEYS"), (77, "PLUCK"), (89, "BELL"), (99, "ORGAN"),
+                (108, "SUPER"), (116, "FX")]   # (first preset, style)
+
+
+def style_of(i):
+    if i < N_OLD:
+        return STYLE_OLD[i]
+    st = None
+    for first, name in STYLE_RANGES:
+        if i >= first:
+            st = name
+    return st
+
 # common shapes for the new ones
 OPEN = dict(CUT=127, RES=0, FENV=64)                        # the filter out of the way
 HOLD = dict(A=0, D=0, S=127)                                # an organ-like gate
@@ -367,6 +386,10 @@ def main():
     out.append(f"#define NSPRESET_OLD {N_OLD}u        /* the first ones, from before 128 (tests: unchanged) */")
     out.append("static const char *const SPRESET_NAME[NSPRESET] = {\n" +
                rows([f'"{n}"' for n, _, _ in P], 8) + "};")
+    out.append(f"#define NSTYLE {len(STYLES)}u        /* style 0 of the PRESET page is ALL; these are 1..NSTYLE */")
+    out.append("static const char *const STYLE_NAME[NSTYLE] = {" + ", ".join(f'"{n}"' for n in STYLES) + "};")
+    out.append("static const uint8_t SPRESET_STYLE[NSPRESET] = {   /* 1..NSTYLE: the style of each preset (STYLE_NAME + 1) */\n" +
+               rows([str(STYLES.index(style_of(i)) + 1) for i in range(len(P))], 16) + "};")
     out.append("static const uint8_t SPRESET_ENG[NSPRESET] = {\n" + rows([ENGINE_C[e] for _, e, _ in P], 8) + "};")
     out.append("static const uint16_t SPRESET_AT[NSPRESET + 1u] = {\n" + rows([str(a) for a in at], 16) + "};")
     out.append("static const uint8_t SPRESET_CH[][2] = {   /* (parameter, value), each preset's from SPRESET_AT */\n"

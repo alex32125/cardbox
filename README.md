@@ -8,7 +8,7 @@
 </p>
 
 <p align="center">
-  <img alt="version 0.4" src="https://img.shields.io/badge/version-0.4-e2262e?style=flat-square">
+  <img alt="version 0.5" src="https://img.shields.io/badge/version-0.5-e2262e?style=flat-square">
   <img alt="status: early beta" src="https://img.shields.io/badge/status-early%20beta-e8ba4a?style=flat-square">
   <img alt="licence GPL-3.0" src="https://img.shields.io/badge/licence-GPL--3.0-125c3e?style=flat-square">
   <img alt="for the M-VAVE FM-1" src="https://img.shields.io/badge/for-M--VAVE%20FM--1-e8ba4a?style=flat-square">
@@ -16,13 +16,13 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/alex32125/cardbox/releases/download/v0.4/cardbox_v0.4.fwsc"><img alt="Download the firmware, v0.4 beta" src="https://img.shields.io/badge/download%20firmware-v0.4%20beta-e2262e?style=for-the-badge"></a>
-  <a href="https://github.com/alex32125/cardbox/releases/tag/v0.4"><img alt="Release notes for v0.4" src="https://img.shields.io/badge/release%20notes-v0.4-125c3e?style=for-the-badge"></a><br>
-  <sub>⬇️ <a href="https://github.com/alex32125/cardbox/releases/download/v0.4/cardbox_v0.4.fwsc"><code>cardbox_v0.4.fwsc</code></a> · 596 KB · early beta</sub>
+  <a href="https://github.com/alex32125/cardbox/releases/download/v0.5/cardbox_v0.5.fwsc"><img alt="Download the firmware, v0.5 beta" src="https://img.shields.io/badge/download%20firmware-v0.5%20beta-e2262e?style=for-the-badge"></a>
+  <a href="https://github.com/alex32125/cardbox/releases/tag/v0.5"><img alt="Release notes for v0.5" src="https://img.shields.io/badge/release%20notes-v0.5-125c3e?style=for-the-badge"></a><br>
+  <sub>⬇️ <a href="https://github.com/alex32125/cardbox/releases/download/v0.5/cardbox_v0.5.fwsc"><code>cardbox_v0.5.fwsc</code></a> · 596 KB · early beta</sub>
 </p>
 
 > [!WARNING]
-> **Version 0.4: early beta.** Cardbox is young. Expect rough edges and changes between versions, and back up
+> **Version 0.5: early beta.** Cardbox is young. Expect rough edges and changes between versions, and back up
 > anything you care about. Read [Safety](#%EF%B8%8F-safety) before you install it on your FM-1: the unit has one
 > firmware bank and no recovery button. Found a bug? [Open an issue](https://github.com/alex32125/cardbox/issues). 🙏
 
@@ -57,7 +57,7 @@ when you get home you rebuild the whole thing in your DAW. Cardbox skips all tha
 | 🔁 **Loop and overdub** | Set a loop range and keep layering, pass after pass, like loop recording in a DAW. |
 | ↩️ **Undo the last take** | Tap REC twice. The arrangement and every clip the take touched go back exactly as they were. |
 | ✂️ **Real clip editing** | Copy, paste (linked or unique), move, resize, split and glue clips. Then dive into a note-card step editor, a piano roll or a drum grid. |
-| 🔌 **Plays nicely with your DAW** | It sends or follows MIDI clock, start/stop and song position over USB or TRS. Each lane sends its notes on **its own MIDI channel**, so your DAW records drums and four synths onto separate tracks in one pass. |
+| 🔌 **Plays nicely with your DAW** | It sends or follows MIDI clock, start/stop and song position over USB, TRS or Bluetooth. Each lane sends its notes on **its own MIDI channel**, so your DAW records drums and four synths onto separate tracks in one pass. |
 | 🎹 **Arp-aware takes** | Takes record the chord you held, not the arp's notes, so you can change the arp later and the clip follows. Your DAW still receives what the arp plays. |
 
 <p align="center">
@@ -66,6 +66,38 @@ when you get home you rebuild the whole thing in your DAW. Cardbox skips all tha
 
 So you can **sketch a whole song on the couch**, plug in, press play, and it's in your DAW as five clean MIDI
 tracks, in time. 🎉
+
+## 🆕 New in 0.5: the Connections update
+
+<p align="center">
+  <img src="docs/screenshots/28_bluetooth.png" alt="Global: Bluetooth on, a computer connected" width="32%">
+  <img src="docs/screenshots/29_usb_host.png" alt="Global: a MiniLab 3 connected over USB HOST" width="32%">
+  <img src="docs/screenshots/27_table_16_rows.png" alt="THE TABLE, slots 9 to 16" width="32%">
+</p>
+
+- **Bluetooth MIDI (Global: BLUETOOTH).** Off until you turn it on. Your FM-1 shows up as **Cardbox XXXX** on a
+  Mac, an iPhone or iPad, or a Windows BLE-MIDI host, with no pairing. Notes and clock go both ways, like USB, and
+  **MIDI CLOCK BLUETOOTH** follows the other side's clock.
+- **Play it from a Bluetooth keyboard (Global: BT DEVICE).** Put the cursor on BT DEVICE, turn a knob to the
+  keyboard's name, and it connects. Devices that insist on pairing aren't supported yet.
+- **Play it from a USB controller (Global: USB HOST).** Plug a class-compliant USB-MIDI controller, like a
+  MiniLab 3, into the FM-1 and play the selected lane from it. The FM-1 can't power the controller, so put both on a
+  **powered USB hub** or a powered OTG adapter. While USB HOST is on there's no computer on the port (no DAW, no
+  update over USB). Plugged into a computer at power-on, Cardbox stays its device, so updates always get in.
+- **THE TABLE has 16 rows.** Two pages of eight: SELECT past row 8 turns the page, and HOME + a white key launches
+  the row on the page you see. Songs from 0.4 keep their eight rows.
+- **Safe radio:** if the firmware ever crashes with Bluetooth on, the next start leaves it off and tells you, so a
+  radio problem can't lock up your FM-1.
+- **Browse sounds by style (Sound: PRESET page).** Every synth preset has a style (BASS, LEAD, PAD, KEYS, PLUCK, BELL,
+  ORGAN, SUPER, FX). KNOB 1 picks the style, KNOB 2 steps through its list, and the PRESETS knob now stays inside the
+  style: a supersaw is followed by the next supersaw, not by whatever number comes next.
+- **The envelope pages draw the envelope.** AMP, FILT and MOD ENV show the attack, decay, sustain and release as a shape
+  above the four knobs' numbers.
+- **Keys that glow (Global: KEY LIGHT).** Every note key now glows dimly so you can find the keyboard in the dark;
+  LIT ONLY gives the old look back.
+- **Clear a bar (Clip view: HOME+SCL twice).** Empties the bar under the cursor; the rest of the clip stays.
+- **One note of a chord (Clip view: HOME+ALGO).** The knobs edit the whole chord at the cursor as one, or just one
+  of its notes (a longer bass note under a chord, the top note up a third).
 
 ## 🆕 New in 0.4
 
@@ -127,8 +159,9 @@ keys); a piano roll; a drum grid; quantize, swing (50–75 %), count-in and a me
 <p align="center"><img src="docs/images/strip_sound.png" alt="FM engine, supersaw, organ drawbars, drum sweep" width="100%"></p>
 
 **Sound:**
-- **5 synth engines:** ANALOG (two oscillators with sync and ring modulation), FM, PLUCK (a Karplus-Strong string),
-  SUPERSAW and ORGAN (drawbars with percussion).
+- **2 synth engines, everything on a page:** ANALOG, a subtractive synth (two oscillators with sync, ring
+  modulation, a sub and a SUPER seven-saw wave), and FM, three operators in four algorithms (stack, branch, pair,
+  additive).
 - **Filter:** a resonant filter with four modes and drive.
 - **Modulation:** three envelopes and two LFOs.
 - **Voices:** mono with glide, or up to 4-voice poly from 8 shared voices.
@@ -146,7 +179,10 @@ keys); a piano roll; a drum grid; quantize, swing (50–75 %), count-in and a me
 - **Scale lock:** SNAP or FOLD, so every key plays in key.
 - **Chords:** one key plays a chord from the scale or a learned shape.
 - **Performance FX:** GLITCH, FILTER, STOP and THROW on the whole mix, from HOME + the four knobs.
-- **THE TABLE:** a launch view for playing clips live and recording the performance into the arrangement.
+- **Automation:** an AUTO lane whose clips move the performance FX and the lane levels: record HOME + knob moves or
+  draw step locks, then loop, copy and launch them like any clip.
+- **THE TABLE:** a 16-row launch view for playing clips live and recording the performance into the arrangement.
+- **Connections:** MIDI over USB, TRS and Bluetooth, Bluetooth keyboards, and USB controllers through a powered hub.
 - **The MASTER pot:** an output level that never clicks.
 
 Want the full tour? There's a **[player's guide](docs/GUIDE.md)** (your first loop in two minutes, plus reverb
@@ -172,18 +208,18 @@ sh web/emu/build.sh && python3 -m http.server -d build/emu 8000   # then open ht
 
 **2. On your FM-1 (early beta):** read [Safety](#%EF%B8%8F-safety) first, then:
 
-1. **Download** [`cardbox_v0.4.fwsc`](https://github.com/alex32125/cardbox/releases/download/v0.4/cardbox_v0.4.fwsc)
-   from the [v0.4 release](https://github.com/alex32125/cardbox/releases/tag/v0.4). Its SHA-256 is in
+1. **Download** [`cardbox_v0.5.fwsc`](https://github.com/alex32125/cardbox/releases/download/v0.5/cardbox_v0.5.fwsc)
+   from the [v0.5 release](https://github.com/alex32125/cardbox/releases/tag/v0.5). Its SHA-256 is in
    `SHA256SUMS.txt` next to it.
 2. **Install** it over USB (needs `pip3 install mido python-rtmidi`):
 
    ```sh
-   python3 tools/fm1_install.py cardbox_v0.4.fwsc
+   python3 tools/fm1_install.py cardbox_v0.5.fwsc
    ```
 
-3. The opening shows **v0.4** when it starts. That's Cardbox! 🃏
+3. The opening shows **v0.5** when it starts. That's Cardbox! 🃏
 
-Prefer to build it yourself? `./build.sh --release 0.4` makes the same package (see [Build from source](#%EF%B8%8F-build-from-source)).
+Prefer to build it yourself? `./build.sh --release 0.5` makes the same package (see [Build from source](#%EF%B8%8F-build-from-source)).
 
 Changed your mind? `python3 tools/fm1_install.py --stock` puts M-VAVE's official firmware back.
 

@@ -45,7 +45,8 @@ static void pfx_encoders(int32_t *kd)
         pfx_kf = 4u;
         app_redraw = 1;
     }
-    pfx_arm = (uint8_t)(held || pfx_any());      /* the buffer fills while a slice could be wanted */
+    pfx_arm = (uint8_t)(held || pfx_any() || (sq.playing && auto_gs()));   /* the buffer fills while a slice could
+                                                  * be wanted (an AUTO clip with GLITCH or STOP in the song too) */
     if (!held)
         return;
     for (k = 0; k < 4u; k++) {
@@ -59,6 +60,7 @@ static void pfx_encoders(int32_t *kd)
         default: v = clampi(v + d * 3, 0, 127); break;
         }
         pfxv[k] = (uint8_t)v;
+        auto_live(k, (uint32_t)v);               /* (the hand wins over the AUTO lane; REC on it: written) */
         pfx_kf = (uint8_t)k;
         ui.combo_used = 1;                       /* a combination: HOME's release does nothing more */
         if (ui.help || !pfx_shown) {
@@ -71,6 +73,23 @@ static void pfx_encoders(int32_t *kd)
 }
 
 static int pfx_panel(void) { return pfx_shown && panel_held(B_HOME); }
+
+static int auto_gs(void)                          /* an AUTO clip in the song sets GLITCH or STOP (cached by model_gen) */
+{
+    static uint32_t gen = 0xFFFFFFFFu;
+    static uint8_t has;
+    uint32_t c, i;
+    if (gen != model_gen) {
+        gen = model_gen;
+        has = 0;
+        for (c = 0; c < NCLIPS && !has; c++)
+            if (clips[c].used && clips[c].lane == L_AUTO)
+                for (i = 0; i < clips[c].n; i++)
+                    if (clips[c].ev[i].vel && (clips[c].ev[i].key == AT_GLITCH || clips[c].ev[i].key == AT_STOP))
+                        has = 1;
+    }
+    return has;
+}
 
 static void pfx_value(char *b, uint32_t k)       /* what a chip shows */
 {

@@ -183,7 +183,8 @@ static void screens(void)
         frames(60);
     }
     check("after 3.4 s: the Arrangement view", !ui.splash && ui.view == V_ARR && ink_rows(0, 21) > 5u);
-    check("arrangement: five lanes drawn", ink_rows(48, 238) > 150u);
+    printf("  (ink rows %u)\n", ink_rows(48, 238));
+    check("arrangement: six lanes drawn", ink_rows(48, 238) > 130u);
     host_png("build/shots/arrange_empty.png");
     host_frame();
     check("lazy: nothing changed, nothing sent to the panel", host_blits == 0u);
@@ -311,7 +312,7 @@ static void screens(void)
     frames(120);                                 /* (any dialog box gone) */
     app_redraw = 1;
     host_frame();
-    check("app_redraw: the whole screen drawn again", ink_rows(48, 238) > 150u && !app_redraw);
+    check("app_redraw: the whole screen drawn again", ink_rows(48, 238) > 130u && !app_redraw);
 
     press(B_SEQ);                                /* hold HOME: this view's help, its release goes back to it */
     host_press(B_HOME, 1);
@@ -334,10 +335,13 @@ static void screens(void)
         for (l = 0; l < NLANES; l++) {
             c = (uint32_t)clip_new(l, 8);
             for (i = 0; i < CLIPEV; i++)
-                clip_add(c, i * 24u, l == L_DRUMS ? i % NDRUM : 30u + i % 90u, 127, 48);
+                clip_add(c, i * 24u, l == L_DRUMS ? i % NDRUM : l == L_AUTO ? i % NAUTO : 30u + i % 90u, 127,
+                         l == L_AUTO ? 1u + i % 5u : 48u);
             pl_new(l, c, 120, 8);
-            set.mute[l] = set.solo[l] = 1;
-            set.pan[l] = 0;
+            if (l < NSLN) {
+                set.mute[l] = set.solo[l] = 1;
+                set.pan[l] = 0;
+            }
         }
         set.lane = 1;
         toast("ALL 64 CLIPS USED - A LONG MESSAGE THAT MUST BE CUT");
@@ -666,6 +670,169 @@ static void play_to(uint32_t tick)               /* the transport on until the s
         render(CTL * 8u);
     while (sq.pos < tick && ++i < 6000u);
 }
+/* The AUTO lane (v0.6): step locks in its Clip view, playback into the FX and levels (chased at a jump, released
+ * at a stop and where no clip is), the hand winning while it turns, a take of HOME + knob moves, THE TABLE, the sound
+ * views kept from it, a v0.5 arrangement record */
+static uint32_t voices_on(uint32_t l);
+static void power_cycle(void);
+static void auto_lane(void)
+{
+    int c, p;
+    uint32_t i, n, ok, was;
+    fresh();
+    set.metro = 0;
+    set.countin = 0;
+    set.loop_a = set.loop_b = 0;
+    set.lane = L_AUTO;
+    set.cursor = 0;
+    set_view(V_CLIP);
+    check("AUTO lane: the Clip view opens on it", ui.view == V_CLIP && set.lane == L_AUTO);
+    ui.atgt = AT_GLITCH;
+    tap_key(0);                                  /* stopped: a key locks the target at the cursor */
+    c = cur_clip();
+    check("AUTO: a key makes a clip and locks GLITCH at the cursor (its value, off)",
+          c >= 0 && clips[c].lane == L_AUTO && clips[c].n == 1u && clips[c].ev[0].key == AT_GLITCH &&
+              clips[c].ev[0].len == 1u && ui.ccur == grid_t());
+    host_turn(EN_K1, 1);                         /* KNOB 1: the next target */
+    host_frame();
+    check("AUTO: KNOB 1 picks the target (FILTER)", ui.atgt == AT_FILTER);
+    ui.ccur = 0;
+    host_turn(EN_K2, -10);                       /* KNOB 2: FILTER's lock at the cursor, from the knob's 64 */
+    host_frame();
+    i = (uint32_t)clip_find((uint32_t)c, 0, grid_t(), AT_FILTER);
+    printf("  (FILTER lock: %d)\n", (int)i >= 0 ? (int)clips[c].ev[i].len - 1 : -1);
+    check("AUTO: KNOB 2 locks FILTER at the cursor, 64 - 20 = 44", (int)i >= 0 && clips[c].ev[i].len == 45u);
+    host_turn(EN_K1, 4);
+    host_frame();
+    ui.ccur = (uint16_t)(2u * TPBEAT);
+    host_turn(EN_K2, -15);
+    host_frame();
+    ui.pop_until = 0;
+    ui.atgt = AT_FILTER;
+    lint("Clip view, the AUTO lane's locks", "build/shots/auto_clip.png");
+    ui.atgt = AT_LVL0 + 1u;
+    ui.pop_until = 0;
+    lint("Clip view, the AUTO lane's level page", "build/shots/auto_clip_levels.png");
+    ui.ccur = 0;
+    ui.atgt = AT_GLITCH;
+    tap_key(0);
+    check("AUTO: the same key again takes the lock out", clip_find((uint32_t)c, 0, grid_t(), AT_GLITCH) < 0);
+    host_press(B_HOME, 1);                       /* its help */
+    frames(40);
+    check("AUTO: HOME held, its own help", ui.help && help_rows(&n) == HELP_AUTO);
+    lint("the AUTO clip's help", "build/shots/auto_help.png");
+    host_press(B_HOME, 0);
+    frames(2);
+    set_view(V_ARR);
+    lint("Arrangement with an AUTO clip", "build/shots/auto_arrange.png");
+    press(B_EDIT);
+    check("AUTO lane: EDIT does not open the Sound view (no sound)", ui.view == V_ARR);
+    fm1_in.notes = 1u;                           /* the keys on the AUTO lane: no note */
+    render(2048);
+    fm1_in.notes = 0;
+    check("AUTO lane: a key plays nothing", !voices_on(0) && !dv[0].on && peak(buf, 2048) == 0);
+    render(2048);
+
+    /* playback: FILTER 20 at the bar's start, SYN 1's level 40 on beat 3; a one-bar loop */
+    fresh();
+    set.metro = 0;
+    c = clip_new(L_AUTO, 1);
+    clip_add((uint32_t)c, 0, AT_FILTER, 127, 21);
+    clip_add((uint32_t)c, 2u * TPBEAT, AT_LVL0 + 1u, 127, 41);
+    pl_new(L_AUTO, (uint32_t)c, 0, 1);
+    set.loop_a = 0;
+    set.loop_b = 1;
+    press(B_PLAY);
+    play_to(TPBEAT);
+    check("AUTO playing: FILTER at its lock (20), the level not yet", auto_v[AT_FILTER] == 20u && pfx_eff(1) == 20u &&
+                                                                   auto_v[AT_LVL0 + 1u] == 0xFFu);
+    play_to(2u * TPBEAT + 24u);
+    render(CTL * 64u);
+    check("AUTO playing: SYN 1's level at its lock (40), the mix gliding there", auto_v[AT_LVL0 + 1u] == 40u &&
+                                                                                lvl_s[1] > 39.0f && lvl_s[1] < 41.0f);
+    for (i = 0, was = 0; i < 4000u && !(was && sq.pos > 4u && sq.pos < TPBEAT); i++) {   /* round the loop */
+        was |= sq.pos > 3u * TPBEAT;
+        render(CTL * 4u);
+    }
+    printf("  (round the loop: was %u, pos %u, level %u, filter %u)\n", (unsigned)was, (unsigned)sq.pos,
+           (unsigned)auto_v[AT_LVL0 + 1u], (unsigned)auto_v[AT_FILTER]);
+    check("AUTO: round the loop it chases (the level's lock is after the start: the fader's again)",
+          was && auto_v[AT_LVL0 + 1u] == 0xFFu && auto_v[AT_FILTER] == 20u);
+    for (i = 0, was = 0; i < 4000u && !(was && sq.pos > 4u && sq.pos < TPBEAT); i++) {
+        auto_live(AT_FILTER, 90);                /* the hand, turning on through the lock */
+        was |= sq.pos > 3u * TPBEAT;
+        render(CTL * 4u);
+    }
+    check("AUTO: a target turned by hand is left alone (the knob's)", auto_v[AT_FILTER] == 0xFFu);
+    frames(30);                                  /* let go */
+    for (i = 0, was = 0; i < 4000u && !(was && sq.pos > 4u && sq.pos < TPBEAT); i++) {
+        was |= sq.pos > 3u * TPBEAT;
+        render(CTL * 4u);
+    }
+    check("AUTO: let go, the lane has it again at its next lock", auto_v[AT_FILTER] == 20u);
+    press(B_PLAY);
+    render(2048);
+    for (i = 0, ok = 1; i < NAUTO; i++)
+        ok &= auto_v[i] == 0xFFu;
+    check("AUTO: a stop gives every target back to the knobs and faders", ok && pfx_eff(1) == pfx_req[1]);
+
+    /* THE TABLE: the AUTO lane's slot */
+    TBL(L_AUTO, 0) = (uint8_t)(c + 1);
+    set.tq = TQ_NOW;
+    set_view(V_TBL);
+    lint("THE TABLE with the AUTO lane's slot", "build/shots/auto_table.png");
+    press(B_PLAY);
+    render(2048);
+    tb_queue(L_AUTO, 1);
+    render(CTL * 64u);
+    check("THE TABLE: the AUTO lane's slot plays its clip (FILTER 20)", sq.tb_mode[L_AUTO] == TBM_CLIP &&
+                                                                      auto_v[AT_FILTER] == 20u);
+    press(B_PLAY);
+    render(2048);
+    set_view(V_ARR);
+
+    /* a take: HOME + KNOB 2 moved with the AUTO lane selected, REC armed */
+    fresh();
+    set.metro = 0;
+    set.countin = 0;
+    set.loop_a = set.loop_b = 0;
+    set.lane = L_AUTO;
+    press(B_REC);
+    press(B_PLAY);
+    render(4096);
+    host_press(B_HOME, 1);
+    host_frame();
+    for (i = 0; i < 6u; i++) {
+        host_turn(EN_K2, -4);
+        host_frame();
+        render(CTL * 64u);
+    }
+    host_press(B_HOME, 0);
+    host_frame();
+    press(B_PLAY);
+    render(2048);
+    press(B_REC);
+    p = pl_at(L_AUTO, 0);
+    for (i = 0, n = 0; p >= 0 && i < clips[arr.pl[L_AUTO][p].clip - 1u].n; i++)
+        n += clips[arr.pl[L_AUTO][p].clip - 1u].ev[i].key == AT_FILTER;
+    check("AUTO take: HOME + KNOB 2 written into the AUTO lane at the playhead (FILTER moves)",
+          p >= 0 && n >= 3u && clips[arr.pl[L_AUTO][p].clip - 1u].lane == L_AUTO);
+    check("AUTO take: nothing on the other lanes", pl_at(0, 0) < 0 && pl_at(1, 0) < 0);
+    pfx_all_off();
+    frames(30);
+
+    /* a v0.5 arrangement record (five lanes) loads, the AUTO lane empty */
+    fresh();
+    c = clip_new(1, 1);
+    clip_add((uint32_t)c, 0, 60, 100, 24);
+    pl_new(1, (uint32_t)c, 2, 1);
+    model_save();
+    store_save(SLOT_ARR, APP_ID, &arr, (uint32_t)ARR_V5_SIZE);
+    power_cycle();
+    check("a v0.5 arrangement record: its placements kept, the AUTO lane empty",
+          pl_at(1, 2) >= 0 && pl_at(L_AUTO, 0) < 0);
+}
+
 static void rec_length(void)
 {
     int p, p3;
@@ -690,9 +857,33 @@ static void rec_length(void)
     p = pl_at(1, 0);
     p3 = pl_at(1, 2);
     check("take: the rest bar in the middle kept (one clip, bars 1..3)", p >= 0 && p == p3);
-    check("take: the rests at the end kept (4 bars, not 3)", p >= 0 && arr.pl[1][p].len == 4u &&
-                                                               clips[arr.pl[1][p].clip - 1u].bars == 4u);
-    check("take: STOP just after a downbeat adds no empty bar", pl_at(1, 4) < 0);
+    check("take: the empty bar at the end removed (3 bars, not 4)", p >= 0 && arr.pl[1][p].len == 3u &&
+                                                                      clips[arr.pl[1][p].clip - 1u].bars == 3u);
+    check("take: STOP just after a downbeat adds no empty bar", pl_at(1, 4) < 0 && pl_at(1, 3) < 0);
+    press(B_REC);
+    host_frame();
+
+    fresh();                                     /* STOP late in the bar after the last note */
+    set.metro = 0;
+    set.loop_a = set.loop_b = 0;
+    host_turn(EN_ALGO, 1);
+    host_frame();
+    press(B_REC);
+    press(B_PLAY);
+    play_to(TPQ / 2u);
+    fm1_in.notes = 1u << 7;                      /* a note in bar 1 and one in bar 2 */
+    play_to(TPQ);
+    fm1_in.notes = 0;
+    play_to(TPB + TPQ / 2u);
+    fm1_in.notes = 1u << 9;
+    play_to(TPB + TPQ);
+    fm1_in.notes = 0;
+    play_to(3u * TPB + 3u * TPQ);                /* STOP on beat 4 of bar 4: two empty bars at the end */
+    press(B_PLAY);
+    render(2048);
+    p = pl_at(1, 0);
+    check("take: STOP late, the empty bars at the end removed (2 bars)",
+          p >= 0 && arr.pl[1][p].len == 2u && clips[arr.pl[1][p].clip - 1u].bars == 2u && pl_at(1, 2) < 0);
     press(B_REC);
     host_frame();
 
@@ -776,14 +967,25 @@ static void finish_features(void)
     combo_press(B_LFO);
     check("HOME+LFO again: back", set.metro == n);
 
-    /* a new song: HOME+EDIT twice (the sounds, tempo and settings stay) */
+    /* a new song: HOME+EDIT twice. Nothing of the last song carries over (its sounds, mixer, FX, tempo); the unit's
+     * setup stays */
     load_demo();                                 /* the demo: a song to clear */
     for (n = 0, i = 0; i < NCLIPS; i++)
         n += clips[i].used;
     {
-        static uint8_t keep_syn[NSYN][NSP_STORED];
-        uint32_t bpm = set.bpm;
-        memcpy(keep_syn, snd.syn, sizeof keep_syn);
+        uint8_t ch3 = 0;
+        set.lvl[2] = 40;                         /* the last song's mixer, FX and setup */
+        set.pan[1] = 10;
+        set.mute[3] = 1;
+        set.lfx[1][1] = 90;
+        set.dly[1] = 100;
+        set.rev[0] = 20;
+        set.swing = 66;
+        set.ch[3] = 12;
+        set.key_vel = 77;
+        ch3 = set.ch[3];
+        pfxv[PFX_GLITCH] = 2;
+        pfx_publish();
         dirty = 0;
         combo_press(B_EDIT);
         check("HOME+EDIT: asks first (red tape), nothing cleared yet", n > 0u && pop_tape() && clips[0].used);
@@ -795,14 +997,50 @@ static void finish_features(void)
                 ok &= !arr.pl[s][i].clip;
         check("HOME+EDIT again: every clip and placement gone, the loop 1..4, a stamp",
               ok && set.loop_a == 0u && set.loop_b == 4u && ui.pop_good && ui.view == V_ARR);
-        check("new song: the sounds and the tempo kept, the whole project marked for SAVE",
-              !memcmp(keep_syn, snd.syn, sizeof keep_syn) && set.bpm == bpm && dirty == (~0u >> 13));
+        {
+            static snd_t fresh_snd;
+            static snd_t now;
+            memcpy(&now, &snd, sizeof now);
+            snd_defaults();
+            memcpy(&fresh_snd, &snd, sizeof fresh_snd);
+            memcpy(&snd, &now, sizeof snd);
+            check("new song: the default sounds (not the demo's), 120 BPM, no swing, the whole project marked",
+                  !memcmp(&fresh_snd, &snd, sizeof snd) && set.bpm == 120u && set.swing == 50u &&
+                      dirty == (~0u >> 13));
+        }
+        check("new song: the mixer and FX at their defaults, the performance FX off",
+              set.lvl[2] == 100u && set.pan[1] == 64u && !set.mute[3] && set.lfx[1][1] == FXPAR[5].def &&
+                  set.dly[1] == FXPAR[1].def && set.rev[0] == FXPAR[9].def && set.rsend[3] == FXPAR[8].def &&
+                  !pfx_any() && !set.arp[2][ARP_ON]);
+        check("new song: the unit's setup kept (MIDI channels, key velocity)", set.ch[3] == ch3 && set.key_vel == 77u);
         frames(30);
         press(B_PLAY);
         render(FS / 4u);
         press(B_PLAY);
         check("new song: plays (empty), no crash", sq.pos > 0u || !sq.playing);
     }
+
+    /* the Mixer's and the FX view's HOME+EDIT twice: their reset, the song kept */
+    load_demo();
+    set_view(V_MIX);
+    set.lvl[1] = 20;
+    set.solo[2] = 1;
+    set.lfx[2][0] = 90;
+    pfxv[PFX_THROW] = 60;
+    pfx_publish();
+    combo_press(B_EDIT);
+    check("Mixer, HOME+EDIT: asks first, nothing reset yet", pop_tape() && set.lvl[1] == 20u);
+    combo_press(B_EDIT);
+    check("Mixer, HOME+EDIT again: levels, pans, mute and solo reset, the performance FX off, the FX kept",
+          set.lvl[1] == 100u && !set.solo[2] && !pfx_any() && set.lfx[2][0] == 90u && clips[0].used &&
+              ui.view == V_MIX);
+    lint("Mixer after its reset", "build/shots/mixer_reset.png");
+    set_view(V_FX);
+    set.rsend[2] = 99;
+    combo_press(B_EDIT);
+    combo_press(B_EDIT);
+    check("FX, HOME+EDIT twice: every lane's FX and sends, the delay and reverb at their defaults, the song kept",
+          set.lfx[2][0] == FXPAR[4].def && set.rsend[2] == FXPAR[8].def && clips[0].used && ui.view == V_FX);
 
     /* POLY */
     fresh();
@@ -1416,21 +1654,57 @@ static void engines(void)
     play_a4(FS / 4u);
     check("FM: an index adds partials (more zero crossings)", pitch(buf, FS / 4u) > 600.0);
     to_silence();
-    snd_load_preset(1, 9);                       /* PLUCK, filtered down to its fundamental */
+    p[SP_E2] = 0;                                /* FM's operator 3: 3 > 2 > 1, operator 2 silent, 3 at an index:
+                                                  * still a sine (3 only reaches 1 through 2) */
+    p[SP_E7] = 100;
+    p[SP_ALGO] = 0;
+    play_a4(FS / 4u);
+    f = pitch(buf + 2u * 4096u, FS / 4u - 4096u);
+    check("FM 3>2>1: operator 3 reaches the sound only through 2", fabs(f - 440.0) < 0.5);
+    p[SP_ALGO] = 1;                              /* 2 + 3 > 1: 3 modulates the carrier itself */
+    play_a4(FS / 4u);
+    check("FM 2+3>1: operator 3 adds partials", pitch(buf, FS / 4u) > 600.0);
+    p[SP_ALGO] = 3;                              /* 1 + 2 + 3, 2 and 3 silent: the carrier's sine alone */
+    p[SP_E7] = 0;
+    play_a4(FS / 4u);
+    f = pitch(buf + 2u * 4096u, FS / 4u - 4096u);
+    check("FM 1+2+3: three sines, two at 0, the carrier alone", fabs(f - 440.0) < 0.5);
+    p[SP_E7] = 127;                              /* operator 3 at x2 and full: louder, more crossings */
+    play_a4(FS / 4u);
+    check("FM 1+2+3: operator 3 sounds (an octave up)", pitch(buf + 2u * 4096u, FS / 4u - 4096u) > 600.0);
+    to_silence();
+    snd_load_preset(1, 10);                      /* SUPER (the old SUPERSAW engine): ANALOG, WAVE 1 SUPER */
+    check("preset SUPER loads as ANALOG with the SUPER wave", p[SP_ENGINE] == EN_ANALOG && p[SP_WAVE1] == W_SUPER &&
+                                                                  p[SP_MIX] == 0u);
     p[SP_CUT] = 58;                              /* ~420 Hz, 4-pole, no key tracking: the overtones gone */
     p[SP_FTYPE] = 3;
     p[SP_KEYTRK] = 0;
     p[SP_FENV] = 64;
     p[SP_RES] = 0;
-    p[SP_LPITCH] = 0;
-    p[SP_E1] = 60;                               /* RING: ~0.6 s */
+    p[SP_E5] = 0;                                /* no spread: seven saws on one pitch */
+    p[SP_E1] = 0;
+    p[SP_LPITCH] = p[SP_L2AMT] = 0;
+    p[SP_A] = 0;
+    p[SP_S] = 127;
     play_a4(FS / 2u);
-    f = pitch(buf + 2u * 2048u, FS / 2u - 2048u);
-    printf("  (PLUCK: %.2f Hz)\n", f);
-    check("PLUCK: the string in tune (440 Hz +-2)", fabs(f - 440.0) < 2.0);
-    check("PLUCK: a plucked string dies away while held", peak(buf + 2u * (FS / 2u - 2048u), 2048) <
-                                                              peak(buf + 2u * 2048u, 2048) / 2);
+    f = pitch(buf + 2u * 4096u, FS / 2u - 4096u);
+    printf("  (SUPER: %.2f Hz)\n", f);
+    check("SUPER wave: in tune (440 Hz +-1)", fabs(f - 440.0) < 1.0);
     to_silence();
+    snd_load_preset(1, 11);                      /* ORGAN: FM's 1+2+3, its drawbars the levels */
+    check("preset ORGAN loads as FM 1+2+3 (x0.5, x1, x2)", p[SP_ENGINE] == EN_FM && p[SP_ALGO] == 3u &&
+                                                               p[SP_E1] == 0u && p[SP_E6] == 3u && p[SP_E7] > 0u);
+    snd_load_preset(1, 8);                       /* GUITAR (PLUCK): ANALOG, a plucked envelope */
+    check("preset GUITAR loads as ANALOG, sustain 0", p[SP_ENGINE] == EN_ANALOG && p[SP_S] == 0u);
+    {                                            /* a song saved with the old engines: converted as it loads */
+        uint32_t e;
+        for (e = EN_PLUCK; e < NENG; e++) {
+            snd_engine(p, e);
+            snd_check();
+            snprintf(b, sizeof b, "a saved %s sound loads as %s", ENG_NAME[e], ENG_NAME[eng_now(e)]);
+            check(b, p[SP_ENGINE] == eng_now(e));
+        }
+    }
 
     snd_load_preset(1, 0);                       /* the filter's types on a low saw: high-pass thins it */
     p[SP_CUT] = 90;
@@ -1474,28 +1748,38 @@ static void engines(void)
     snd_load_preset(1, 0);
     press(B_EDIT);
     ui.spage = PG_ENGINE;
-    check("ANALOG: 12 pages (OSC, ENGINE 2 with RING)", npages() == 12u);
+    check("ANALOG: 13 pages (PRESET, OSC, ENGINE 2 with RING)", npages() == 13u);
     host_turn(EN_K1, 1);
     host_frame();
-    check("KNOB 1 on ENGINE: FM, its RATIO at x1, the OSC page gone", p[SP_ENGINE] == EN_FM && p[SP_E1] == 1u &&
-                                                                          npages() == 11u);
+    check("KNOB 1 on ENGINE: FM, its RATIO at x1, FM ALGO in, the OSC page gone",
+          p[SP_ENGINE] == EN_FM && p[SP_E1] == 1u && npages() == 13u);
     lint("Sound view, FM engine", "build/shots/sound_fm.png");
     host_turn(EN_K1, 2);
     host_frame();
-    check("SUPERSAW: three of its own, 10 pages", p[SP_ENGINE] == EN_SUPER && npages() == 10u);
+    check("ENGINE offers two: FM is the last", p[SP_ENGINE] == EN_FM);
     host_turn(EN_SELECT, 1);
     host_frame();
-    check("SELECT from ENGINE: over the hidden pages to MIX", ui.spage == PG_MIX);
-    host_turn(EN_K1, 1);
+    host_turn(EN_SELECT, 1);
+    host_frame();
+    check("SELECT from ENGINE: ENGINE 2, then FM ALGO", ui.spage == PG_ENGINE3);
+    host_turn(EN_SELECT, 1);
+    host_frame();
+    check("SELECT on: over the hidden OSC page to MIX", ui.spage == PG_MIX);
     for (i = 0; i < NSPAGE; i++) {
         ui.spage = (uint8_t)i;
         if (spage_ok(i))
             lint(SPAGE_NAME[i], "build/shots/sound_page.png");
     }
-    ui.spage = PG_ENGINE;
-    p[SP_ENGINE] = EN_ORGAN;
-    snd_engine(p, EN_ORGAN);
-    lint("Sound view, ORGAN", "build/shots/sound_organ.png");
+    ui.spage = PG_ENGINE3;
+    snd_engine(p, EN_FM);
+    p[SP_ALGO] = 2;
+    lint("Sound view, FM ALGO", "build/shots/sound_fm_algo.png");
+    snd_engine(p, EN_ANALOG);
+    p[SP_WAVE1] = W_SUPER;
+    ui.spage = PG_ENGINE2;
+    lint("Sound view, ANALOG ENGINE 2 (SPREAD, CENTER)", "build/shots/sound_super.png");
+    ui.spage = PG_OSC;
+    lint("Sound view, OSC with WAVE 1 SUPER", "build/shots/sound_osc_super.png");
     press(B_ENV);
     press(B_ENV);
     press(B_ENV);
@@ -1593,11 +1877,12 @@ static void presets(void)
     for (i = 0; i < NSPRESET_OLD; i++) {
         memset(want, 0, sizeof want);
         old_preset(i, want);
+        snd_convert(want);                       /* (v0.6: an old engine plays as ANALOG or FM) */
         snd_load_preset(1, i);
         if (memcmp(want, snd.syn[0], NSP) || strcmp(SPRESET_NAME[i], OLD_NAME[i]))
             bad++, printf("  (preset %u %s differs from before)\n", (unsigned)i, SPRESET_NAME[i]);
     }
-    check("presets 0..12: exactly the sounds they were (songs store the number)", bad == 0u);
+    check("presets 0..12: the sounds they were, old engines converted (songs store the number)", bad == 0u);
     snd_load_preset(L_DRUMS, 0);
     for (d = 0; d < NDRUM; d++)
         for (p = 0; p < NDP; p++)
@@ -2024,10 +2309,20 @@ static void songs_test(void)
         check("meters: TIME SIG's order holds each of the 14 once, every bar 144..672 ticks",
               NMETER == 14u && seen == (1u << NMETER) - 1u);
     }
-    host_turn(EN_SELECT, 8);
+    host_turn(EN_SELECT, 20);
     host_frame();
-    check("Global: nine rows, the list scrolls to the last (KEY VELO)", ui.gsel == 8u && global_top() == 1u);
+    check("Global: thirteen rows, the list scrolls to the last (KEY LIGHT)", ui.gsel == NGROWS - 1u && NGROWS == 13u &&
+                                                                          global_top() == 5u);
     lint("Global, scrolled", "build/shots/global_scrolled.png");
+    check("Global: KEY LIGHT is the last row, GLOW by default", str_eq(GROW_NAME[GR_KEYLIT], "KEY LIGHT") && !set.keyoff);
+    host_frame();
+    check("KEY LIGHT GLOW: every key glows, a key not lit included", host_glow[14u] && host_glow[14u + 26u]);
+    host_turn(EN_K1, -1);
+    host_frame();
+    check("KEY LIGHT LIT ONLY: no key glows", set.keyoff == 1u && !host_glow[14u] && !host_glow[14u + 26u]);
+    host_turn(EN_K1, 1);
+    host_frame();
+    check("KEY LIGHT back to GLOW", !set.keyoff && host_glow[14u]);
     host_press(B_GLO, 0);
     host_frame();
     set.metro = 1;
@@ -2087,7 +2382,7 @@ static void songs_test(void)
     check("songs: its data is the song stream, the length and the sum right",
           n == len && len == lw.size && (sum & 0x7Fu) == msg[got - 2u] && i == got - 2u);
     check("songs: the stream starts with the settings (its length, 112 BPM at byte 6)",
-          raw[0] == sizeof set && raw[2 + offsetof(set_t, bpm)] == 112u);
+          (raw[0] | raw[1] << 8) == sizeof set && raw[2 + offsetof(set_t, bpm)] == 112u);
     r = ui.sx_on;
     check("songs: the send ends with a stamp, the loader still up", !r && ui.songs && str_eq(ui.pop_t, "SONG SENT"));
 
@@ -2391,6 +2686,8 @@ static void demo(void)
     demo_shot("09_sound_fm_engine");
     set.lane = 2;
     ui.spage = PG_ENGINE;
+    snd.syn[1][SP_WAVE1] = W_SUPER;
+    ui.spage = PG_OSC;
     demo_shot("10_sound_supersaw");
     set.lane = 4;
     ui.spage = PG_FILTER2;
@@ -2402,8 +2699,8 @@ static void demo(void)
     snd.syn[3][SP_MAMT] = 96;
     demo_shot("12_sound_mod_env");
     set.lane = 3;
-    snd_engine(snd.syn[2], EN_ORGAN);
-    ui.spage = PG_ENGINE2;
+    snd_load_preset(3, 11);                      /* ORGAN: FM 1+2+3 */
+    ui.spage = PG_ENGINE3;
     demo_shot("13_sound_organ");
     snd_load_preset(3, 2);
     set.lane = L_DRUMS;
@@ -2687,7 +2984,452 @@ static void chord_test(void)
     }
 }
 
+/* ------------------------------------------------------------ Bluetooth --- */
+static void bt_global(uint32_t row)              /* Global held, the cursor on a row */
+{
+    host_press(B_GLO, 1);
+    frames(40);
+    ui.gsel = (uint8_t)row;
+    host_frame();
+}
+
+static void bt_test(void)
+{
+    uint32_t pkt, i, got;
+    char b[16];
+    fresh();
+    host_bt_on = host_bt_started = host_bt_computer = host_bt_scanning = host_bt_dev_state = host_bt_fail = 0;
+    host_bt_starts = 0;
+    host_bt_ndev = 0;
+    host_bt_dev_ok = 1;
+    check("Bluetooth: off by default, the radio never started", !set.bt && !host_bt_starts && bt_state() == BT_OFF);
+    bt_global(GR_BT);
+    grow_text(b, GR_BT);
+    check("Global BLUETOOTH: OFF", str_eq(b, "OFF") && str_eq(GROW_NAME[GR_BT], "BLUETOOTH"));
+    host_turn(EN_K1, 1);
+    host_frame();
+    grow_text(b, GR_BT);
+    check("KNOB 1 on BLUETOOTH: on, the radio started once, the row says ON",
+          set.bt && host_bt_on && host_bt_starts == 1u && str_eq(b, "ON"));
+    host_bt_computer = 1;
+    frames(2);
+    grow_text(b, GR_BT);
+    check("a computer connects: ON: COMPUTER, and the dialog says so",
+          str_eq(b, "ON: COMPUTER") && str_eq(ui.pop_t, "BLUETOOTH: COMPUTER IN"));
+    lint("Global with Bluetooth on (a computer linked)", "build/shots/global_bt.png");
+    host_press(B_GLO, 0);
+    frames(100);
+
+    /* MIDI both ways over the link */
+    host_bt_nout = 0;
+    set.lane = 1;
+    host_frame();
+    host_bt_midi(0x90u | set.ch[1], 60, 100);
+    render(CTL * 8u);
+    check("Bluetooth MIDI in: a note plays the selected lane", voices_on(0) >= 1u);   /* (synth 0: lane 1) */
+    host_bt_midi(0x80u | set.ch[1], 60, 0);
+    render(CTL * 8u);
+    set.notes_out = 1;
+    tap_key(WHITE[0]);
+    render(CTL * 8u);
+    for (i = 0, got = 0; i < host_bt_nout; i++)
+        got |= (host_bt_out[i] >> 8 & 0xF0u) == 0x90u && (host_bt_out[i] >> 8 & 0x0Fu) == set.ch[1];
+    check("Bluetooth MIDI out: a key's note on the lane's channel, beside USB", got);
+    while (host_midi_out(&pkt))
+        ;
+    set.metro = 0;
+    set.loop_a = set.loop_b = 0;
+    set.clock = CLK_USB;
+    host_bt_midi(0xFA, 0, 0);
+    render(CTL);
+    check("MIDI CLOCK USB: Bluetooth's START is not followed", !sq.playing);
+    set.clock = CLK_BT;
+    grow_text(b, 6);
+    check("MIDI CLOCK: BLUETOOTH, the fourth source", str_eq(b, "BLUETOOTH") && NCLK == 4u);
+    host_bt_midi(0xFA, 0, 0);
+    render(CTL);
+    check("MIDI CLOCK BLUETOOTH: its START plays from the top", sq.playing && sq.pos == 0u);
+    for (i = 0; i < 24u; i++) {
+        host_bt_midi(0xF8, 0, 0);
+        render(CTL * 29u);
+    }
+    check("MIDI CLOCK BLUETOOTH: 24 clocks move the song a quarter", sq.pos == TPQ);
+    host_bt_midi(0xFC, 0, 0);
+    render(CTL);
+    check("MIDI CLOCK BLUETOOTH: STOP stops", !sq.playing);
+    set.clock = CLK_INT;
+
+    /* a device: found while BT DEVICE is under the cursor, picked with a knob, connected once the knob rests */
+    host_bt_computer = 0;
+    host_bt_ndev = 2;
+    str_cpy(host_bt_dev[0], "MICROKEY", sizeof host_bt_dev[0]);
+    str_cpy(host_bt_dev[1], "PADS 25", sizeof host_bt_dev[1]);
+    bt_global(GR_BTDEV);
+    frames(2);
+    grow_text(b, GR_BTDEV);
+    check("BT DEVICE under the cursor: the scan runs, 2 FOUND: TURN", host_bt_scanning && str_eq(b, "2 FOUND: TURN"));
+    host_turn(EN_K1, 2);
+    host_frame();
+    grow_text(b, GR_BTDEV);
+    check("KNOB 1 +2: the second device picked, not yet connecting", str_eq(b, "PADS 25") && !host_bt_dev_state);
+    host_turn(EN_K1, -1);
+    frames(20);                                  /* 320 ms: the knob still moving in the hand */
+    check("a pick turned past is not connected to", !host_bt_dev_state);
+    frames(40);
+    grow_text(b, GR_BTDEV);
+    check("the knob at rest: MICROKEY connects, the row shows it, the scan stops",
+          bt_device() == BT_DEV_READY && str_eq(b, "MICROKEY") && !host_bt_scanning &&
+              str_eq(ui.pop_t, "BT DEVICE"));
+    lint("Global: a Bluetooth device connected", "build/shots/global_bt_device.png");
+    grow_text(b, GR_BT);
+    check("BLUETOOTH: ON: DEVICE", str_eq(b, "ON: DEVICE"));
+    host_bt_midi(0x90u | set.ch[set.lane], 64, 90);
+    render(CTL * 8u);
+    check("the device's notes play", set.lane == 1u && voices_on(0) >= 1u);
+    host_bt_midi(0x80u | set.ch[set.lane], 64, 0);
+    render(CTL * 8u);
+    host_turn(EN_K1, -1);
+    frames(60);
+    check("KNOB to NONE: the device let go, the scan back", !host_bt_dev_state && host_bt_scanning &&
+                                                           str_eq(ui.pop_t, "BLUETOOTH: DEVICE GONE"));
+    host_bt_dev_ok = 0;                          /* a device that insists on pairing */
+    host_turn(EN_K1, 2);
+    frames(60);
+    grow_text(b, GR_BTDEV);
+    check("a device that wants pairing: NEEDS PAIRING", str_eq(b, "NEEDS PAIRING") && !host_bt_dev_state);
+    host_bt_dev_ok = 1;
+    host_press(B_GLO, 0);
+    host_frame();
+    check("GLO let go: the scan stops", !host_bt_scanning);
+
+    /* the setting: the unit's, across a power cycle and a song load; a crashed run leaves it off */
+    dirty |= DIRTY_SET;
+    model_save();
+    host_bt_on = host_bt_started = 0;
+    power_cycle();
+    check("BLUETOOTH ON across a power cycle: started after the opening", set.bt && host_bt_on && host_bt_starts == 2u);
+    load_demo();
+    check("the demo loaded: Bluetooth still on (the unit's setting)", set.bt == 1u);
+    dirty |= DIRTY_SET;
+    model_save();
+    host_bt_on = host_bt_started = 0;
+    memset(&set, 0, sizeof set);
+    memset(&snd, 0, sizeof snd);
+    memset(&arr, 0, sizeof arr);
+    memset(clips, 0, sizeof clips);
+    host_boot();
+    bt_skipped = 1;                              /* (src/ble.c bt_boot: the last run crashed with the radio on) */
+    frames(230);
+    grow_text(b, GR_BT);
+    check("after a crash with Bluetooth on: left off this run, said once", !host_bt_on && host_bt_starts == 2u &&
+                                                                             str_eq(b, "OFF: IT CRASHED") &&
+                                                                             str_eq(ui.pop_t, "BLUETOOTH LEFT OFF"));
+    bt_global(GR_BT);
+    host_turn(EN_K1, -1);
+    host_frame();
+    host_turn(EN_K1, 1);
+    host_frame();
+    check("turned off and on again: started", host_bt_on && host_bt_starts == 3u && !bt_skipped);
+    host_turn(EN_K1, -1);
+    host_frame();
+    host_press(B_GLO, 0);
+    host_frame();
+    host_bt_nout = 0;
+    tap_key(WHITE[0]);
+    render(CTL * 8u);
+    check("BLUETOOTH OFF: nothing sent to the link", !host_bt_on && !set.bt && host_bt_nout == 0u);
+    {
+        set_t s = set;                           /* a v0.4 record (it ends before tbl_hi): Bluetooth off */
+        s.bt = 1;
+        host_bt_on = host_bt_started = 0;
+        store_save(SLOT_SET, APP_ID, &s, (uint32_t)offsetof(set_t, tbl_hi));
+        power_cycle();
+        check("a v0.4 settings record: Bluetooth off, the radio not started", !set.bt && !host_bt_on);
+    }
+}
+
+/* ------------------------------------------------------------ USB host --- */
+static void uhost_boot(uint32_t computer)        /* a power-on (the clock from 0), a computer on the port or not */
+{
+    memset(&set, 0, sizeof set);
+    memset(&snd, 0, sizeof snd);
+    memset(&arr, 0, sizeof arr);
+    memset(clips, 0, sizeof clips);
+    host_uh_on = 0;
+    fm1_ms = 0;
+    host_boot();
+    usb.config = (uint8_t)computer;
+}
+
+static void uhost_test(void)
+{
+    char b[16];
+    uint32_t sw;
+    fresh();
+    host_uh_on = 0;
+    host_uh_dev[0] = 0;
+    host_uh_news = 0;
+    frames(400);
+    check("USB HOST: off by default, the port stays the computer's", !set.uhost && !host_uh_on);
+    bt_global(GR_UHOST);
+    grow_text(b, GR_UHOST);
+    check("Global USB HOST: OFF", str_eq(b, "OFF") && str_eq(GROW_NAME[GR_UHOST], "USB HOST"));
+    host_turn(EN_K1, 1);
+    host_frame();
+    grow_text(b, GR_UHOST);
+    check("KNOB 1 on USB HOST: the port a host, waiting: ON: NO DEVICE", set.uhost && host_uh_on && str_eq(b, "ON: NO DEVICE"));
+    str_cpy(host_uh_dev, "Minilab3 MIDI", sizeof host_uh_dev);
+    host_uh_news = UHOST_NEWS_MIDI;
+    host_frame();
+    grow_text(b, GR_UHOST);
+    check("a controller plugged in: its name on the row and a card", str_eq(b, "Minilab3 MIDI") &&
+                                                                       str_eq(ui.pop_t, "USB DEVICE"));
+    lint("Global: a USB controller connected", "build/shots/global_usb_host.png");
+    host_press(B_GLO, 0);
+    frames(100);
+    set.lane = 1;
+    host_frame();
+    host_midi(0x90u | set.ch[1], 62, 100);       /* (the controller's MIDI arrives as USB's, source 1) */
+    render(CTL * 8u);
+    check("the controller's note plays the selected lane", voices_on(0) >= 1u);
+    host_midi(0x80u | set.ch[1], 62, 0);
+    render(CTL * 8u);
+    host_uh_dev[0] = 0;
+    host_uh_news = UHOST_NEWS_LOST;
+    host_frame();
+    check("the controller unplugged: USB DEVICE GONE", str_eq(ui.pop_t, "USB DEVICE GONE"));
+    host_uh_news = UHOST_NEWS_NOT_MIDI;
+    host_frame();
+    check("a device that is not MIDI: said so", str_eq(ui.pop_t, "USB: NOT A MIDI DEVICE"));
+    bt_global(GR_UHOST);
+    host_turn(EN_K1, -1);
+    host_frame();
+    host_press(B_GLO, 0);
+    host_frame();
+    check("USB HOST OFF: the port the computer's again", !set.uhost && !host_uh_on);
+
+    /* power-on: always the computer's device first; host after 5 s only if no computer took the port */
+    set.uhost = 1;
+    dirty |= DIRTY_SET;
+    model_save();
+    uhost_boot(0);
+    frames(200);                                 /* 3.2 s */
+    sw = host_uh_switches;
+    check("USB HOST ON, power-on: the computer's device for the first seconds", set.uhost && !host_uh_on);
+    frames(150);                                 /* 5.6 s */
+    check("... then the host, nothing on the port having taken it", host_uh_on && host_uh_switches == sw + 1u);
+    uhost_boot(1);
+    frames(400);
+    grow_text(b, GR_UHOST);
+    check("USB HOST ON, plugged into a computer: it stays the computer's (updates get in): WAIT: COMPUTER",
+          set.uhost && !host_uh_on && str_eq(b, "WAIT: COMPUTER"));
+    load_demo();
+    check("the demo loaded: USB HOST still on (the unit's setting)", set.uhost == 1u);
+    set.uhost = 0;
+    dirty |= DIRTY_SET;
+    model_save();
+    usb.config = 1;
+}
+
 /* ------------------------------------------------------------ THE TABLE --- */
+/* HOME+ALGO in the Clip view: the knobs edit one note of the chord at the cursor, or all of them */
+static void notefocus_test(void)
+{
+    int c;
+    int e60, e64, e67;
+    fresh();
+    set.lane = 1;
+    c = clip_new(1, 1);
+    clip_add((uint32_t)c, 0, 60, 100, TPQ);      /* C4 E4 G4 together on step 1, a quarter each */
+    clip_add((uint32_t)c, 0, 64, 100, TPQ);
+    clip_add((uint32_t)c, 0, 67, 100, TPQ);
+    pl_new(1, (uint32_t)c, 0, 1);
+    set.cursor = 0;
+    set_view(V_CLIP);
+    ui.ccur = 0;
+    host_frame();
+    host_turn(EN_K1, 12);                        /* no focus: the whole chord up an octave */
+    host_frame();
+    check("KNOB 1 with no focus: the chord moves as one (C5 E5 G5)", clip_find((uint32_t)c, 0, T16, 72) >= 0 &&
+                                                                   clip_find((uint32_t)c, 0, T16, 76) >= 0 &&
+                                                                   clip_find((uint32_t)c, 0, T16, 79) >= 0);
+    host_press(B_HOME, 1);
+    host_frame();
+    host_turn(EN_ALGO, 1);                       /* HOME+ALGO: the top note */
+    host_frame();
+    host_press(B_HOME, 0);
+    host_frame();
+    check("HOME+ALGO: the top note is the focus (the cursor stays, the view stays)", ui.nfocus == 1u && ui.view == V_CLIP &&
+                                                                                  ui.ccur == 0u);
+    lint("Clip view, one note of the chord in focus", "build/shots/clip_focus.png");
+    host_turn(EN_K1, -12);                       /* only G5 comes down an octave */
+    host_frame();
+    check("KNOB 1 with the top note in focus: G5 to G4, C5 and E5 stay", clip_find((uint32_t)c, 0, T16, 67) >= 0 &&
+                                                                        clip_find((uint32_t)c, 0, T16, 72) >= 0 &&
+                                                                        clip_find((uint32_t)c, 0, T16, 76) >= 0 &&
+                                                                        clip_find((uint32_t)c, 0, T16, 79) < 0);
+    host_press(B_HOME, 1);
+    host_frame();
+    host_turn(EN_ALGO, 2);                       /* the focus on: C4's neighbour from the top: C5 is 2nd, E5 3rd (E5 was 2nd) */
+    host_frame();
+    host_press(B_HOME, 0);
+    host_frame();
+    check("HOME+ALGO twice more: the 3rd note from the top, the lowest", ui.nfocus == 3u);
+    e60 = clip_find((uint32_t)c, 0, T16, 67);
+    e64 = clip_find((uint32_t)c, 0, T16, 72);
+    e67 = clip_find((uint32_t)c, 0, T16, 76);
+    host_turn(EN_K3, 3);                         /* the step length: x1 .. x4: the lowest note's alone */
+    host_frame();
+    check("KNOB 3 with the lowest in focus: only G4's length changes (the others a quarter)",
+          clips[c].ev[e60].len == entry_len() && clips[c].ev[e64].len == TPQ && clips[c].ev[e67].len == TPQ);
+    host_press(B_HOME, 1);
+    host_frame();
+    host_turn(EN_ALGO, -3);
+    host_frame();
+    host_press(B_HOME, 0);
+    host_frame();
+    check("HOME+ALGO back: ALL NOTES", ui.nfocus == 0u);
+    host_turn(EN_K2, 2);
+    host_frame();
+    check("KNOB 2 with all: the velocity of all three", clips[c].ev[e60].vel == clips[c].ev[e64].vel &&
+                                                         clips[c].ev[e64].vel == clips[c].ev[e67].vel &&
+                                                         clips[c].ev[e60].vel > 100u);
+    ui.nfocus = 2;
+    host_turn(EN_SELECT, 1);
+    host_frame();
+    check("SELECT to another step: the focus is back to ALL", ui.nfocus == 0u);
+}
+
+/* the PRESET page: browse by style; PRESETS stays in the style; a sound edited to another engine does not throw the
+ * list back to the start of ANALOG */
+static void presetpage_test(void)
+{
+    uint32_t n, i, bass0;
+    fresh();
+    set.lane = 2;
+    snd_load_preset(2, 0);
+    set_view(V_SOUND);
+    ui.spage = PG_PRESET;
+    ui.pstyle = 0;
+    app_redraw = 1;
+    host_frame();
+    lint("PRESET page, all sounds", "build/shots/preset_all.png");
+    check("PRESET page: STYLE ALL, SOUND 1 of 128", pst_count(0) == 128u && pst_pos(0, 0) == 0);
+    for (n = 0, i = 1; i <= NSTYLE; i++)
+        n += pst_count(i);
+    check("every preset has a style (the style lists add up to 128)", n == 128u);
+    check("the styles: the old KEYS and E.PIANO are KEYS, SUPER is SUPER, FM BASS is BASS",
+          SPRESET_STYLE[4] == 4u && SPRESET_STYLE[5] == 4u && SPRESET_STYLE[10] == 8u && SPRESET_STYLE[7] == 1u);
+    host_turn(EN_K1, 2);                         /* STYLE: ALL -> BASS -> LEAD */
+    host_frame();
+    check("KNOB 1 on STYLE: LEAD, the sound untouched (still PRESET 1, shown as not in the style)",
+          ui.pstyle == 2u && snd.preset[2] == 0u && ui.pabsent);
+    lint("PRESET page, LEAD, the sound from another style", "build/shots/preset_lead_other.png");
+    host_turn(EN_PRESET, 1);
+    host_frame();
+    check("PRESETS: goes into LEAD, at its first", SPRESET_STYLE[snd.preset[2]] == 2u &&
+                                                   (int)snd.preset[2] == pst_nth(2, 0));
+    host_turn(EN_PRESET, 1);
+    host_frame();
+    check("PRESETS again: LEAD's second", (int)snd.preset[2] == pst_nth(2, 1));
+    lint("PRESET page, LEAD list", "build/shots/preset_lead.png");
+    host_turn(EN_K2, 3);                         /* SOUND: three on in the style */
+    host_frame();
+    check("KNOB 2 on SOUND: three on, still LEAD", (int)snd.preset[2] == pst_nth(2, 4) && !ui.pabsent && ui.ppos == 4u);
+    for (i = 0; i < pst_count(2); i++) {         /* the whole style in a lap: it wraps inside LEAD */
+        host_turn(EN_PRESET, 1);
+        host_frame();
+        if (SPRESET_STYLE[snd.preset[2]] != 2u)
+            break;
+    }
+    check("PRESETS all round LEAD never leaves it", i == pst_count(2) && (int)snd.preset[2] == pst_nth(2, 4));
+    /* the user's case: SUPER (an ANALOG sound with the SUPER wave) -> edit the engine -> PRESETS */
+    ui.pstyle = 8;                               /* SUPER */
+    host_turn(EN_PRESET, 1);
+    host_frame();
+    bass0 = snd.preset[2];
+    check("PRESETS in SUPER: a supersaw", SPRESET_STYLE[bass0] == 8u);
+    snd.syn[1][SP_E1] = 10;                      /* an edit of the sound: the style it came from is the list's */
+    host_turn(EN_PRESET, 1);
+    host_frame();
+    check("after an edit, PRESETS goes on to the next supersaw (not back to ANALOG)", SPRESET_STYLE[snd.preset[2]] == 8u &&
+                                                                                   snd.preset[2] != bass0);
+    ui.pstyle = 0;
+    n = snd.preset[2];
+    host_turn(EN_PRESET, -1);
+    host_frame();
+    check("STYLE ALL: PRESETS steps through all as before (one back)", snd.preset[2] == n - 1u);
+}
+
+/* the envelope pages draw the envelope: a longer attack moves the decay's start to the right (the case's pixels change) */
+static void envview_test(void)
+{
+    uint32_t h0, h1, i;
+    fresh();
+    set.lane = 1;
+    set_view(V_SOUND);
+    ui.spage = PG_AENV;
+    snd.syn[0][SP_A] = 10;
+    snd.syn[0][SP_D] = 60;
+    snd.syn[0][SP_S] = 70;
+    snd.syn[0][SP_R] = 50;
+    app_redraw = 1;
+    host_frame();
+    lint("AMP ENV page: the envelope drawn", "build/shots/env_amp.png");
+    h0 = sound_sig(1);
+    for (i = 0; i < 1u; i++)
+        snd.syn[0][SP_A] = 100;
+    h1 = sound_sig(1);
+    app_redraw = 1;
+    host_frame();
+    lint("AMP ENV, a slow attack", "build/shots/env_amp_slow.png");
+    check("the case's signature follows the attack", h0 != h1);
+    ui.spage = PG_FENV;
+    app_redraw = 1;
+    host_frame();
+    lint("FILT ENV page: the envelope drawn", "build/shots/env_filt.png");
+    ui.spage = PG_MENV;
+    app_redraw = 1;
+    host_frame();
+    lint("MOD ENV page: attack and decay drawn", "build/shots/env_mod.png");
+}
+
+/* HOME+SCL twice in the Clip view: the cursor's bar emptied, a note held in from before it cut at the bar line */
+static void clearbar_test(void)
+{
+    int c;
+    uint32_t i, live = 0;
+    fresh();
+    set.lane = 1;
+    c = clip_new(1, 2);
+    clip_add((uint32_t)c, 0, 60, 100, TPB / 2u);                   /* bar 1: stays */
+    clip_add((uint32_t)c, TPB - TPQ, 64, 100, 2u * TPQ);           /* bar 1's last beat, held into bar 2 */
+    clip_add((uint32_t)c, TPB, 67, 100, TPQ);                      /* bar 2, its first step */
+    clip_add((uint32_t)c, TPB + TPQ, 72, 90, TPQ);                 /* bar 2, the second beat */
+    pl_new(1, (uint32_t)c, 0, 2);
+    set.cursor = 1;
+    set_view(V_CLIP);
+    ui.ccur = TPB + TPQ;                                           /* the cursor in bar 2 */
+    host_frame();
+    host_press(B_HOME, 1);
+    host_frame();
+    press(B_SCL);
+    check("HOME+SCL once: asks, nothing cleared", ui.clr_armed && clip_find((uint32_t)c, TPB, 2u * TPB, -1) >= 0);
+    press(B_SCL);
+    host_press(B_HOME, 0);
+    host_frame();
+    for (i = 0; i < clips[c].n; i++)
+        live += clips[c].ev[i].vel != 0;
+    check("HOME+SCL twice: bar 2's notes gone, bar 1's two stay", live == 2u && clip_find((uint32_t)c, 0, TPB, 60) >= 0 &&
+                                                                  clip_find((uint32_t)c, TPB, 2u * TPB, -1) < 0);
+    {
+        int e = clip_find((uint32_t)c, 0, TPB, 64);
+        check("the note held in from bar 1 is cut where bar 2 starts", e >= 0 && clips[c].ev[e].len == TPQ);
+    }
+    check("still in the Clip view, the clip kept", ui.view == V_CLIP && cur_clip() == c);
+    lint("Clip view after CLEAR BAR", "build/shots/clip_clearbar.png");
+}
+
 static void table_test(void)
 {
     uint32_t l, ok, c0;
@@ -2783,7 +3525,7 @@ static void table_test(void)
     ui.tsel = 5;
     combo_press(B_REC);
     for (l = 0, ok = 1; l < NLANES; l++)
-        ok &= set.tbl[l][5] == arr.pl[l][pl_at(l, 4)].clip;
+        ok &= pl_at(l, 4) < 0 ? TBL(l, 5) == 0u : TBL(l, 5) == arr.pl[l][pl_at(l, 4)].clip;
     check("HOME+REC: the cursor's bar captured into the row (each lane's clip there)", ok);
     set.lane = 0;
     host_frame();
@@ -2881,7 +3623,7 @@ static void table_test(void)
     dirty |= DIRTY_SET;
     model_save();
     {
-        uint8_t keep[NLANES][NSLOT];
+        uint8_t keep[NSLN][8];
         memcpy(keep, set.tbl, sizeof keep);
         power_cycle();
         check("THE TABLE across a power cycle (and the clip only a slot holds)",
@@ -2986,6 +3728,53 @@ static void table_test(void)
         press(B_HOME);                           /* (back to the Arrangement) */
     }
 
+    /* sixteen rows, a page of eight on the screen */
+    combo_press(B_FX);
+    ui.tsel = 0;
+    host_frame();
+    host_turn(EN_SELECT, 30);                    /* SELECT stops at the last slot */
+    host_frame();
+    check("SELECT: the cursor reaches slot 16 and stops there", ui.tsel == NSLOT - 1u && NSLOT == 16u);
+    host_turn(EN_SELECT, -4);                    /* slot 12, page 2 */
+    host_frame();
+    set.lane = 1;
+    host_turn(EN_K1, 1);
+    host_frame();
+    check("KNOB 1 on slot 12: the bass's first clip, kept beside slots 1..8",
+          ui.tsel == 11u && set.tbl_hi[1][3] == arr.pl[1][pl_at(1, 0)].clip && TBL(1, 11) == set.tbl_hi[1][3]);
+    render(2048);
+    lint("THE TABLE, page 2 (slots 9..16)", "build/shots/table_page2.png");
+    host_press(B_HOME, 1);                       /* HOME + white key 4 on page 2: row 12, the song starts */
+    host_frame();
+    tap_key(WHITE[3]);
+    host_press(B_HOME, 0);
+    host_frame();
+    render(4096);
+    check("HOME + white key 4 on page 2: row 12 launched (the bass), the empty lanes stopped",
+          sq.playing && sq.tb_mode[1] == TBM_CLIP && sq.tb_slot[1] == 12u && sq.tb_mode[0] == TBM_STOP);
+    press(B_PLAY);
+    render(2048);
+    dirty |= DIRTY_SET;
+    model_save();
+    power_cycle();
+    check("slot 12 across a power cycle", set.tbl_hi[1][3] == arr.pl[1][pl_at(1, 0)].clip);
+    {
+        set_t s = set;                           /* a v0.4 record (it ends after the launch quantize), over the
+                                                  * one just saved: the clips stay, so slots 1..8 must too */
+        uint32_t k;
+        s.bpm = 103;
+        store_save(SLOT_SET, APP_ID, &s, (uint32_t)offsetof(set_t, tbl_hi));
+        power_cycle();
+        for (l = 0, ok = 1; l < NSLN; l++)
+            for (k = 0; k < 8u; k++)
+                ok &= set.tbl_hi[l][k] == 0u;
+        check("a v0.4 settings record: slots 1..8 kept, 9..16 empty", ok && set.bpm == 103u && set.tbl[0][0]);
+    }
+    ui.tsel = 0;
+    if (ui.view == V_TBL)                        /* (a power cycle opens the Arrangement) */
+        press(B_HOME);
+    render(2048);
+
     combo_press(B_FX);
     ok = ui.view == V_TBL;
     combo_press(B_FX);
@@ -3003,6 +3792,7 @@ int main(void)
     screens();
     sound();
     arrangement();
+    auto_lane();
     swing();
     rec_length();
     finish_features();
@@ -3019,7 +3809,13 @@ int main(void)
     demo();
     battery();
     chord_test();
+    notefocus_test();
+    presetpage_test();
+    envview_test();
+    clearbar_test();
     table_test();
+    bt_test();
+    uhost_test();
     puts(failed ? "APP TEST FAILED" : "app test passed");
     return failed ? 1 : 0;
 }

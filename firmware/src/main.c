@@ -112,6 +112,7 @@ static void uboot_now(const char *why)          /* the chip's boot mode (USB dev
     usb_detach();
     fm1_delay_ms(30);
     bootguard.pending = 0;                      /* intentional reset: not a failed boot */
+    bt_clean_exit();                            /* (nor a Bluetooth crash) */
     fm1_enter_uboot();
 }
 
@@ -166,6 +167,7 @@ static void fm1_main(void)
     fm1_input_init();
     fm1_adc_init();
     panel_init();
+    bt_boot();                                  /* did the last run end in a crash with Bluetooth on (ble.c)? */
     app_init();
     audio_init();
     usb_start();
@@ -180,6 +182,7 @@ static void fm1_main(void)
         uint32_t m = fm1_ms;
         fm1_wdt_feed();
         aud_mute = 0;                           /* the sound back after a save's erases (audio.c aud_fade_half) */
+        usb_host_task(fm1_ms);                  /* the USB host: switching, a controller found (usb_host.c) */
         usb_retry(fm1_ms);
         if (fm1_ms > 30000u && bootguard.pending) {     /* a crash or hang in the first 30 s counts */
             bootguard.pending = 0;
@@ -192,8 +195,10 @@ static void fm1_main(void)
             usb.ota_req = 0;
             app_audio_stop();
             lcd_wake_now();                     /* (its progress on the screen) */
+            bt_clean_exit();                    /* (an update's restart is not a Bluetooth crash) */
             if (flash_ok)
                 ota_session();                  /* returns only if nothing was committed */
+            bt_resume();
             lcd_fill(0, 0, 240, 240, T_BG);
             app_redraw = 1;
         }
@@ -203,6 +208,7 @@ static void fm1_main(void)
         felucca_dbg.ui_frames++;
         felucca_dbg.stage = 1;
         app_frame();
+        bt_frame();                             /* Bluetooth MIDI in, the scan's reports (ble.c) */
         felucca_dbg.stage = 9;
         while (fm1_ms - m < 15u)                /* ~60 frames/s at most */
             ;

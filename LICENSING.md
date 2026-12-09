@@ -35,6 +35,12 @@ When you add code ported from elsewhere, keep its licence header and add a row b
 | X0X by charlesvestal (<https://github.com/charlesvestal/fm1-x0x>), a Felucca fork: the design of the browser emulator (the worklet, the device clock driven by its audio); its files credit it in their headers | GPL-3.0 | `web/emu/` |
 | graphify by Safi Shamsi and the Graphify contributors (<https://github.com/Graphify-Labs/graphify>): its Claude Code skill (a development aid for Claude's code graph: CLAUDE.md; nothing of it is in the firmware or the web pages) | Apache-2.0 (parts also MIT) | `.claude/skills/graphify/` (with its `LICENSE`, `LICENSE-MIT` and `NOTICE`) |
 | JieLi AC79 SDK by JieLi Technology: three of its files go into every `.fwsc` package (below); none are in this tree | Apache-2.0 | `LICENSES/Apache-2.0.txt` |
+| Optimist's own Bluetooth LE stack by Henri David (<https://github.com/w0ts/optimist>), through fm1-base by Charles Vestal (<https://github.com/charlesvestal/fm1-base>): BLE MIDI, the link layer, the host, the central role, and felucca-bsp's radio driver for the WL82 baseband. Its files carry `GPL-3.0-only OR MPL-2.0`; Cardbox takes them under GPL-3.0-only and keeps the dual header | GPL-3.0-only (or MPL-2.0) | `firmware/ble/`, `firmware/hal/ble_hw_wl82.c`, `ble_hw_wl82_central.c`, `ble_hw_stub.c`, `fm1_ble.h`, `fm1_ble_rf.h` |
+| The glue between that stack and Cardbox's platform, written after fm1-base's `device/bt_own.c` and `bt_own_central.c` (Charles Vestal, MPL-2.0, which allows its use in GPL-3.0 code: MPL-2.0 section 3.3) | GPL-3.0-only | `firmware/src/ble.c` |
+| The flash's unique-ID reader, from felucca-bsp's `fm1_flash.h` (Leo Kuroshita, MPL-2.0) | GPL-3.0-only | `fl_uid_ram` in `firmware/hal/fm1_flash.h` |
+| The radio's start-up tables: JieLi's `rf_init` as M-VAVE's stock V15 firmware runs it (Copyright (c) 2024-2026 Zhuhai Jieli Technology Co., Ltd., AC79 AIoT SDK; Copyright (c) 2026 Zhuhai Shengke / M-VAVE, `fm1_open`), packed by Optimist; the file states the changes | Apache-2.0 | `firmware/hal/ble_rf_tables.h`, `LICENSES/Apache-2.0.txt` |
+| The radio's calibration at every start: JieLi's SDK calibration (`wl_rf_common.a`, Copyright (c) 2024-2026 Zhuhai Jieli Technology Co., Ltd.) rewritten in C by Charles Vestal; the file states the changes | Apache-2.0 | `firmware/hal/fm1_rf_cal.h`, `LICENSES/Apache-2.0.txt` |
+| The USB MIDI host by Adrien Tibi (Recursive Field Instruments) and Kerem Kilic (Ellic Studio), from Melodee (<https://github.com/keremimo/melodee>) through felucca-bsp (<https://github.com/hugelton/felucca-bsp>, its `NOTICE` records the sources and the MPL permission). `usb_host.c` and `usb_host_desc.h` keep their MPL-2.0 header (MPL-2.0 files may be part of a GPL-3.0 work: MPL-2.0 section 3.3); `usb_host.c` has one change for Cardbox, marked in its header. The host's PHY set-up in `fm1_usb.h` (`fm1_usb_host_attach`, `fm1_usb_line`) is copied from there into Cardbox's GPL-3.0 file | MPL-2.0 | `firmware/src/usb_host.c`, `firmware/src/usb_host_desc.h`, `LICENSES/MPL-2.0.txt` |
 | M-VAVE's official FM-1 firmware V15, unmodified, for the installers' return to the stock firmware; never part of a package | Apache-2.0 | `vendor/m-vave/` (its `README.md`), `LICENSES/Apache-2.0.txt` |
 
 ## JieLi SDK files in the packages (Apache-2.0)
@@ -55,10 +61,12 @@ itself stays GPL-3.0-only. Every distribution of a package carries the licence t
 (`tools/build.py --release`) and the site (`web/make_site.py`, next to the package in `firmware/` and linked from the
 installer page).
 
-## No vendor material in the firmware
+## Vendor material in the firmware
 
-No M-VAVE material is part of the firmware. It links no vendor code (in particular not M-VAVE's binary FM1 SDK) and
-contains no vendor data, and the packages hold only the firmware and the three SDK files above.
+The firmware links no vendor code: not M-VAVE's binary FM1 SDK, and none of JieLi's binary Bluetooth or Wi-Fi
+libraries. Since v0.5 it holds two Apache-2.0 parts derived from JieLi's SDK and M-VAVE's V15 firmware for its
+Bluetooth radio (the start-up tables and the calibration, above); everything else in the firmware is GPL-3.0-only
+code. The packages hold the firmware and the three SDK files above.
 
 ## Trademarks
 
@@ -68,4 +76,5 @@ affiliated with, endorsed by or supported by those owners, nor by Hügelton Inst
 
 ## Radio
 
-The platform never enables the Bluetooth / Wi-Fi radio of the hardware.
+Since v0.5 Cardbox can turn on the hardware's Bluetooth radio for Bluetooth MIDI (Global: BLUETOOTH; off by
+default), on the GPL / MPL stack above. Wi-Fi is never enabled.

@@ -8,7 +8,7 @@
  * audio ISR or the main loop (not both). */
 #define MIDI_LOST 0xFFFFFFFFu    /* midi_in_take: the ring overflowed and events are gone; release every held note */
 
-static int midi_in_take(uint32_t *pkt, uint32_t *source)  /* 1: *pkt is the next event (source 1 USB, 2 TRS) */
+static int midi_in_take(uint32_t *pkt, uint32_t *source)  /* 1: *pkt is the next event (source 1 USB, 2 TRS, 3 BT) */
 {
     uint32_t at;
     if (midi_in_overflow) {                   /* a lost note-off must never leave a held note */
@@ -31,7 +31,10 @@ static int midi_in_take(uint32_t *pkt, uint32_t *source)  /* 1: *pkt is the next
     return 1;
 }
 
-static void midi_out(uint32_t status, uint32_t d1, uint32_t d2)   /* a channel message to the USB host */
+static void midi_out(uint32_t status, uint32_t d1, uint32_t d2)   /* a channel message to the USB host and to
+                                                                   * the Bluetooth link (ble.c), when there is one */
 {
-    midi_out_event((status >> 4) | status << 8 | (d1 & 0x7Fu) << 16 | (d2 & 0x7Fu) << 24);
+    uint32_t pkt = (status >> 4) | status << 8 | (d1 & 0x7Fu) << 16 | (d2 & 0x7Fu) << 24;
+    midi_out_event(pkt);
+    bt_midi_out(pkt);
 }

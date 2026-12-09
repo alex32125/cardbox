@@ -11,12 +11,15 @@ CARDBOX is a clip-based groovebox for the M-VAVE FM-1. A song is an arrangement 
 what you play is quantized and written straight into the timeline as **clips** of 1–8 bars on the selected lane. Clips
 can then be edited step by step, moved, copied and resized in the arrangement. The project (arrangement, clips, drum
 kit, four synth sounds, mixer, settings) is kept across a power-off. MIDI clock in and out keeps it in time with a DAW;
-every lane can also send its notes out over USB-MIDI. A launch view (THE TABLE) plays clips live and records the
+every lane can also send its notes out over USB-MIDI, and the same MIDI goes over Bluetooth (BLE-MIDI, to a computer or
+phone, or from a Bluetooth keyboard the FM-1 connects to). A launch view (THE TABLE) plays clips live and records the
 performance back into the arrangement, and a chord input mode makes one key a chord.
 
 ## Concepts
 
-- **Lane:** one of 5 — `DRUMS`, `SYN1`..`SYN4`. Each has a colour, a level, pan, mute and solo.
+- **Lane:** one of 6 — `DRUMS`, `SYN1`..`SYN4`, and (v0.6) `AUTO`, the automation lane. The five that sound each
+  have a colour, a level, pan, mute and solo; AUTO (violet, a ramp-and-step mark where the others have a suit) has
+  clips like the others but no sound, mixer strip, FX or arp (below, "The AUTO lane").
 - **Clip:** a 1–8 bar loop of events belonging to one lane. A drum clip holds hits of all 8 drums (drum, tick,
   velocity). A synth clip holds notes (note, tick, velocity, length). Up to 126 events per clip (four clips fill
   one 4 KB flash record).
@@ -94,32 +97,44 @@ performance back into the arrangement, and a chord input mode makes one key a ch
 
 - **Output:** stereo, 44.1 kHz, integer/fixed-point DSP (no doubles). No audio input on the FM-1.
 - **Drums lane (8 voices, one per drum, retriggered):** analog-style synthesized kick, snare, clap, closed hat, open
-  hat, low tom, high tom, rim, balanced at the same LEVEL (the kick +3 dB, the clap -7 dB against the raw voice). Four pages per drum: DRUM (TUNE, DECAY, TONE, LEVEL), SHAPE (SNAP/NOISE, DRIVE, PAN,
+  hat, low tom, high tom, rim, balanced at the same LEVEL (the kick +3 dB, the clap -7 dB, the closed hat +6 dB and the
+  open hat +3 dB against the raw voice: the hats measured 6 and 1 dB under the snare over their first 30 ms, v0.6). Four pages per drum: DRUM (TUNE, DECAY, TONE, LEVEL), SHAPE (SNAP/NOISE, DRIVE, PAN,
   VELO), SWEEP (pitch SWEEP amount and SWP TIME, NOISE COL, CHOKE group OFF/A/B/C: a hit fades the others in its
   group out in ~4 ms; the hats are in A by default) and TONE 2 (a second sine, a fifth up by default, its level and
   T2 PITCH). Velocity scales level and tone.
 - **Synth lanes (4 instruments, 8 voices shared, voice stealing oldest-first):** per instrument:
-  - ENGINE (what makes the sound, before the filter), each with its own parameters on the ENGINE pages:
-    - ANALOG: two oscillators (the OSC page: saw, square/PW, triangle, sine; osc 2 detune ±50 cents, coarse ±24),
-      SUB (a square one or two octaves down), SYNC (osc 2 hard-synced to osc 1), RING (ring modulation)
-    - FM: a sine carrier and modulator, RATIO (x0.5 .. x14), INDEX, IDX ENV (the filter envelope sweeps the index),
-      FEEDBACK, FINE
-    - PLUCK: a Karplus-Strong string (2048 samples a lane in the pool), RING (its decay, 0.05 .. 10 s at any pitch),
-      BRIGHT, PICK (the picking point), BODY; every note re-plucks, legato too
-    - SUPERSAW: seven detuned saws, SPREAD, CENTER (the middle saw against the six), SUB
-    - ORGAN: drawbars 16', 8', 4', 2', PERC (a fading 3rd-harmonic click on each note), VIBRATO (6.5 Hz)
+  - ENGINE (what makes the sound, before the filter), two since v0.6, each with its own parameters on the ENGINE
+    pages:
+    - ANALOG (subtractive): two oscillators (the OSC page: saw, square/PW, triangle, sine, and for osc 1 SUPER, seven
+      detuned saws; osc 2 detune ±50 cents, coarse ±24), SUB (a square one or two octaves down), SYNC (osc 2
+      hard-synced to osc 1), RING (ring modulation); ENGINE 2: RING, SPREAD (SUPER's detune, 0 .. 0.6 semitones each
+      way) and CENTER (its middle saw against the six)
+    - FM: three sine operators. Operator 1 the carrier at the note; operator 2 RATIO (x0.5 .. x14), INDEX, FEEDBACK,
+      FINE; operator 3 OP3 RATIO and OP3 INDEX; IDX ENV (the filter envelope sweeps both indexes). The FM ALGO page
+      wires them: **3>2>1** (a stack; with OP3 INDEX at 0 the two-operator FM of v0.5), **2+3>1** (both into the
+      carrier), **2>1 + 3** (operator 3 heard as a sine at its level), **1+2+3** (three sines at their levels:
+      additive, an organ's drawbars)
+    - The engines of v0.5 that went (PLUCK, SUPERSAW, ORGAN) still load: a saved song's sound or a preset that used
+      one is turned into the nearest ANALOG or FM sound as it loads (`snd_convert`): PLUCK a saw and a square through
+      a plucked envelope (RING the decay, BRIGHT the cutoff and the filter envelope, PICK the pulse width), SUPERSAW
+      ANALOG's SUPER wave with its SPREAD, CENTER and sub, ORGAN FM 1+2+3 (16', 8', 4' at x0.5, x1, x2; 2' and PERC
+      gone, VIBRATO on LFO 1). Their engine numbers stay reserved in the record. The pool the strings took (64 KB) is
+      free.
   - mode: MONO (with GLIDE 0..1 s, legato) or POLY (up to 4 voices); osc MIX, NOISE
   - FILTER: resonant state variable, cutoff, resonance, envelope amount, key tracking; FILTER 2: TYPE (2-pole low,
     high, band, 4-pole low), DRIVE in front of it, VEL>CUT (velocity opens it)
   - ENV: amp ADSR, filter ADSR, and a MOD ENV (attack, decay, a ± amount, to PITCH / CUTOFF / PW / TIMBRE)
   - LFO (shape tri / square / S&H, rate 0.05..20 Hz, depth to pitch / cutoff / PW) and LFO 2 (the same shapes, an
-    amount to PITCH / CUTOFF / PW / LEVEL / TIMBRE). TIMBRE is each engine's main control: ANALOG the osc mix, FM the
-    index, PLUCK the ring, SUPERSAW the spread, ORGAN the 4' drawbar
+    amount to PITCH / CUTOFF / PW / LEVEL / TIMBRE). TIMBRE is each engine's main control: ANALOG the osc mix (the
+    spread while WAVE 1 is SUPER), FM operator 2's index (its level in 1+2+3)
   - OUTPUT: LEVEL, velocity sensitivity, PW and LFO > PW
-  - Pages: ENGINE, ENGINE 2 (when the engine has more than three), OSC (ANALOG only), MIX, FILTER, FILTER 2,
+  - Pages: ENGINE, ENGINE 2, FM ALGO (FM only), OSC (ANALOG only), MIX, FILTER, FILTER 2,
     AMP ENV, FILT ENV, MOD ENV, LFO, LFO 2, OUTPUT. SELECT skips the pages the engine does not use; ENV steps
     through the three envelopes, LFO between the two LFOs. Choosing an engine sets its own parameters to defaults.
-- **Mixer:** level and pan per lane, mute, solo; drum levels inside the Drums lane.
+- **Mixer:** level and pan per lane, mute, solo; drum levels inside the Drums lane. **HOME+EDIT twice** in the Mixer
+  (the first press asks, RESET MIXER?) puts every lane's level at 100, its pan in the middle, mute and solo off, and
+  the performance FX off; in the FX view (RESET ALL FX?) the delay, the reverb and every lane's FX and sends go back
+  to their defaults. The song, its clips and sounds stay.
 - **FX (the FX view, three pages):** DELAY (all lanes: TIME synced 1/16..1/2, FEEDBACK, TONE, WIDTH), LANE FX
   (the selected lane: DELAY SEND, DRIVE, CRUSH, LO-FI), REVERB (SEND for the selected lane; SIZE, DAMP, WIDTH for
   all). Each lane runs through its drive, crush and lo-fi, then sends to the shared delay and reverb. The reverb is
@@ -138,6 +153,18 @@ performance back into the arrangement, and a chord input mode makes one key a ch
   the Sound view steps through them; the box shows the name and its place ("SOUND 14 / 128"). Preset numbers are
   stored, so the first 13 and the first 2 kits never change and new ones only go at the end. The Sound view names
   the preset a lane started from, or its engine once another is chosen.
+  - **The PRESET page (v0.7, the Sound view's first page, synth lanes):** every preset has a style (BASS, LEAD, PAD,
+    KEYS, PLUCK, BELL, ORGAN, SUPER, FX: `SPRESET_STYLE`, written in `tools/gen_presets.py`; the style is not stored,
+    only the preset's number). KNOB 1 **STYLE** (ALL, then the styles) filters, KNOB 2 **SOUND** steps through the
+    style's list and loads each sound it passes; the case shows four rows of the list (style label, name, number),
+    the lane's sound on the second in gold. **PRESETS** (on any Sound page) steps through the same list, so it stays
+    in its style: a supersaw is followed by the next supersaw, not by whatever number comes next. STYLE alone loads
+    nothing; a sound that is not in the chosen style shows "NOT IN <STYLE>: PRESETS GOES IN" and PRESETS enters the
+    list at its first (or last) sound. The filter is a view setting: not stored, ALL after a power cycle.
+  - **The envelope pages (AMP ENV, FILT ENV, MOD ENV) draw the envelope** in the case: attack, decay to the sustain
+    level, a held stretch, release (MOD ENV: attack and decay only). Segment widths follow the knobs (not to scale in
+    seconds: a long release would push the rest off); decay and release bend as the voice's do. The chips keep the
+    numbers.
 
 ## Timing and sequencing
 
@@ -153,16 +180,20 @@ performance back into the arrangement, and a chord input mode makes one key a ch
 - Recording: REC + PLAY (optional 1-bar count-in, metronome; HOME+LFO turns the metronome on or off anywhere; REC
   tapped twice undoes the last take). Hits are quantized as set and written into the clip at
   that position on the selected lane; if there is no clip there, one is made (length rounded up to whole bars, max 8;
-  longer takes continue in a new clip). A take is as long as the recording, rests included: its clip follows the
-  playhead to the bar where recording ends (a STOP within the first beat of a bar does not add that bar), so a take
-  ending in rests or with a rest bar in the middle stays one clip of its full length. In a loop range, recording
+  longer takes continue in a new clip). While recording, a take's clip follows the playhead bar by bar, so a rest
+  bar in the middle keeps it one clip; when recording ends (STOP, REC off) the empty bars at its end are removed:
+  the clip ends with the bar of its last note (a held note counts to where it lets go). In a loop range, recording
   overdubs each pass, and the take covers the loop. Synth note lengths come from key release; a note held over bar
   lines keeps its length, and notes still held at STOP (or REC off) are written up to that point. Pre-roll: a hit up
   to ~200 ms before recording begins (just before the count-in's downbeat, together with PLAY, or before REC while
   playing) is recorded on the take's first tick; a synth note struck then and still held starts there.
 - MIDI clock: internal (sends clock, start, stop, song position over USB) or follows USB or TRS clock in.
 - **New song (HOME+EDIT, twice within 3 s; the first press asks, as red tape):** every clip and placement goes, the
-  loop returns to bars 1..4 and the cursor to bar 1; the sounds, mixer, tempo and Global's settings stay. Nothing is
+  loop returns to bars 1..4 and the cursor to bar 1, and nothing of the last song carries over (v0.6): the sounds go
+  back to the defaults (the ANALOG kit, BASS, LEAD, PAD, PLUCK), the mixer and FX to theirs, the performance FX off,
+  120 BPM, 4/4, no swing, scale lock, arps and chords off, THE TABLE empty. The unit's own setup stays: MIDI channels,
+  clock source, notes out, key velocity, count-in, Bluetooth, USB host, the metronome, the octave, the zoom. NEW SONG
+  in the song loader does the same. Nothing is
   stored until SAVE, so a song cleared by mistake is still in flash until then (power off without saving).
 - **SAVE (any view): the song loader, to pick where the song goes.** The cursor starts on the song's own row when
   it is a library song, else on NEW SONG (the library full: on the first song, with NO FREE SLOT: STORE OVER ONE).
@@ -257,7 +288,8 @@ whichever was open last, the Arrangement or THE TABLE (FX in THE TABLE still clo
 THE TABLE is how it is played live and how a played version is written back.
 
 - **The grid:** five lanes (columns, their suits on top: bright while THE TABLE has the lane, the selected one
-  underlined) by eight slots (rows). A slot holds a clip of the pool (an index, or empty): nothing is copied, so a
+  underlined) by sixteen slots (rows), shown a page of eight at a time: the page is the cursor's, so SELECT past
+  slot 8 turns to slots 9..16 (an empty card shows its number, 1..16, which tells the page; v0.5, before: eight). A slot holds a clip of the pool (an index, or empty): nothing is copied, so a
   slot costs one byte and editing its clip anywhere changes it here. A clip only a slot holds (recorded into it) is
   kept. A row across the lanes is a **scene**.
 - **The look:** each slot a card on the felt. Empty: a faint outline with its number. A clip: face down (the deck's
@@ -268,7 +300,7 @@ THE TABLE is how it is played live and how a played version is written back.
 - **Controls:** ALGO picks the lane, SELECT the slot (the row). The **five lowest white keys** (F3 .. C4 on the
   panel, whatever the octave) are the five lanes: each launches its lane's slot in the cursor's row and selects
   that lane (their LEDs: the lanes with a clip in the row, lit steady, no blinking); **HOME + one of the eight lowest
-  white keys** launches that row (every lane's slot in it; an empty one stops its lane). Stopped, a launch starts the song from the cursor's bar with it, and only what is launched plays: every other lane starts stopped, not the arrangement's (OCT+ hands them back; with REC armed they write rests). **OCT-** stops the selected lane at the
+  white keys** launches that row of the page shown (on slots 9..16, white key 1 is row 9) (every lane's slot in it; an empty one stops its lane). Stopped, a launch starts the song from the cursor's bar with it, and only what is launched plays: every other lane starts stopped, not the arrangement's (OCT+ hands them back; with REC armed they write rests). **OCT-** stops the selected lane at the
   next launch point, **OCT+** hands every lane back to the arrangement there. A playing slot pressed again stops
   at the next launch point (pressed while that stop waits, it plays on). An empty slot without REC says how to fill it. MIDI in still plays the selected lane.
 - **Editing a slot (SEQ):** SEQ opens the cursor slot's clip in the Clip view (the info line says SLOT 7  CLIP 7);
@@ -309,16 +341,93 @@ THE TABLE is how it is played live and how a played version is written back.
   the launch point (dbx_seq.c tb_launch, tb_fire) and plays the lane's clip itself (tb_play), and tells the main
   loop each launch and each new pass (a ring), which writes the performance (dbx_ui.c table_follow) and times a
   slot's take.
-- **Stored:** the grid (40 bytes) and the launch quantize, appended to the settings record (an older record loads
-  with an empty table and 1 BAR), so the library and the SysEx dump carry it with the song; slots are checked
-  against the clips on load. NEW SONG empties it.
+- **Stored:** the grid and the launch quantize, appended to the settings record (an older record loads with an
+  empty table and 1 BAR), so the library and the SysEx dump carry it with the song; slots are checked against the
+  clips on load. NEW SONG empties it. Slots 1..8 are where v0.4 stored them (`tbl`, 40 bytes); slots 9..16 were
+  appended after the launch quantize in v0.5 (`tbl_hi`, 40 bytes; a v0.4 record loads with them empty). The code
+  reaches every slot through `TBL(lane, slot)`.
 - **Tests:** the view, its LED and help; the demo's rows; a row launched from stopped (the song starts, empty lanes
   silent); 1 BAR, 1 BEAT and NOW (OCT-) firing on their lines, OCT+ back at the next bar, in 4/4 and 7/8; the MIDI
   clock unbroken; STOP handing every lane back; capture, emptying, KNOB 1 and 2; a performance (two rows, rests, a
   placement cut and one gone, no new clips) and its undo; a slot's take (its length, its note, the arrangement
   untouched, its loop); the table across a power cycle; HOME tapped (Arrangement and THE TABLE in turn); SEQ on an
   empty slot (a new clip, the Clip view on it), a step into it (the arrangement untouched), SEQ back, SEQ on a filled
-  slot (no new clip); white key 3 launching the lead's slot in the cursor row; HOME+FX and FX. Screens: build/shots/table*.png.
+  slot (no new clip); white key 3 launching the lead's slot in the cursor row; HOME+FX and FX; SELECT reaching slot 16
+  and stopping, KNOB 1 on slot 12, HOME + white key 4 on page 2 launching row 12, slot 12 across a power cycle, a v0.4
+  record (slots 1..8 kept, 9..16 empty). Screens: build/shots/table*.png (table_page2.png: slots 9..16).
+
+## Bluetooth MIDI (built, 2026-11-29)
+
+MIDI over Bluetooth LE, both ways, beside USB and TRS. **Off by default**; Global's **BLUETOOTH** row turns it on
+(a knob: OFF / ON). It is the unit's setting, not the song's: stored at the end of the settings record (`bt`), kept
+when a library song or the demo loads, and a v0.4 record loads with it off.
+
+- **A computer or phone:** with BLUETOOTH on, the FM-1 advertises as **Cardbox XXXX** (XXXX from the flash's unique
+  ID: the same name at every start, different on each unit). macOS (Audio MIDI Setup, Bluetooth), iOS / iPadOS apps
+  and Windows BLE-MIDI hosts connect to it; no pairing is asked or kept. The row says ON: COMPUTER while one is
+  connected, and a dialog says when one comes or goes.
+- **A Bluetooth MIDI device (a keyboard, a controller):** Global's **BT DEVICE** row. While it is under the cursor
+  (GLO held) and BLUETOOTH is on, the FM-1 scans: the row says SEARCHING, then n FOUND: TURN. A knob walks through
+  NONE and the devices by name; the one the knob rests on (0.8 s) is connected to (CONNECTING, then its name, and a
+  card BT DEVICE with its name); NONE lets the device go. A device that insists on pairing is left: NEEDS PAIRING
+  (the stack's central pairs with nobody; controllers rarely ask). One link at a time: while a device is connected a
+  computer cannot connect (the stack's limit), and the BLUETOOTH row says ON: DEVICE.
+- **MIDI:** what comes in over the link (computer or device) is MIDI in as from USB: a note plays the selected lane
+  (the drums' channel the drums), and with **MIDI CLOCK BLUETOOTH** (Global's fourth clock source) its clock, START,
+  STOP, CONTINUE and SONG POSITION drive the song. Everything Cardbox sends to USB as a channel message or the clock
+  goes to the link too (NOTES OUT, per-lane channels, the clock); the song's SysEx dump stays USB-only.
+- **Safety:** a run that ends with Bluetooth on and without a clean exit (a crash, the watchdog) is remembered in
+  .noinit; the next start leaves Bluetooth off for that run and says BLUETOOTH LEFT OFF / IT CRASHED (the row: OFF:
+  IT CRASHED), so a radio that kills the firmware can never loop it into the boot guard's UBOOT. Turning the row off
+  and on again starts it. An update or UBOOT is a clean exit. At power-on the radio starts only after the opening.
+- **Inside:** Optimist's own BLE stack (Henri David, `firmware/ble/`, no JieLi library) and felucca-bsp's WL82 radio
+  driver (`firmware/hal/ble_hw_wl82.c`, `fm1_ble.h`, `fm1_ble_rf.h`, `fm1_rf_cal.h`), through fm1-base's glue, here
+  `firmware/src/ble.c`: the stack runs in the radio's two interrupts (IRQ 45, 29) at priority 2, below the audio (3)
+  and TIMER5 (4), and meets the main loop in two rings; MIDI in goes into usb.c's ring as source 3. The radio's start
+  calibrates it (~0.5 s, the sound faded out meanwhile, as for a flash erase). The stack's central at its minimal
+  level (BLE_CENTRAL 3: no pairing, no encryption), no diagnostics (BLE_DIAG 0). Cost: image +40 KB (217 -> 257 KB),
+  RAM +7 KB (15.4 -> 22.4 KB of 50 KB), the pool unchanged; the update loader unchanged.
+- **Tests (host: tests/app_test.c bt_test, with host_platform.h's simulated radio):** off by default and never
+  started; the row on and off; ON: COMPUTER and its dialog; a note in from the link playing the lane; a key's note out
+  on the lane's channel to the link; MIDI CLOCK BLUETOOTH following START, 24 clocks and STOP, and USB's clock source
+  not following Bluetooth's START; a scan with two devices, a pick turned past not connected, the resting pick
+  connected (the row, the card), its notes playing, NONE letting it go, NEEDS PAIRING; the scan stopping with GLO; the
+  setting across a power cycle and the demo; the crashed run (left off, said, started again by the row); nothing sent
+  with it off; a v0.4 record. Screens: build/shots/global_bt*.png. **Not covered by the host tests (real hardware
+  only):** the radio itself, advertising, a real computer's or keyboard's connection, BLE-MIDI timing and latency.
+
+## USB MIDI host (built, 2026-11-29)
+
+The FM-1's USB port can host a class-compliant USB-MIDI controller (a keyboard such as the MiniLab 3, a pad
+controller), alone or behind one hub, instead of being the computer's. Global's **USB HOST** row (a knob: OFF / ON;
+off by default; the unit's setting like BLUETOOTH, stored as `uhost`, kept across song loads).
+
+- **Power:** the FM-1 does not supply 5 V on its port (the chip's PHY drives no VBUS). The controller needs power from
+  outside: a powered USB hub (the FM-1 and the controller both on it) or a powered OTG adapter. No firmware can
+  change this.
+- **What the row says:** OFF; ON: NO DEVICE (the host, nothing MIDI attached); the controller's product name once it
+  runs (and a card USB DEVICE with it); WAIT: COMPUTER (on, but a computer has the port, below). A device that is not
+  MIDI says USB: NOT A MIDI DEVICE, a low-speed one USB: DEVICE TOO SLOW, an unplugged one USB DEVICE GONE.
+- **MIDI:** the controller's notes and clock arrive as USB's (source 1: they play the selected lane, the drums'
+  channel the drums, and MIDI CLOCK USB follows it); what Cardbox sends to USB (NOTES OUT, the clock) goes to the
+  controller while one is connected. Its SysEx is ignored and the song dump is not sent to it.
+- **The computer and updates:** while the port hosts there is no computer: no USB-MIDI to a DAW, no SongMaker
+  export and no update over USB. So every run starts as the computer's device, and with USB HOST on the port turns
+  host only 5 s after power-on, and only if no computer has configured it by then: plugged into a computer, Cardbox
+  stays its device (WAIT: COMPUTER), so an update can always get in. Turning the row OFF gives the port back to the
+  computer at once; turning it ON switches at once, whatever is on the port. UBOOT (OCT- + OCT+ 5 s) is untouched.
+- **Inside:** felucca-bsp's `usb_host.c` (from Melodee; MPL-2.0) in `firmware/src/`, behind `FELUCCA_USB_HOST`
+  (on in firmware.c; off, and forced off, in the update loader, whose image is byte-for-byte unchanged); usb.c's
+  hooks: the poll (TIMER5: the host's endpoints instead of the device's, `uh_poll` out of line), the retry, the
+  detach, MIDI out ready for either; the main loop runs `usb_host_task`. Enumeration blocks the main loop (the screen
+  and keys pause, up to seconds with a hub; the sound and the watchdog go on). `src/uhost.c` gives the app
+  `uhost_*` (platform.h). Cost: image +4 KB, RAM +0.5 KB; TIMER5 +3 % in device mode; `uh_poll` budgeted alone.
+- **Tests (host, tests/app_test.c uhost_test, a simulated port):** off by default; the row on and off; ON: NO
+  DEVICE; a controller's name and card; its note playing the lane; unplugged and not-MIDI messages; power-on: the
+  device for the first 5 s then the host, or staying the computer's with a computer on the port; the setting across
+  the demo. **Not covered (real hardware only):** enumeration of a real controller, a hub, MIDI out to a device,
+  unplugging and plugging again, the switch back to a computer and an update after it. felucca-bsp's own SIE-model
+  tests of usb_host.c are not run here.
 
 ## Performance FX (built, 2026-11-28)
 
@@ -375,16 +484,70 @@ Code: `firmware/app/dbx_pfx.c` (knobs, chips), `dbx_dsp.c` `pfx_run` and `dly_th
   (pfx_on_bar.png), HOME + ENV, the help card giving way to the chips; the MIDI clock unbroken while playing
   with GLITCH, STOP and THROW up, and everything at rest (bit-exact) after.
 
+## The AUTO lane (built, 2026-11-30)
+
+A sixth lane under SYN 4 whose clips move the four performance FX (GLITCH, FILTER, STOP, THROW) and the five lanes'
+levels as the song plays. Its clips are clips: placed, looped, copied, linked, split, glued, resized and deleted in
+the Arrangement as any other, and launched from THE TABLE (its sixth column). Code: `dbx_seq.c` (auto_tick,
+auto_event, auto_chase), `dbx_dsp.c` (auto_v, pfx_eff, the glided levels), `dbx_ui.c` (auto_live, auto_lock,
+auto_toggle, draw_auto_rows).
+
+- **What a clip holds:** locks. A lock sets one target to a value from its step on; the value holds until the next
+  lock for that target in the clip (a step graph, not a ramp; recorded moves are dense enough to sound smooth, and
+  the levels glide over ~3 ms so a step never clicks). Targets (`AT_*`): GLITCH (OFF, 1/8 .. 1/64), FILTER (0..127,
+  64 off), STOP and THROW (0..127), then DRM, S1..S4 LVL (0..127). An event's key is the target and its value + 1 is
+  in its `len` (vel 127 = alive), so the clip format, the records and the song stream are unchanged.
+- **Playing:** where the playhead is on an AUTO clip, the targets it has set override the knobs (HOME + KNOB 1..4) and
+  the Mixer's faders; targets it has not set stay where the hand left them. Wherever the playhead jumps (PLAY, the
+  loop going round, the song's end, another AUTO placement, an edit), the lane **chases**: each target takes the last
+  value its clip set at or before that point, so a loop sounds as it would played straight through. Where no AUTO
+  clip is, and at STOP, every target is the knob's or fader's again. A target being turned by hand (HOME + its knob,
+  the lane's level in the Mixer or THE TABLE) is left alone by the lane until 300 ms after the hand stops: the hand
+  wins. While the song plays and an AUTO clip sets GLITCH or STOP, GLITCH's buffer keeps filling (`pfx_arm`).
+- **Step locks (the Clip view on the AUTO lane, stopped):** four targets show at a time (the page of the selected
+  one: the FX, then the levels), each a row with its locks as dots and the value held drawn up to the next lock.
+  **KNOB 1** picks the target (AUTOMATE: FILTER), **KNOB 2** sets its lock at the cursor (made from the knob's or
+  fader's value if there is none: GLITCH a length a detent, the rest 2 a detent), **any key** puts a lock there at
+  the current value or takes it out (the cursor then steps on, as drum steps do), **KNOB 4** the clip's length,
+  SELECT the cursor, ALGO the grid, KNOB 3 nothing (a lock has no length). The info line names the target. An empty
+  bar gets a new one-bar clip on the first lock. HOME held shows this page's help.
+- **Recording moves:** with the AUTO lane selected, REC armed and the song playing, HOME + KNOB 1..4 and a lane's
+  level (the Mixer's KNOB 1, THE TABLE's KNOB 3) are written into the AUTO lane at the playhead as a take: the clip
+  there, or a new one that grows bar by bar (the take rules of the other lanes: undo with REC twice, trimmed at its
+  end). A value is written at most once a 1/32 (the same step again updates it) and only when it changed. With
+  another lane selected the moves are only heard, never written, so playing a filter over a drum take does not
+  automate it.
+- **What the AUTO lane does not do:** the keys and MIDI notes play nothing while it is selected (the drum channel
+  still plays the drums); the Sound, FX, Scale and Arp views do not open on it (AUTO LANE: NO SOUND OR FX); it has no
+  mute, solo, level or send (THE TABLE's KNOB 3 and 4 say so).
+- **Screens:** the Arrangement's lanes are 31 px (six under the ruler); a lane's card shows its suit and number side
+  by side. THE TABLE's columns are 40 px (six). The Mixer keeps its five strips.
+- **Stored:** the arrangement record grows by the AUTO lane's 64 placements, appended at its end: a v0.5 record
+  (five lanes, 964 bytes) loads with the AUTO lane empty, and v0.5 firmware reading a v0.6 record drops it (its
+  size no longer matches: it starts with an empty arrangement, as it does for any record it does not know). THE
+  TABLE's AUTO slots are 16 bytes appended to the settings record (`tbl_auto`); everything kept per sound lane (the
+  mixer, FX, MIDI channels, arps, chords, presets) is still five wide (`NSLN`), so those records are unchanged. In
+  the song stream the AUTO placements carry lane 5, which a v0.5 reader skips, and its clips lane 5, which
+  clip_check there drops.
+- **Budgets:** `auto_tick` (once a tick, outside the sound lanes' loop: seq_tick stays at its cost) and
+  `auto_chase` (rare: a jump) are in tests/target_budget.txt; the levels' glide is five multiply-adds a block in
+  dsp_render. RAM +0.5 KB (the arrangement's sixth row, the hands' times), image +4 KB (264.7 KB).
+- **Tests (app_test.c auto_lane):** a key's lock and its removal, KNOB 1 and 2, playback into the FX and a level
+  (the glide arriving), the chase round a loop, the hand winning and letting go, STOP giving everything back, THE
+  TABLE's AUTO slot, a take of HOME + KNOB 2 written only to the AUTO lane, EDIT kept from the Sound view, the keys
+  silent, a v0.5 arrangement record; layout lint of the AUTO Clip view (both pages), its help, the Arrangement and
+  THE TABLE with six lanes.
+
 ## What is stored (flash store: 36 records of 4 KB)
 
 The song library: slots 19..35 (above, "The library"). The song in memory:
 - settings (tempo, swing, quantize, metronome, clock source, MIDI channels, mixer, FX, scale, arp, reverb, chords,
-  THE TABLE): 1 record; the reverb's fields (`rev`, `rsend`), then the chords (`chord`) and THE TABLE (`tbl`, `tq`)
-  are appended at its end, so an older, shorter record loads with them at their defaults (every send 0, CHORD OFF,
+  THE TABLE, Bluetooth): 1 record; the reverb's fields (`rev`, `rsend`), then the chords (`chord`), THE TABLE (`tbl`,
+  `tq`), its slots 9..16 (`tbl_hi`), Bluetooth's setting (`bt`) and USB HOST (`uhost`) are appended at its end, so an older, shorter record loads with them at their defaults (every send 0, CHORD OFF,
   the table empty)
 - sounds (drum kit + 4 synth instruments): 1 record, version 2 (16 bytes a drum, 64 a synth: room to grow); a
   version 1 record (8 and 32) is converted on load, the new parameters at their defaults
-- arrangement (placements: up to 64 per lane, loop range): 1 record
+- arrangement (placements: up to 64 per lane, six lanes since v0.6, the AUTO lane's appended): 1 record
 - clips: up to 64 clips of up to 126 events (1012 bytes each), 4 clips per record: 16 records (slots 3..18)
 
 Saved on SAVE (in the song loader, with a library copy) and by the low-battery save; loaded at power-on; damaged
@@ -427,7 +590,7 @@ Finished (2026-11-27), each covered by tests/app_test.c:
   while nothing else was edited since the take and the take touched at most 8 clips; otherwise it says why.
 - **Count-in (Global: COUNT-IN 1 BAR):** REC + PLAY clicks a bar first (the first beat accented) while the song waits;
   the bar shows the beats to go in red; nothing is recorded until the song runs.
-- **MIDI clock in (Global: MIDI CLOCK USB or TRS):** 24 clocks a quarter move the song (4 ticks each); START plays from
+- **MIDI clock in (Global: MIDI CLOCK USB, TRS or BLUETOOTH):** 24 clocks a quarter move the song (4 ticks each); START plays from
   the top, CONTINUE from where it stopped, STOP stops, SONG POSITION moves it while stopped. Only the chosen source is
   followed. The time between clocks, averaged, sets the tempo (Global shows EXT and it; the delay follows it).
 - **The metronome from anywhere:** HOME+LFO turns it on and off (a stamp says CLICK ON / CLICK OFF), as well as
@@ -478,15 +641,32 @@ Added (2026-11-28), covered by tests/app_test.c (chord_test, table_test):
 - Chord input: a STRUM (the chord's notes spread over 0..100 ms) as a fifth value or a third page; whether MIDI in
   should go through CHORD too (built: the keys only).
 - THE TABLE: whether a lane handed back by OCT+ should rejoin the arrangement at once or at the next launch point;
-  more than eight rows (scrolling); follow actions (a slot that launches the next after n passes).
+  follow actions (a slot that launches the next after n passes).
 - Performance FX: a momentary mode (an FX only while HOME is held, for GLITCH and STOP); a longer GLITCH buffer
   (1/8 at any tempo, 1/4 slices) if the delay's buffer were halved (2 x 16384, 0.37 s, frees 64 KB); GATE (a
   tempo-synced chop) as a fifth FX on a second HOME page; whether THROW should also feed the reverb.
 
+## v0.7 additions (from player feedback; covered by tests/app_test.c: presetpage_test, envview_test, clearbar_test,
+## notefocus_test and the Global rows)
+
+- **PRESET page, envelope pictures:** under Sound, above.
+- **KEY LIGHT (Global, the last row; the unit's setting, kept across song loads):** GLOW (the default, and what every
+  older record means) lights every note key dimly (the hardware's dim glow, `fm1_led_key_dim`) so the keyboard can be
+  seen in the dark, the keys that matter (held, in the scale, a step at the cursor) stay fully lit; LIT ONLY is the
+  old behaviour. The glow's strength is the platform's (MENU > LEDS DIM HI / LO).
+- **CLEAR BAR (Clip view, HOME+SCL twice):** the bar the cursor is in is emptied: every note or hit that starts in it
+  goes, a note held in from the bar before is cut at the bar line. The rest of the clip stays; the first press asks
+  ("CLEAR BAR 3?", HOME+SCL AGAIN).
+- **One note of a chord (Clip view, synth lanes, HOME+ALGO):** KNOB 1 (pitch), 2 (velocity) and 3 (length) change
+  every note that starts at the cursor, the chord as one (an octave in one move: KNOB 1 by 12). HOME+ALGO picks one
+  note instead: ALL, then the notes from the top down (a gold bar marks it on the card). KNOB 3 then lengthens only
+  that note (the bass under a chord held longer), KNOB 1 moves only it. SELECT (another step) or leaving the view
+  goes back to ALL. Not built: a one-press octave for a whole chord (KNOB 1 by 12 does it).
+
 ## Out of scope for v1
 
 Chorus, song chains other than the
-arrangement, samples, Bluetooth/WiFi. Loading a song sent from a computer (SysEx in is the update protocol's).
+arrangement, samples, WiFi, Bluetooth audio (A2DP), Bluetooth pairing, powering a USB device from the FM-1. Loading a song sent from a computer (SysEx in is the update protocol's).
 
 ## Milestones
 

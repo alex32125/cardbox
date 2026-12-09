@@ -26,8 +26,12 @@ enum { A_HEAD, A_B0, A_B1, A_B2, A_B3, A_POP, NA };
 #define CLIP_W 192
 #define ARR_X 46                 /* the Arrangement's first bar */
 #define ARR_W 192
-#define LANE_H 38
-#define NGROWS 9u                /* Global's rows (eight on the screen, they scroll) */
+#define LANE_H 31                /* six lanes (v0.6: the AUTO lane) under the ruler: 20 + 6 x 31 = 206 */
+#define NGROWS 13u               /* Global's rows (eight on the screen, they scroll) */
+#define GR_BT 9u                 /* ... BLUETOOTH */
+#define GR_BTDEV 10u             /* ... BT DEVICE */
+#define GR_UHOST 11u             /* ... USB HOST */
+#define GR_KEYLIT 12u            /* ... KEY LIGHT */
 #define HOLD_MS 400u
 #define HELP_MS 500u
 #define DTAP_MS 300u
@@ -86,8 +90,15 @@ static struct {
     uint8_t last_note;
     uint8_t cgrid, cspan, clen;  /* Clip view: grid (GRID_TICKS), zoom level (SPANQ), entry length in grid steps */
     uint8_t roll;                /* Clip view, a synth lane: the piano roll (0: the note cards) */
+    uint8_t atgt;                /* Clip view, the AUTO lane: the target KNOB 1 picked (AT_*) */
+    uint8_t auto_last[NAUTO];    /* the AUTO lane's take: the value written last per target (+1, 0 none) */
+    uint32_t auto_t[NAUTO];      /* when each target was last turned by hand (auto_touch lets go after 300 ms) */
     uint8_t entry_pending;       /* a note was written: the cursor moves on when every key is up */
     uint8_t del_armed;           /* HOME+SAVE pressed once: a second time deletes the clip */
+    uint8_t pstyle, ppos, pabsent;   /* Sound view, PRESET page: the style filter (0: ALL), the sound's place in it */
+    uint8_t nfocus;              /* Clip view: which note at the cursor KNOB 1..3 edit (HOME+ALGO): 0 all of them (the
+                                  * chord), 1 the highest, 2 the next one down ... (as the cards list them) */
+    uint8_t clr_armed;           /* HOME+SCL pressed once (Clip view): a second time clears that bar */
     uint8_t songs;               /* the song loader is up (SAVE or HOME+ARP) */
     uint8_t s_save;              /* ... opened by SAVE: a save there closes it again */
     uint8_t ssel, s_arm, s_arm_row, s_need;   /* its row; the action asked (1 load, 2 store, 3 delete) on which row;
@@ -98,6 +109,14 @@ static struct {
     uint8_t new_armed;           /* HOME+EDIT pressed once: a second time clears the song */
     uint32_t new_t;
     uint8_t pop_shown;           /* the dialog box is on the screen */
+    /* Bluetooth (Global's BLUETOOTH and BT DEVICE rows; bt_follow) */
+    uint8_t bt_boot;             /* the power-on start done (or skipped) */
+    uint8_t bt_scan;             /* the scan running for the BT DEVICE row */
+    uint8_t bt_pend, bt_pick;    /* a device picked with a knob, waiting to connect: 0 NONE (let go), else found + 1 */
+    uint32_t bt_pick_t;          /* when it was turned last */
+    char bt_pick_name[BT_NAME_MAX + 1];
+    uint8_t bt_link;             /* what was linked at the last frame: 0 none, 1 a computer, 2 a device */
+    uint8_t uh_boot;             /* USB HOST's power-on switch done (or not wanted) */
     uint8_t anim_key;            /* the step that pops: its key, its tick, since when */
     uint16_t anim_tick;
     uint16_t ccur;               /* Clip view: the cursor, a tick in the clip */
@@ -108,6 +127,7 @@ static struct {
     int16_t azx, czx;            /* gliding: the x the cursor is held at (-1: not gliding) */
     int16_t copy_clip, copy_len;
     int16_t take_pl[NLANES];     /* the placement the current take made on each lane (extended as it goes on) */
+    uint8_t take_end;            /* a recording pass has just ended: take_trim after its last notes are in */
     uint8_t rec_was;             /* recording at the last frame (a new pass starts new takes) */
     uint32_t zoom_t;             /* the zoom's last turn (the gauge shows for a second) */
     uint32_t splash_t0, splash_f; /* the opening: since when, the shot drawn last */
@@ -117,7 +137,7 @@ static struct {
     uint8_t pop_kind;            /* the kind on screen: 0 a dealt card, 1 tape, 2 a stamp (each its own place) */
     uint8_t kf;                  /* the knob turned last (its chip rings gold for a second), since kf_t */
     uint32_t kf_t;
-    uint32_t del_t, glo_t, home_t, rec_tap_t, pop_until, spark_t0, anim_t0, last_buttons, last_notes;
+    uint32_t clr_t, del_t, glo_t, home_t, rec_tap_t, pop_until, spark_t0, anim_t0, last_buttons, last_notes;
     uint32_t sig[NA];
     uint32_t combo_used;         /* HOME held: a combination used, so its release does nothing more */
     char pop_t[40], pop_v[24];   /* the dialog box: a title (or a message) and a value ("" for a message) */
@@ -128,9 +148,11 @@ static uint32_t hsh(uint32_t h, uint32_t v) { return (h ^ v) * 16777619u; }
 /* the performance FX (dbx_pfx.c, included after this file): HOME + KNOB 1..4 */
 static void pfx_encoders(int32_t *kd);
 static int pfx_panel(void);
+static int auto_gs(void);
 static void pfx_draw_body(int full);
 static int pfx_any(void);
 static void pfx_all_off(void);
+static uint8_t pfxv[4];                          /* (dbx_pfx.c: the performance FX's knobs) */
 #define H0 2166136261u
 
 static void popup(const char *title, const char *val)   /* a value (or, val 0, a message) in the dialog box */
@@ -190,12 +212,13 @@ static int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v;
 /* Editing a slot's clip (ui.tb_ed): no placement is shown, so everything that works on one (its length, split, glue,
  * copy, delete, the playhead's bar) finds none, and the clip is the slot's. */
 static int cur_pl(void) { return ui.tb_ed ? -1 : pl_at(set.lane, set.cursor); }
+#define STEP_LANE() (set.lane == L_DRUMS || set.lane == L_AUTO)   /* the Clip view steps (no lengths, no roll) */
 
 static int cur_clip(void)                        /* the clip under the cursor on the selected lane, -1: none */
 {
     int p = cur_pl();
     if (ui.tb_ed) {
-        uint32_t v = set.tbl[set.lane][ui.tsel % NSLOT];
+        uint32_t v = TBL(set.lane, ui.tsel % NSLOT);
         return v && v <= NCLIPS && clips[v - 1u].used ? (int)v - 1 : -1;
     }
     return p < 0 ? -1 : (int)arr.pl[set.lane][p].clip - 1;
@@ -256,12 +279,14 @@ static void note_name(char *b, uint32_t n)
     fmt_int(b + str_len(b), (int32_t)(n / 12u) - 1);
 }
 
+static const char *pst_style_name(uint32_t style) { return style ? STYLE_NAME[(style - 1u) % NSTYLE] : "ALL"; }
 static void param_text(char *b, const pdef_t *d, uint32_t v)
 {
     switch (d->kind) {
     case K_BIP: sfmt(b, (int32_t)v - 64, 1); break;
     case K_SEMI: sfmt(b, (int32_t)v - 24, 1); break;
-    case K_WAVE: str_cpy(b, WAVE_NAME[v & 3u], 12); break;
+    case K_WAVE: str_cpy(b, WAVE_NAME[v % 5u], 12); break;
+    case K_ALGO: str_cpy(b, ALGO_NAME[v & 3u], 12); break;
     case K_MODE: str_cpy(b, v ? "POLY" : "MONO", 12); break;
     case K_LFO: str_cpy(b, LFO_NAME[v % 3u], 12); break;
     case K_SYNC: str_cpy(b, DT_NAME[v % NDT], 12); break;
@@ -283,6 +308,13 @@ static void param_text(char *b, const pdef_t *d, uint32_t v)
     case K_CTYPE: str_cpy(b, CT_NAME[v % NCT], 12); break;
     case K_CINV: str_cpy(b, CINV_NAME[v & 3u], 12); break;
     case K_CVOIC: str_cpy(b, CV_NAME[v % NCV], 12); break;
+    case K_PSTYLE: str_cpy(b, pst_style_name(v), 12); break;
+    case K_PSOUND:                                   /* its place in the list, -- for a sound from another style */
+        if (ui.pabsent)
+            str_cpy(b, "--", 12);
+        else
+            fmt_int(b, (int32_t)v + 1);
+        break;
     default: fmt_int(b, (int32_t)v); break;
     }
 }
@@ -365,8 +397,18 @@ static void slider(int32_t x, int32_t y, int32_t w, uint32_t v, uint32_t max, in
 #define C_PAPER RGB(237, 230, 214)       /* a card's face */
 static void suit_at(uint32_t l, int32_t x, int32_t y, uint32_t px, uint16_t c, uint16_t under)
 {
-    const uint8_t *mk = px >= 20u ? SUIT20[l % 5u] : px >= 14u ? SUIT14[l % 5u] : SUIT10[l % 5u];
-    uint32_t sz = px >= 20u ? 20u : px >= 14u ? 14u : 10u;
+    const uint8_t *mk;
+    uint32_t sz;
+    if (l >= L_AUTO) {                           /* the AUTO lane: no suit, a ramp and a step (automation) */
+        int32_t s = px >= 20u ? 20 : px >= 14u ? 14 : 10, t = s >= 14 ? 2 : 1;
+        (void)under;
+        cv_line_t(x, y + s - 2, x + s / 2 - 1, y + 1, c, t);
+        cv_rect(x + s / 2 - 1, y + 1, t, s / 2, c);
+        cv_rect(x + s / 2 - 1, y + s / 2, s / 2 + 1, t, c);
+        return;
+    }
+    mk = px >= 20u ? SUIT20[l % 5u] : px >= 14u ? SUIT14[l % 5u] : SUIT10[l % 5u];
+    sz = px >= 20u ? 20u : px >= 14u ? 14u : 10u;
     cv_alpha(x, y, sz, sz, mk, ramp(c, under));
 }
 
@@ -578,7 +620,7 @@ static uint32_t gauge_level(uint32_t *n)         /* the level (0: zoomed in the 
         *n = NZA;
         return set.zoom;
     }
-    if (set.lane != L_DRUMS) {                   /* the note cards are the first notch */
+    if (!STEP_LANE()) {                          /* the note cards are the first notch */
         *n = NZC + 1u;
         return ui.roll ? ui.cspan + 1u : 0u;
     }
@@ -688,7 +730,15 @@ static void icon_drum(int32_t x, int32_t y, uint16_t c, uint16_t under)   /* fou
 static void icon_wave(int32_t x, int32_t y, uint32_t wave, uint16_t c)   /* a waveform, 14 x 12 */
 {
     int32_t i;
-    switch (wave & 3u) {
+    switch (wave % 5u) {
+    case W_SUPER:                                /* super: a saw and a fainter one behind it */
+        cv_line_t(x + 2, y + 8, x + 7, y + 1, c, 1);
+        cv_line_t(x + 7, y + 1, x + 7, y + 8, c, 1);
+        cv_line_t(x + 7, y + 8, x + 13, y + 1, c, 1);
+        cv_line_t(x, y + 10, x + 6, y + 3, c, 2);
+        cv_line_t(x + 6, y + 3, x + 6, y + 10, c, 2);
+        cv_line_t(x + 6, y + 10, x + 12, y + 3, c, 2);
+        break;
     case 0:                                      /* saw */
         cv_line_t(x, y + 10, x + 6, y + 1, c, 2);
         cv_line_t(x + 6, y + 1, x + 6, y + 10, c, 2);
@@ -716,7 +766,9 @@ static void icon_wave(int32_t x, int32_t y, uint32_t wave, uint16_t c)   /* a wa
 
 static void lane_icon(uint32_t l, int32_t x, int32_t y, uint16_t c, uint16_t under)
 {
-    if (l == L_DRUMS)
+    if (l >= L_AUTO)
+        suit_at(l, x, y, 10, c, under);
+    else if (l == L_DRUMS)
         icon_drum(x, y, c, under);
     else
         icon_wave(x, y, snd.syn[l - 1u][SP_WAVE1], c);
@@ -794,7 +846,7 @@ static uint32_t lanes_sig(uint32_t l0, uint32_t l1)
     uint32_t h = hsh(hsh(hsh(hsh(H0, ui.a0t), ui.avis16), set.cursor), set.lane), l;
     h = hsh(hsh(h, model_gen), dsp_mute_mask);
     for (l = l0; l < l1; l++)
-        h = hsh(hsh(h, set.mute[l]), l ? snd.syn[l - 1u][SP_WAVE1] : 0u);
+        h = hsh(hsh(h, l < NSLN ? set.mute[l] : 0u), l && l < NSLN ? snd.syn[l - 1u][SP_WAVE1] : 0u);
     return hsh(h, l0);
 }
 
@@ -814,7 +866,9 @@ static void draw_events(const clip_t *c, uint32_t lane, uint32_t base, uint32_t 
             x = ax(base + at) + 4;
             if (x >= xmax - 3)
                 continue;
-            yy = lane == L_DRUMS ? y + 12 + (int32_t)e->key * 2 : y + 29 - (int32_t)(e->key % 16u);
+            yy = lane == L_DRUMS  ? y + 9 + (int32_t)e->key * 2
+                 : lane == L_AUTO ? y + 23 - (int32_t)((e->len - 1u) % 128u * 12u / AUTO_MAX[e->key % NAUTO])
+                                  : y + 24 - (int32_t)(e->key % 12u);
             cv_rect(x, yy, 3, 1, ink);
         }
 }
@@ -826,7 +880,7 @@ static void draw_lanes(uint32_t l0, uint32_t l1, uint32_t y0)
     cv_begin(240, (l1 - l0) * LANE_H, C_NIGHT);
     for (l = l0; l < l1; l++) {
         int32_t y = (int32_t)(l - l0) * LANE_H, x0, x1, x;
-        int sel = l == set.lane, muted = set.mute[l] || (dsp_mute_mask >> l & 1u);
+        int sel = l == set.lane, muted = l < NSLN && (set.mute[l] || (dsp_mute_mask >> l & 1u));
         uint16_t col = muted ? ux_mix(C_NIGHT, LANE_COL[l], 30) : LANE_COL[l];
         uint16_t road = sel ? ux_mix(C_BAND, LANE_COL[l], 8) : C_BAND;
         char d[4];
@@ -835,11 +889,13 @@ static void draw_lanes(uint32_t l0, uint32_t l1, uint32_t y0)
             if (sel)
                 cv_rrect(9, y + 2, 26, LANE_H - 4, 5, C_YELLOW, C_NIGHT);
             cv_rrect(11, y + 4, 22, LANE_H - 8, 4, face, sel ? C_YELLOW : C_NIGHT);
-            suit_at(l, 15, y + 7, 14, ink, face);
-            if (l) {
+            if (l == L_DRUMS || l == L_AUTO)     /* the joker and the AUTO lane: a mark alone */
+                suit_at(l, 15, y + 9, 14, ink, face);
+            else {                               /* a suit and its number side by side */
+                suit_at(l, 13, y + 11, 10, ink, face);
                 d[0] = (char)('0' + l);
                 d[1] = 0;
-                cv_text_in(11, y + 22, 22, &AF_S, d, C_INK, face);
+                cv_text_in(23, y + 8, 10, &AF_S, d, C_INK, face);
             }
         }
         /* the band, thin lines at the bars (and the beats when zoomed in) */
@@ -1010,8 +1066,8 @@ static uint32_t clip_sig(uint32_t part)
     uint32_t h = hsh(hsh(hsh(hsh(H0, part), set.lane), set.cursor), ui.ccur);
     h = hsh(hsh(hsh(hsh(h, model_gen), ui.cgrid), ui.cspan), ui.clen);
     h = hsh(hsh(h, ui.cv0), ui.csp16);
-    h = hsh(hsh(hsh(h, ui.roll_base), (uint32_t)(cur_clip() + 1)), set.drum);
-    h = hsh(hsh(h, ui.tb_ed), ui.tsel);
+    h = hsh(hsh(hsh(hsh(h, ui.roll_base), (uint32_t)(cur_clip() + 1)), set.drum), ui.atgt);
+    h = hsh(hsh(hsh(h, ui.tb_ed), ui.tsel), ui.nfocus);
     return hsh(hsh(hsh(hsh(h, anim_phase()), set.scale), set.root), set.lane ? fm1_in.notes : 0u);
 }
 
@@ -1053,7 +1109,10 @@ static void draw_clip_info(void)
     cat(b, t, sizeof b);
     cv_text(6, CAP_IN(M, 24), &AF_M, b, C_TEXT);
     str_cpy(b, GRID_NAME[ui.cgrid % NGRID], sizeof b);
-    if (set.lane != L_DRUMS) {                   /* (the step length: a synth note's; drums go one step) */
+    if (set.lane == L_AUTO) {                    /* the target its knobs set */
+        cat(b, " ", sizeof b);
+        cat(b, AUTO_NAME[ui.atgt % NAUTO], sizeof b);
+    } else if (!STEP_LANE()) {                   /* (the step length: a synth note's; drums go one step) */
         cat(b, " x", sizeof b);
         fmt_int(t, ui.clen);
         cat(b, t, sizeof b);
@@ -1179,6 +1238,57 @@ static void draw_drum_rows(uint32_t half, uint32_t y0)   /* two of the page's fo
     cv_blit(0, y0);
 }
 
+/* The AUTO lane's clip: four targets at a time (the page of the one KNOB 1 picked: the FX, the levels), each a row
+ * with its locks as gems and the value they hold drawn as a step graph up to the next lock (or the clip's end) */
+static void draw_auto_rows(uint32_t half, uint32_t y0)
+{
+    int c = cur_clip();
+    uint32_t r0 = ui.atgt / 4u * 4u + half * 2u, r, i, j, v0 = view0(), sp = span_t(), ct = clip_ticks(c);
+    uint16_t col = LANE_COL[L_AUTO];
+    cv_begin(240, 2u * DRUM_H, C_NIGHT);
+    for (r = r0; r < r0 + 2u; r++)
+        if (r == ui.atgt)
+            cv_rect(0, (int32_t)(r - r0) * DRUM_H, 240, DRUM_H, C_CARD);
+    draw_time_grid(2 * DRUM_H, ct, 0, DRUM_H);
+    for (r = r0; r < r0 + 2u; r++) {
+        int32_t ry = (int32_t)(r - r0) * DRUM_H, sel = r == ui.atgt;
+        uint16_t under = sel ? C_CARD : C_NIGHT;
+        cv_rect(0, ry + DRUM_H - 1, 240, 1, C_GRID_ROW);
+        if (r >= NAUTO)
+            continue;
+        if (sel)
+            cv_rrect(2, ry + 8, 3, DRUM_H - 16, 1, col, C_CARD);
+        cv_text(11, ry + CAP_IN(M, DRUM_H), &AF_M, AUTO_SHORT[r], sel ? C_TEXT_HI : C_MUTED);
+        if (c < 0)
+            continue;
+        for (i = 0; i < clips[c].n; i++) {       /* each lock: its value held to the next one */
+            const ev_t *e = &clips[c].ev[i];
+            uint32_t to = ct, h;
+            int32_t xa, xb;
+            if (!e->vel || e->key != r)
+                continue;
+            for (j = 0; j < clips[c].n; j++) {
+                const ev_t *f = &clips[c].ev[j];
+                if (f->vel && f->key == r && f->tick > e->tick && f->tick < to)
+                    to = f->tick;
+            }
+            if (to <= v0 || e->tick >= v0 + sp)
+                continue;
+            xa = e->tick < v0 ? GRID_X : clip_x(e->tick);
+            xb = to >= v0 + sp ? GRID_X + CLIP_W : clip_x(to);
+            h = (e->len - 1u) * (uint32_t)(DRUM_H - 14) / AUTO_MAX[r];
+            if (xb > xa)
+                cv_rect(xa, ry + DRUM_H - 6 - (int32_t)h, xb - xa, (int32_t)h + 1, ux_mix(under, col, 35));
+            if (xb > xa)
+                cv_rect(xa, ry + DRUM_H - 6 - (int32_t)h, xb - xa, 2, ux_mix(under, col, 80));
+            if (e->tick >= v0)
+                gem(xa + 3, ry + DRUM_H - 6 - (int32_t)h, 7, col, under);
+        }
+    }
+    draw_cursor(2 * DRUM_H);
+    cv_blit(0, y0);
+}
+
 static int key_held_for(uint32_t note)           /* a key down that plays this note (the keyboard lights it) */
 {
     uint32_t k, keys = fm1_in.notes;
@@ -1263,7 +1373,7 @@ static void draw_roll_rows(uint32_t r0, uint32_t y0)   /* four of the roll's eig
 static const int16_t CARD_X[NCARD] = {2, 45, 88, 155, 198};
 static const int16_t CARD_W[NCARD] = {40, 40, 64, 40, 40};
 
-static int cards_on(void) { return set.lane != L_DRUMS && !ui.roll; }
+static int cards_on(void) { return !STEP_LANE() && !ui.roll; }
 static uint32_t card_mid(void)                   /* the middle card's step: the playhead's, else the cursor's */
 {
     int pt = play_tick();
@@ -1374,6 +1484,8 @@ static void draw_cards(void)
             for (k = 0; k < shown; k++) {        /* the notes, louder ones brighter */
                 uint16_t col = ux_mix(face, C_INK, 45 + vels[k] * 55 / 127);
                 note_name(b, keys[k]);
+                if (cursor && ui.nfocus == k + 1u)       /* the note KNOB 1..3 edit alone (HOME+ALGO): a gold bar */
+                    cv_rect(x + 4, ny + 2, 3, i == 2u && k == 0u && fits_large(b, w - 8) ? 24 : 12, C_YELLOW);
                 if (i == 2u && k == 0u && fits_large(b, w - 8)) {
                     cv_text_in(x + 2, ny, w - 4, &AF_L, b, col, face);
                     ny += 30;
@@ -1476,6 +1588,8 @@ static int spage_ok(uint32_t pg)                 /* a synth page this lane's eng
     uint32_t e = set.lane == L_DRUMS ? EN_ANALOG : snd.syn[set.lane - 1u][SP_ENGINE] % NENG;
     if (pg == PG_OSC)
         return e == EN_ANALOG;
+    if (pg == PG_ENGINE3)                        /* FM's algorithm */
+        return e == EN_FM;
     if (pg == PG_ENGINE2)
         return ENG_PAR[e][3].name[0] != 0;
     return pg < NSPAGE;
@@ -1525,6 +1639,62 @@ static uint32_t page_now(void)
     return set.lane == L_DRUMS ? ui.dpage % NDPAGE : ui.spage % NSPAGE;
 }
 
+/* ---- the PRESET page: browse the 128 sounds by style (BASS, LEAD, PAD, ...: SPRESET_STYLE, tools/gen_presets.py).
+ * ui.pstyle is the filter (0: ALL); PRESETS and the SOUND chip step through the presets of that style only, in their
+ * order, so the sound you are on stays in its own family. The filter is not stored (a view setting). */
+static uint32_t pst_count(uint32_t style)        /* the presets in a style (0: all of them) */
+{
+    uint32_t i, n = 0;
+    for (i = 0; i < NSPRESET; i++)
+        n += !style || SPRESET_STYLE[i] == style;
+    return n;
+}
+static int pst_nth(uint32_t style, uint32_t n)   /* the preset number of the style's n-th, -1 past the end */
+{
+    uint32_t i;
+    for (i = 0; i < NSPRESET; i++)
+        if ((!style || SPRESET_STYLE[i] == style) && n-- == 0u)
+            return (int)i;
+    return -1;
+}
+static int pst_pos(uint32_t style, uint32_t preset)   /* where a preset sits in the style's list, -1 if not in it */
+{
+    uint32_t i, n = 0;
+    if (preset >= NSPRESET || (style && SPRESET_STYLE[preset] != style))
+        return -1;
+    for (i = 0; i < preset; i++)
+        n += !style || SPRESET_STYLE[i] == style;
+    return (int)n;
+}
+static void pst_sync(void)                       /* ui.ppos / ui.pabsent from the lane's preset and the filter */
+{
+    int q = pst_pos(ui.pstyle % (NSTYLE + 1u), snd.preset[set.lane] % NSPRESET);
+    ui.pabsent = q < 0;
+    ui.ppos = (uint8_t)(q < 0 ? 0 : q);
+}
+static void pst_step(int32_t d)                  /* the next (d > 0) or previous preset of the style: loaded */
+{
+    uint32_t st = ui.pstyle % (NSTYLE + 1u), n = pst_count(st), cur = snd.preset[set.lane] % NSPRESET;
+    int q = pst_pos(st, cur);
+    int32_t t;
+    char t1[24];
+    if (!n)
+        return;
+    if (q < 0)                                   /* the sound is from another style: in at the list's near end */
+        t = d > 0 ? 0 : (int32_t)n - 1;
+    else
+        t = ((q + (d > 0 ? 1 : -1)) % (int32_t)n + (int32_t)n) % (int32_t)n;
+    snd_load_preset(set.lane, (uint32_t)pst_nth(st, (uint32_t)t));
+    str_cpy(t1, st ? STYLE_NAME[st - 1u] : "SOUND", sizeof t1);   /* "BASS 3 / 18" or "SOUND 14 / 128" */
+    cat(t1, " ", sizeof t1);
+    fmt_int(t1 + str_len(t1), st ? t + 1 : (int32_t)snd.preset[set.lane] + 1);
+    cat(t1, " / ", sizeof t1);
+    fmt_int(t1 + str_len(t1), (int32_t)n);
+    popup(t1, SPRESET_NAME[snd.preset[set.lane]]);
+    dirty |= DIRTY_SND;
+    app_redraw = 1;
+}
+
 static uint8_t *param_ptr(uint32_t i, const pdef_t **d)   /* the page's i-th parameter, 0: none */
 {
     uint32_t p = page_now() * 4u + i;
@@ -1558,6 +1728,20 @@ static uint8_t *param_ptr(uint32_t i, const pdef_t **d)   /* the page's i-th par
         return &snd.drum[set.drum][p];
     }
     p = SPAGE_P[page_now()][i];
+    if (p == SP_PSTYLE || p == SP_PSOUND) {      /* the PRESET page: the style filter and the place in its list */
+        static pdef_t pd_style = {"STYLE", NSTYLE, 0, K_PSTYLE}, pd_sound = {"SOUND", 1, 0, K_PSOUND};
+        uint32_t n;
+        ui.pstyle = (uint8_t)(ui.pstyle % (NSTYLE + 1u));
+        pst_sync();
+        if (p == SP_PSTYLE) {
+            *d = &pd_style;
+            return &ui.pstyle;
+        }
+        n = pst_count(ui.pstyle);
+        pd_sound.max = (uint8_t)(n > 1u ? n - 1u : 1u);
+        *d = &pd_sound;
+        return &ui.ppos;
+    }
     if (p >= NSP)
         return 0;
     *d = &SPAR[p];
@@ -1597,7 +1781,7 @@ static const char *page_note(void)               /* the info row's right side */
         return DRUM_NAME[set.drum];
     {                                            /* the preset's name, or the engine's once it has another */
         uint32_t pr = snd.preset[set.lane] % NSPRESET, e = snd.syn[set.lane - 1u][SP_ENGINE] % NENG;
-        return SPRESET_ENG[pr] == e ? SPRESET_NAME[pr] : ENG_NAME[e];
+        return eng_now(SPRESET_ENG[pr]) == e ? SPRESET_NAME[pr] : ENG_NAME[e];
     }
 }
 
@@ -1652,11 +1836,122 @@ static void draw_arp_preview(int32_t x);
 static void draw_arp_held(int32_t x);
 static void draw_chord_case(void);
 
+/* The envelope pages' case: the envelope drawn as its shape (AMP ENV, FILT ENV, MOD ENV; a synth lane). The times are
+ * not to scale in seconds (a release of 8 s would push everything else off): each segment's width grows with its
+ * knob, so what you turn is what moves, and the sustain is a level with a held stretch. Decay and release bend
+ * as the voice's do (exponential: dbx_dsp.c env_step). */
+static void draw_env_case(void)
+{
+    const uint8_t *p = snd.syn[set.lane - 1u];
+    uint32_t pg = page_now(), a, d, su, rl;
+    int32_t x0 = 18, y_top = 28, y_bot = 74, h = y_bot - y_top, x, xa, xd, xs, xr, yS, i, px, py;
+    const uint16_t col = LANE_COL[set.lane];
+    char b[24];
+    if (pg == PG_AENV) {
+        a = p[SP_A]; d = p[SP_D]; su = p[SP_S]; rl = p[SP_R];
+    } else if (pg == PG_FENV) {
+        a = p[SP_FA]; d = p[SP_FD]; su = p[SP_FS]; rl = p[SP_FR];
+    } else {                                     /* MOD ENV: an attack, then a decay to nothing (no sustain) */
+        a = p[SP_MA]; d = p[SP_MD]; su = 0; rl = 0;
+    }
+    cv_begin(240, 86, C_NIGHT);
+    str_cpy(b, page_title(), sizeof b);
+    cv_text_in(0, 4, 240, &AF_S, b, C_MUTED, C_NIGHT);
+    pill(6, 20, 228, 64, C_CARD, C_NIGHT);
+    cv_rect(x0 - 4, y_bot, 214, 1, C_GRID_BEAT);           /* the floor */
+    xa = x0 + 4 + (int32_t)a * 44 / 127;
+    xd = xa + 4 + (int32_t)d * 44 / 127;
+    xs = pg == PG_MENV ? xd : xd + 26;
+    xr = pg == PG_MENV ? xd : xs + 4 + (int32_t)rl * 44 / 127;
+    yS = y_bot - (int32_t)su * h / 127;
+    for (x = x0; x < xr; x++) {                          /* the fill under the curve, then the line over it */
+        int32_t y;
+        if (x < xa)
+            y = y_bot - (x - x0) * h / (xa - x0 > 0 ? xa - x0 : 1);
+        else if (x < xd) {
+            int32_t f = (x - xa) * 16 / (xd - xa > 0 ? xd - xa : 1);   /* 0..16: the bend, 1 - (1 - f)^2 shaped */
+            int32_t g = 16 - f;
+            y = yS - (yS - y_top) * (g * g) / 256;
+        } else if (x < xs)
+            y = yS;
+        else {
+            int32_t f = (x - xs) * 16 / (xr - xs > 0 ? xr - xs : 1);
+            int32_t g = 16 - f;
+            y = y_bot - (yS < y_bot ? (y_bot - yS) * (g * g) / 256 : 0);
+        }
+        cv_rect(x, y, 1, y_bot - y, ux_mix(C_CARD, col, 22));
+        if (x == x0) {
+            px = x;
+            py = y;
+        }
+        cv_line_t(px, py, x, y, col, 2);
+        px = x;
+        py = y;
+    }
+    for (i = 0; i < 4; i++) {                            /* the stage marks A D S R under the floor's line */
+        static const char NAME[4][2] = {"A", "D", "S", "R"};
+        int32_t mx = i == 0 ? xa : i == 1 ? xd : i == 2 ? xs : xr;
+        if (pg == PG_MENV && i > 1)
+            break;
+        cv_rect(mx, y_top - 2, 1, y_bot - y_top + 2, ux_mix(C_CARD, C_MUTED, 40));
+        cv_text(mx - 3, y_bot - 12, &AF_S, NAME[i], C_MUTED);
+    }
+    cv_blit(0, BODY_Y + 34u);
+}
+
+/* The PRESET page's case: the style's list of sounds, four rows with the lane's sound on the second (gold bar), each
+ * row its style label, name and number. A sound from another style than the filter's is shown on its own above the
+ * list ("NOT IN THIS STYLE"). Four rows of 15 px in a 64 px card: the card's edges stay clear (the lint). */
+static void draw_preset_case(void)
+{
+    uint32_t st = ui.pstyle % (NSTYLE + 1u), n = pst_count(st), cur = snd.preset[set.lane] % NSPRESET, r;
+    int q = pst_pos(st, cur), first;
+    char b[32];
+    cv_begin(240, 86, C_NIGHT);
+    if (q < 0) {                                 /* the sound is from another style: say how to get in */
+        str_cpy(b, "NOT IN ", sizeof b);
+        cat(b, STYLE_NAME[st - 1u], sizeof b);
+        cat(b, ": PRESETS GOES IN", sizeof b);
+    } else {
+        str_cpy(b, st ? STYLE_NAME[st - 1u] : "ALL", sizeof b);
+        cat(b, "  ", sizeof b);
+        fmt_int(b + str_len(b), (int32_t)n);
+        cat(b, " SOUNDS", sizeof b);
+    }
+    cv_text_in(0, 4, 240, &AF_S, b, C_MUTED, C_NIGHT);
+    pill(6, 20, 228, 64, C_CARD, C_NIGHT);
+    first = q < 0 ? 0 : q - 1;                   /* the list's first shown row (the sound's own the second) */
+    for (r = 0; r < 4u; r++) {
+        int32_t y = 22 + (int32_t)r * 15;
+        int pr = first + (int)r < 0 ? -1 : pst_nth(st, (uint32_t)(first + (int)r));
+        int here = q >= 0 && first + (int)r == q;
+        if (pr < 0)
+            continue;
+        if (here) {
+            cv_rect(8, y, 224, 15, RGB(30, 26, 16));
+            cv_rect(8, y, 3, 15, C_YELLOW);
+        }
+        cv_text(16, y + CAP_IN(S, 15), &AF_S, STYLE_NAME[SPRESET_STYLE[pr] - 1u], here ? C_YELLOW : C_MUTED);
+        cv_text(70, y + CAP_IN(S, 15), &AF_S, SPRESET_NAME[pr], here ? C_TEXT_HI : C_TEXT);
+        fmt_int(b, pr + 1);
+        cv_text_r(228, y + CAP_IN(S, 15), &AF_S, b, here ? C_YELLOW : C_MUTED, here ? RGB(30, 26, 16) : C_CARD);
+    }
+    cv_blit(0, BODY_Y + 34u);
+}
+
 /* the case: what this page is about, its name large (the preset, the drum, the lanes the FX go to); the Scale view's
  * keyboard; the arp's pattern and held notes */
 static void draw_case(void)
 {
     char b[40];
+    if (ui.view == V_SOUND && set.lane != L_DRUMS && page_now() >= PG_AENV && page_now() <= PG_MENV) {
+        draw_env_case();
+        return;
+    }
+    if (ui.view == V_SOUND && set.lane != L_DRUMS && page_now() == PG_PRESET) {
+        draw_preset_case();
+        return;
+    }
     cv_begin(240, 86, C_NIGHT);
     if (ui.view == V_ARP) {
         pill(2, 0, 117, 86, C_CARD, C_NIGHT);
@@ -1853,7 +2148,7 @@ static void draw_arp_held(int32_t x)
 static uint32_t mix_sig(uint32_t part)
 {
     uint32_t h = hsh(hsh(H0, part), ui.msel), l;
-    for (l = 0; l < NLANES; l++)
+    for (l = 0; l < NSLN; l++)
         h = hsh(hsh(hsh(hsh(h, set.lvl[l]), set.pan[l]), set.mute[l]), set.solo[l]);
     for (l = 0; l < NDRUM; l++)
         h = hsh(hsh(h, snd.drum[l][DP_LEVEL]), snd.drum[l][DP_PAN]);
@@ -1902,7 +2197,7 @@ static void draw_mix_lanes(void)                 /* each lane: its suit, its lev
     uint32_t l;
     char b[8];
     cv_begin(240, 124, C_FELT);
-    for (l = 0; l < NLANES; l++) {
+    for (l = 0; l < NSLN; l++) {
         int32_t x = 1 + (int32_t)l * 48;
         int sel = ui.msel == l;
         uint16_t bg = sel ? C_FELT_HI : C_FELT, col = set.mute[l] ? ux_mix(bg, LANE_COL[l], 35) : LANE_COL[l];
@@ -1930,7 +2225,7 @@ static void draw_mix_drums(void)                 /* the kit: eight short gold st
     cv_begin(240, 84, C_NIGHT);
     for (d = 0; d < NDRUM; d++) {
         int32_t x = 2 + (int32_t)d * 29;
-        int sel = ui.msel == NLANES + d;
+        int sel = ui.msel == NSLN + d;
         if (sel)
             cv_rrect(x, 2, 28, 80, 5, C_YELLOW, C_NIGHT);
         cv_rrect(x + (sel ? 2 : 0), sel ? 4 : 2, sel ? 24 : 28, sel ? 76 : 80, 4, C_FELT, sel ? C_YELLOW : C_NIGHT);
@@ -1942,7 +2237,169 @@ static void draw_mix_drums(void)                 /* the kit: eight short gold st
 
 /* --------------------------------------------------------------- global --- */
 static const char *const GROW_NAME[NGROWS] = {"TEMPO", "TIME SIG", "SWING", "QUANTIZE", "METRONOME",
-                                              "COUNT-IN", "MIDI CLOCK", "NOTES OUT", "KEY VELO"};
+                                              "COUNT-IN", "MIDI CLOCK", "NOTES OUT", "KEY VELO", "BLUETOOTH",
+                                              "BT DEVICE", "USB HOST", "KEY LIGHT"};
+
+/* Bluetooth MIDI (src/ble.c): BLUETOOTH turns it on and off (the unit's setting, set.bt) and says what is linked;
+ * BT DEVICE finds BLE-MIDI devices (a keyboard, a controller) while the row is under the cursor, a knob picks one
+ * (NONE first) and the pick connects once the knob rests (BT_PICK_MS: no connecting to every name turned past),
+ * NONE lets the device go. One link at a time: while a device is connected a computer cannot connect. */
+#define BT_PICK_MS 800u
+
+static int bt_found_n(void)
+{
+    int n = 0;
+    while (n < 16 && bt_found(n, 0))
+        n++;
+    return n;
+}
+
+static void bt_row_text(char *b)
+{
+    if (!set.bt)
+        str_cpy(b, "OFF", 16);
+    else if (bt_state() != BT_ON)
+        str_cpy(b, bt_skipped ? "OFF: IT CRASHED" : "STARTING", 16);
+    else if (bt_device() == BT_DEV_READY)
+        str_cpy(b, "ON: DEVICE", 16);
+    else
+        str_cpy(b, bt_computer() ? "ON: COMPUTER" : "ON", 16);
+}
+
+static void btdev_row_text(char *b)
+{
+    int d = bt_device(), n;
+    if (bt_state() != BT_ON)
+        str_cpy(b, "--", 16);
+    else if (ui.bt_pend)
+        str_cpy(b, ui.bt_pick ? ui.bt_pick_name : "NONE", 16);
+    else if (d == BT_DEV_READY)
+        str_cpy(b, bt_device_name()[0] ? bt_device_name() : "CONNECTED", 16);
+    else if (d == BT_DEV_CONNECTING)
+        str_cpy(b, "CONNECTING", 16);
+    else if (bt_device_needs_pairing())
+        str_cpy(b, "NEEDS PAIRING", 16);
+    else if (bt_device_failed())
+        str_cpy(b, "FAILED", 16);
+    else if (d == BT_DEV_SCANNING) {
+        n = bt_found_n();
+        if (!n)
+            str_cpy(b, "SEARCHING", 16);
+        else {
+            fmt_int(b, n);
+            cat(b, " FOUND: TURN", 16);
+        }
+    } else
+        str_cpy(b, "NONE", 16);
+}
+
+static void enc_bt(int32_t d)                    /* KNOB on BLUETOOTH: on / off */
+{
+    set.bt = d > 0;
+    if (!set.bt) {
+        ui.bt_pend = 0;
+        ui.bt_scan = 0;
+    }
+    bt_enable(set.bt);
+    ui.bt_boot = 1;                              /* (a choice made: the power-on start has nothing left to do) */
+}
+
+static void enc_btdev(int32_t d)                 /* KNOB on BT DEVICE: NONE, then the devices found */
+{
+    int n = bt_found_n(), p;
+    if (bt_state() != BT_ON) {
+        toast("TURN BLUETOOTH ON");
+        return;
+    }
+    p = clampi((ui.bt_pend ? ui.bt_pick : 0) + d, 0, n);
+    ui.bt_pick = (uint8_t)p;
+    ui.bt_pend = 1;
+    ui.bt_pick_t = fm1_ms;
+    if (p)
+        bt_found(p - 1, ui.bt_pick_name);
+    else
+        ui.bt_pick_name[0] = 0;
+}
+
+/* USB HOST (src/uhost.c, usb_host.c): the port hosts a class-compliant USB-MIDI controller (a keyboard, pads) instead
+ * of being the computer's. The FM-1 does not power the port: both sit on a powered hub or a powered OTG adapter. While
+ * it hosts there is no computer (no DAW, no update over USB): USB HOST OFF gives the port back. Every run starts as
+ * the computer's device; with USB HOST on, the port turns host UH_BOOT_MS after power-on unless a computer has taken
+ * it by then (plugged into a computer, Cardbox stays its device, so an update can always get in). */
+#define UH_BOOT_MS 5000u
+
+static void uhost_row_text(char *b)
+{
+    int st = uhost_state();
+    if (!set.uhost)
+        str_cpy(b, "OFF", 16);
+    else if (st == UHOST_READY)
+        str_cpy(b, uhost_name()[0] ? uhost_name() : "CONNECTED", 16);
+    else if (st == UHOST_WAITING)
+        str_cpy(b, "ON: NO DEVICE", 16);
+    else
+        str_cpy(b, uhost_computer() ? "WAIT: COMPUTER" : "STARTING", 16);
+}
+
+static void enc_uhost(int32_t d)
+{
+    set.uhost = d > 0;
+    uhost_enable(set.uhost);
+    ui.uh_boot = 1;
+}
+
+static void uhost_follow(void)                   /* every frame: the power-on switch, the news */
+{
+    if (!ui.uh_boot && fm1_ms >= UH_BOOT_MS) {
+        ui.uh_boot = 1;
+        if (set.uhost && !uhost_computer())
+            uhost_enable(1);
+    }
+    switch (uhost_news()) {
+    case UHOST_NEWS_MIDI: popup("USB DEVICE", uhost_name()[0] ? uhost_name() : "CONNECTED"); break;
+    case UHOST_NEWS_NOT_MIDI: toast("USB: NOT A MIDI DEVICE"); break;
+    case UHOST_NEWS_LOW_SPEED: toast("USB: DEVICE TOO SLOW"); break;
+    case UHOST_NEWS_LOST: toast("USB DEVICE GONE"); break;
+    default: break;
+    }
+}
+
+static void bt_follow(void)                      /* every frame: the power-on start, the scan, a pick, the news */
+{
+    uint32_t link;
+    int want_scan;
+    if (!ui.bt_boot && !ui.splash) {             /* power-on, after the opening (the radio's start mutes the sound for
+                                                  * a moment) */
+        ui.bt_boot = 1;
+        if (set.bt && bt_skipped)
+            popup("BLUETOOTH LEFT OFF", "IT CRASHED");
+        else if (set.bt)
+            bt_enable(1);
+    }
+    if (ui.bt_pend && fm1_ms - ui.bt_pick_t >= BT_PICK_MS) {
+        ui.bt_pend = 0;
+        if (!ui.bt_pick)
+            bt_disconnect();
+        else if (bt_connect(ui.bt_pick - 1u) != 0)
+            toast("THAT DEVICE IS GONE");
+    }
+    want_scan = ui.global && ui.gsel == GR_BTDEV && bt_state() == BT_ON && bt_device() != BT_DEV_READY &&
+                bt_device() != BT_DEV_CONNECTING;
+    if (want_scan != ui.bt_scan) {
+        ui.bt_scan = (uint8_t)want_scan;
+        bt_scan(want_scan);
+    }
+    link = bt_device() == BT_DEV_READY ? 2u : bt_computer() ? 1u : 0u;
+    if (link != ui.bt_link) {                    /* a link came or went: say so, whatever is on the screen */
+        if (link == 2u)
+            popup("BT DEVICE", bt_device_name()[0] ? bt_device_name() : "CONNECTED");
+        else if (link == 1u)
+            toast("BLUETOOTH: COMPUTER IN");
+        else
+            toast(ui.bt_link == 2u ? "BLUETOOTH: DEVICE GONE" : "BLUETOOTH: COMPUTER GONE");
+        ui.bt_link = (uint8_t)link;
+    }
+}
 
 static void grow_text(char *b, uint32_t r)
 {
@@ -1963,9 +2420,13 @@ static void grow_text(char *b, uint32_t r)
     case 3: str_cpy(b, QUANT_NAME[set.quant], 16); break;
     case 4: str_cpy(b, set.metro ? "ON" : "OFF", 16); break;
     case 5: str_cpy(b, set.countin ? "1 BAR" : "OFF", 16); break;
-    case 6: str_cpy(b, set.clock == CLK_INT ? "INTERNAL" : set.clock == CLK_USB ? "USB" : "TRS", 16); break;
+    case 6: str_cpy(b, CLOCK_NAME[set.clock % NCLK], 16); break;
     case 7: str_cpy(b, set.notes_out ? "ON" : "OFF", 16); break;
-    default: fmt_int(b, set.key_vel); break;
+    case 8: fmt_int(b, set.key_vel); break;
+    case GR_BT: bt_row_text(b); break;
+    case GR_BTDEV: btdev_row_text(b); break;
+    case GR_UHOST: uhost_row_text(b); break;
+    default: str_cpy(b, set.keyoff ? "LIT ONLY" : "GLOW", 16); break;   /* KEY LIGHT */
     }
 }
 
@@ -2181,12 +2642,12 @@ static void d_songs_a(void) { draw_song_rows(0, BODY_Y); }
 static void d_songs_b(void) { draw_song_rows(3, BODY_Y + 3u * SROW_H); }   /* (rows 4 and 5) */
 
 /* ------------------------------------------------------------ THE TABLE --- */
-/* The launch view (HOME+FX): five lanes across (their suits on top), eight slots down, each a card on the felt.
- * Empty: a faint outline with its number. A clip: face down (the deck's red back, its length in bars). Playing:
+/* The launch view (HOME+FX): five lanes across (their suits on top), sixteen slots down shown a page of
+ * eight at a time (the cursor's: SELECT past slot 8 turns the page), each a card on the felt. Empty: a faint outline with its number. A clip: face down (the deck's red back, its length in bars). Playing:
  * face up in the lane's colour, a ribbon along its bottom for how far it is. Queued: its edge flashes gold on the
  * half beat until it fires (a stop queued flashes the playing card red). The cursor's card has a gold edge. Under
  * it, a line: what the cursor holds, or the recording, and the launch quantize. */
-#define TB_COL 48
+#define TB_COL 40                /* six columns, the AUTO lane's the last */
 #define TB_ROW 22
 #define TB_HEAD 16
 
@@ -2199,16 +2660,18 @@ static uint32_t tb_progress(uint32_t l)          /* the playing clip's place, 0.
     if (!c || c > NCLIPS)
         return 0;
     len = (ui.sr_on == 1u && l == ui.sr_lane ? MAXCLIPBARS : (uint32_t)clips[c - 1u].bars) * TPB;
-    return len ? sq.tb_lt[l] % len * 34u / len : 0u;
+    return len ? sq.tb_lt[l] % len * (uint32_t)(TB_COL - 14) / len : 0u;
 }
 
-static uint32_t table_sig(uint32_t part)         /* 0: the suits and rows 1..4, 1: rows 5..8 */
+static uint32_t tb_page0(void) { return ui.tsel / NSLOT_PG * NSLOT_PG; }   /* the page's first slot */
+
+static uint32_t table_sig(uint32_t part)         /* 0: the suits and the page's rows 1..4, 1: its rows 5..8 */
 {
-    uint32_t h = hsh(hsh(hsh(H0, part + 300u), set.lane), ui.tsel), l, s, blink = 0;
+    uint32_t h = hsh(hsh(hsh(H0, part + 300u), set.lane), ui.tsel), l, s, blink = 0, s0 = tb_page0() + part * 4u;
     for (l = 0; l < NLANES; l++) {
         h = hsh(hsh(h, sq.tb_mode[l]), sq.tb_q[l]);
-        for (s = part * 4u; s < part * 4u + 4u; s++) {
-            uint32_t c = set.tbl[l][s];
+        for (s = s0; s < s0 + 4u; s++) {
+            uint32_t c = TBL(l, s);
             h = hsh(h, c ? c + 256u * clips[(c - 1u) % NCLIPS].bars : 0u);
             if (tb_playing(l, s))
                 h = hsh(h, 1000u + tb_progress(l));
@@ -2222,15 +2685,14 @@ static uint32_t table_sig(uint32_t part)         /* 0: the suits and rows 1..4, 
 static void draw_slot(uint32_t l, uint32_t s, int32_t x, int32_t y)
 {
     const int32_t w = TB_COL - 6, h = TB_ROW - 2;
-    uint32_t c = set.tbl[l][s];
+    uint32_t c = TBL(l, s);
     int cur = l == set.lane && s == ui.tsel, play = tb_playing(l, s), fl = tb_blink();
     char b[4];
     uint16_t edge;
     if (!c) {
         cv_rrect(x, y, w, h, 4, cur ? C_YELLOW : C_FELT_HI, C_FELT);
         cv_rrect(x + 1, y + 1, w - 2, h - 2, 3, C_FELT, cur ? C_YELLOW : C_FELT_HI);
-        b[0] = (char)('1' + s);
-        b[1] = 0;
+        fmt_int(b, (int32_t)s + 1);              /* 1 .. 16: the number says which page this is */
         cv_text_in(x, y + CAP_IN(S, h), w, &AF_S, b, cur ? C_YELLOW : C_GRID_BAR, C_FELT);
         return;
     }
@@ -2261,9 +2723,9 @@ static void draw_table_rows(uint32_t s0, int head)
     if (head)
         for (l = 0; l < NLANES; l++) {           /* the suits: bright where THE TABLE has the lane */
             int32_t x = (int32_t)l * TB_COL;
-            suit_at(l, x + 19, 2, 10, sq.tb_mode[l] ? LANE_COL[l] : ux_mix(C_FELT, LANE_COL[l], 45), C_FELT);
+            suit_at(l, x + TB_COL / 2 - 5, 2, 10, sq.tb_mode[l] ? LANE_COL[l] : ux_mix(C_FELT, LANE_COL[l], 45), C_FELT);
             if (l == set.lane)
-                cv_rect(x + 10, 13, TB_COL - 20, 2, C_YELLOW);
+                cv_rect(x + 8, 13, TB_COL - 16, 2, C_YELLOW);
         }
     for (s = s0; s < s0 + 4u; s++)
         for (l = 0; l < NLANES; l++)
@@ -2271,12 +2733,12 @@ static void draw_table_rows(uint32_t s0, int head)
     cv_blit(0, head ? BODY_Y : BODY_Y + TB_HEAD + 4u * TB_ROW);
 }
 
-static void d_table_a(void) { draw_table_rows(0, 1); }
-static void d_table_b(void) { draw_table_rows(4, 0); }
+static void d_table_a(void) { draw_table_rows(tb_page0(), 1); }
+static void d_table_b(void) { draw_table_rows(tb_page0() + 4u, 0); }
 
 static void table_info(char *b, uint32_t n, uint16_t *col)   /* the line under the table */
 {
-    uint32_t c = set.tbl[set.lane][ui.tsel];
+    uint32_t c = TBL(set.lane, ui.tsel);
     *col = C_MUTED;
     if (ui.sr_on == 1u) {
         str_cpy(b, ui.sr_fired ? "RECORDING SLOT " : "WAITING TO RECORD SLOT ", n);
@@ -2334,21 +2796,27 @@ static const help_t HELP_ARR[] = {
 };
 static const help_t HELP_CLIP[] = {
     {"KEYS", "WRITE AT CURSOR"}, {"SAME KEY", "REMOVE IT"}, {"SELECT", "MOVE CURSOR"}, {"ALGO", "GRID"},
-    {"PRESETS", "CARDS / ZOOM"}, {"KNOB 1/2", "NOTE / VELO"}, {"KNOB 3", "STEP LENGTH"}, {"KNOB 4", "CLIP LENGTH"},
-    {"HOME+SAVE x2", "DELETE CLIP"}, {"HOME+LFO", "METRONOME"},
+    {"PRESETS", "CARDS / ZOOM"}, {"KNOB 1/2", "NOTE / VELO"}, {"KNOB 3/4", "STEP / CLIP LEN"}, {"HOME+ALGO", "ONE NOTE / ALL"},
+    {"HOME+SAVE x2", "DELETE CLIP"}, {"HOME+SCL x2", "CLEAR BAR"},
+};
+static const help_t HELP_AUTO[] = {             /* the Clip view on the AUTO lane */
+    {"KNOB 1", "WHAT TO AUTOMATE"}, {"KNOB 2", "LOCK VALUE HERE"}, {"KEY", "LOCK IN / OUT"}, {"SELECT", "MOVE CURSOR"},
+    {"ALGO", "GRID"}, {"KNOB 4", "CLIP LENGTH"}, {"REC+PLAY", "HOME+KNOB WRITES"}, {"", "MIXER LEVELS TOO"},
+    {"HOME+SAVE x2", "DELETE CLIP"}, {"SEQ", "BACK"},
 };
 static const help_t HELP_SOUND[] = {
     {"SELECT", "PAGE"}, {"ALGO", "DRUM"}, {"PRESETS", "SOUND / KIT"}, {"KNOBS", "EDIT VALUES"},
-    {"ENV / LFO", "ENVS / LFOS"}, {"ENGINE PAGE", "ANALOG FM PLUCK.."}, {"PADS", "PICK DRUM"}, {"EDIT", "BACK"},
+    {"ENV / LFO", "ENVS / LFOS"}, {"ENGINE PAGE", "ANALOG / FM"}, {"PADS", "PICK DRUM"}, {"EDIT", "BACK"},
 };
 static const help_t HELP_MIX[] = {
     {"SELECT", "PICK STRIP"}, {"KNOB 1", "LEVEL"}, {"KNOB 2", "PAN"}, {"KNOB 3", "MUTE ON/OFF"},
-    {"KNOB 4", "SOLO ON/OFF"}, {"HOME+LFO", "METRONOME"}, {"REC x2", "UNDO LAST TAKE"}, {"GLO", "BACK"},
+    {"KNOB 4", "SOLO ON/OFF"}, {"HOME+LFO", "METRONOME"}, {"REC x2", "UNDO LAST TAKE"}, {"HOME+EDIT x2", "RESET MIXER"},
+    {"GLO", "BACK"},
 };
 static const help_t HELP_FX[] = {
     {"SELECT", "DELAY/LANE/REVERB"}, {"ALGO", "LANE"}, {"KNOBS", "EDIT VALUES"}, {"DELAY", "TIME FEEDBACK"},
     {"", "TONE WIDTH"}, {"LANE FX", "SEND DRIVE"}, {"", "CRUSH LO-FI"}, {"REVERB", "SEND SIZE"},
-    {"", "DAMP WIDTH"}, {"FX", "BACK"},
+    {"", "DAMP WIDTH"}, {"HOME+EDIT x2", "RESET ALL FX"}, {"FX", "BACK"},
 };
 static const help_t HELP_ARP[] = {
     {"KNOB 1", "ARP ON / OFF"}, {"KNOB 2", "MODE"}, {"KNOB 3", "RATE"}, {"KNOB 4", "OCTAVES"},
@@ -2370,7 +2838,13 @@ static const help_t HELP_TBL[] = {
 static const help_t *help_rows(uint32_t *n)
 {
     switch (ui.view) {
-    case V_CLIP: *n = HELP_N(HELP_CLIP); return HELP_CLIP;
+    case V_CLIP:
+        if (set.lane == L_AUTO) {
+            *n = HELP_N(HELP_AUTO);
+            return HELP_AUTO;
+        }
+        *n = HELP_N(HELP_CLIP);
+        return HELP_CLIP;
     case V_SOUND: *n = HELP_N(HELP_SOUND); return HELP_SOUND;
     case V_MIX: *n = HELP_N(HELP_MIX); return HELP_MIX;
     case V_FX: *n = HELP_N(HELP_FX); return HELP_FX;
@@ -2621,7 +3095,7 @@ static void splash_strip(int32_t y0, uint32_t t)
         cv_rrect(x + w + 1, 37 - y0, 7, 7, 3, C_INK, C_DEEP);
         if (s == 31u) {
             cv_text_in(0, 148 - y0, 240, &AF_M, "CLIP GROOVEBOX", C_INK, C_RED);
-            for (l = 0; l < NLANES; l++)
+            for (l = 0; l < NSLN; l++)
                 suit_at(l, 120 - 59 + (int32_t)l * 24, 176 - y0, 14, C_INK, C_RED);
             cv_text_in(0, 202 - y0, 240, &AF_S, APP_VERSION, C_DEEP, C_RED);
         }
@@ -2674,19 +3148,23 @@ static void area(uint32_t id, uint32_t sig, int full, void (*draw)(void))
 
 static void d_ruler(void) { draw_ruler(); }
 static void d_lanes_a(void) { draw_lanes(0, 3, BODY_Y + 20u); }
-static void d_lanes_b(void) { draw_lanes(3, 5, BODY_Y + 20u + 3u * LANE_H); }
+static void d_lanes_b(void) { draw_lanes(3, NLANES, BODY_Y + 20u + 3u * LANE_H); }
 static void d_clip_info(void) { draw_clip_info(); }
 static void d_cruler(void) { draw_cruler(); }
 static void d_grid_a(void)
 {
-    if (set.lane == L_DRUMS)
+    if (set.lane == L_AUTO)
+        draw_auto_rows(0, BODY_Y + 34u);
+    else if (set.lane == L_DRUMS)
         draw_drum_rows(0, BODY_Y + 34u);
     else
         draw_roll_rows(0, BODY_Y + 34u);
 }
 static void d_grid_b(void)
 {
-    if (set.lane == L_DRUMS)
+    if (set.lane == L_AUTO)
+        draw_auto_rows(1, BODY_Y + 34u + 2u * DRUM_H);
+    else if (set.lane == L_DRUMS)
         draw_drum_rows(1, BODY_Y + 34u + 2u * DRUM_H);
     else
         draw_roll_rows(4, BODY_Y + 34u + 4u * ROLL_H);
@@ -2724,7 +3202,7 @@ static void draw_body(int full)
     case V_ARR:
         area(A_B0, ruler_sig(), full, d_ruler);
         area(A_B1, lanes_sig(0, 3), full, d_lanes_a);
-        area(A_B2, lanes_sig(3, 5), full, d_lanes_b);
+        area(A_B2, lanes_sig(3, NLANES), full, d_lanes_b);
         break;
     case V_CLIP:
         area(A_B0, clip_sig(0), full, d_clip_info);
@@ -2901,12 +3379,55 @@ static void take_follow(void)
             ui.take_pl[l] = -1;
         undo_begin();
     }
+    if (!rec && ui.rec_was)
+        ui.take_end = 1;                         /* trimmed after rec_drain: STOP's held notes go in first */
     ui.rec_was = (uint8_t)rec;
     if (!rec || pos < TPBEAT || (loop_on() && pos < (uint32_t)set.loop_a * TPB + TPBEAT))
         return;
     for (l = 0; l < NLANES; l++)
         if (ui.take_pl[l] >= 0 && (pos - TPBEAT) / TPB >= arr.pl[l][ui.take_pl[l]].start)
             take_grow(l, (pos - TPBEAT) / TPB);
+}
+
+/* A pass has ended (STOP, REC off): each take it made loses its empty bars at the end, down to the bar of its last
+ * note (a held note counts to where it lets go), at least one bar. The take followed the playhead, so a STOP pressed
+ * a beat or more into the next bar left an empty bar to remove by hand. Only a clip this take alone shows, and not
+ * in a loop. */
+static void take_trim(void)
+{
+    uint32_t l, c, i, last, e;
+    place_t *tp;
+    ui.take_end = 0;
+    if (loop_on())
+        return;                                  /* (a take in a loop keeps the whole loop) */
+    for (l = 0; l < NLANES; l++) {
+        if (ui.take_pl[l] < 0)
+            continue;
+        tp = &arr.pl[l][ui.take_pl[l]];
+        if (!tp->clip)
+            continue;
+        c = tp->clip - 1u;
+        if (clips[c].bars != tp->len || clip_users(c) != 1)
+            continue;
+        last = 0;
+        for (i = 0; i < clips[c].n; i++) {
+            const ev_t *ev = &clips[c].ev[i];
+            if (!ev->vel)
+                continue;
+            e = (ev->tick + (l != L_AUTO && ev->len > 1u ? ev->len - 1u : 0u)) / TPB + 1u;
+            if (e > last)
+                last = e;
+        }
+        if (!last || last >= clips[c].bars)
+            continue;
+        undo_touch(c, 0);
+        clips[c].bars = (uint8_t)last;
+        tp->len = (uint8_t)last;
+        arr_gen++;
+        model_gen++;
+        dirty |= DIRTY_ARR | DIRTY_CLIP(c);
+        undo.gen = model_gen;
+    }
 }
 
 /* A slot's take (THE TABLE: REC, then a key on an empty slot): its notes go into the slot's clip, timed from the
@@ -2923,33 +3444,43 @@ static void sr_note(const rec_t *r)
     if (t >= lim || !clips[c].used)
         return;
     if (clip_add(c, t, r->key, r->vel ? r->vel : 100u,
-                 r->lane == L_DRUMS ? 0u : r->len < 1u ? 1u : r->len > lim - t ? lim - t : r->len) < 0)
+                 r->lane == L_DRUMS ? 0u : r->lane == L_AUTO ? r->len : r->len < 1u ? 1u : r->len > lim - t ? lim - t : r->len) < 0)
         toast("CLIP FULL");
 }
 
+static void rec_one(const rec_t *rp);
 static void rec_drain(void)                      /* what the ISR recorded, quantized into clips */
 {
     while (rq_r != rq_w) {
         rec_t r = recq[rq_r % RQ];
-        uint32_t q = QUANT_TICKS[set.quant], abs, bar, lt, c, maxlen;
-        int pi;
         RING_PUBLISH();
         rq_r++;
+        rec_one(&r);
+    }
+}
+
+/* one event of a take into its clip: what the ISR recorded, or an AUTO lane's move (auto_live) */
+static void rec_one(const rec_t *rp)
+{
+    rec_t r = *rp;
+    {
+        uint32_t q = r.lane == L_AUTO ? 12u : QUANT_TICKS[set.quant], abs, bar, lt, c, maxlen;
+        int pi;
         if (r.lane >= NLANES)
-            continue;
+            return;
         if (ui.sr_on && r.lane == ui.sr_lane) {  /* a slot's take */
             if (ui.sr_fired)
                 sr_note(&r);
-            continue;
+            return;
         }
         if (ui.view == V_TBL)
-            continue;                            /* (THE TABLE: only a slot's take records) */
+            return;                              /* (THE TABLE: only a slot's take records) */
         abs = (r.abs + q / 2u) / q * q;
         if (loop_on() && abs >= (uint32_t)set.loop_b * TPB)
             abs = (uint32_t)set.loop_a * TPB + abs - (uint32_t)set.loop_b * TPB;
         bar = abs / TPB;
         if (bar >= MAXBARS)
-            continue;
+            return;
         pi = pl_at(r.lane, bar);
         if (pi < 0) {
             if (ui.take_pl[r.lane] >= 0 && bar >= arr.pl[r.lane][ui.take_pl[r.lane]].start &&
@@ -2959,26 +3490,26 @@ static void rec_drain(void)                      /* what the ISR recorded, quant
                 int nc = clip_new(r.lane, 1);
                 if (nc < 0) {
                     toast("ALL 64 CLIPS USED");
-                    continue;
+                    return;
                 }
                 undo_touch((uint32_t)nc, 1);
                 pi = pl_new(r.lane, (uint32_t)nc, bar, 1);
                 if (pi < 0) {
                     clips[nc].used = 0;
                     toast("NO ROOM ON THIS LANE");
-                    continue;
+                    return;
                 }
                 ui.take_pl[r.lane] = (int16_t)pi;
             }
         }
-        if (r.lane != L_DRUMS && pi == ui.take_pl[r.lane] && r.len > 1u)
+        if (r.lane != L_DRUMS && r.lane != L_AUTO && pi == ui.take_pl[r.lane] && r.len > 1u)
             take_grow(r.lane, (abs + r.len - 1u) / TPB);   /* a note held over bar lines: the take reaches its end */
         c = arr.pl[r.lane][pi].clip - 1u;
         lt = ((bar - arr.pl[r.lane][pi].start) % clips[c].bars) * TPB + abs % TPB;
         maxlen = (uint32_t)clips[c].bars * TPB;
         undo_touch(c, 0);
         if (clip_add(c, lt, r.key, r.vel ? r.vel : 100u,
-                     r.lane == L_DRUMS ? 0u : r.len < 1u ? 1u : r.len > maxlen ? maxlen : r.len) < 0)
+                     r.lane == L_DRUMS ? 0u : r.lane == L_AUTO ? r.len : r.len < 1u ? 1u : r.len > maxlen ? maxlen : r.len) < 0)
             toast("CLIP FULL");
         undo.gen = model_gen;
     }
@@ -3112,7 +3643,7 @@ static void tb_slot_rec(uint32_t l, uint32_t s)  /* REC armed, a key on an empty
         toast("ALL 64 CLIPS USED");
         return;
     }
-    set.tbl[l][s] = (uint8_t)(c + 1);
+    TBL(l, s) = (uint8_t)(c + 1);
     dirty |= DIRTY_SET;
     ui.sr_on = 1;
     ui.sr_lane = (uint8_t)l;
@@ -3139,7 +3670,7 @@ static void tb_slot_rec_end(void)
     if (!ui.sr_fired) {                          /* it never started: the slot empty again */
         if (sq.tb_q[l] == ui.sr_slot + 1u)
             sq.tb_q[l] = 0;
-        set.tbl[l][ui.sr_slot] = 0;
+        TBL(l, ui.sr_slot) = 0;
         if (!clip_users(c))
             clips[c].used = 0;
         ui.sr_on = 0;
@@ -3165,7 +3696,7 @@ static void tb_slot_rec_end(void)
 static void tb_launch_slot(uint32_t l, uint32_t s)
 {
     ui.tsel = (uint8_t)s;
-    if (set.tbl[l][s] && sq.playing && tb_playing(l, s)) {   /* playing: pressed again stops it at the next launch
+    if (TBL(l, s) && sq.playing && tb_playing(l, s)) {   /* playing: pressed again stops it at the next launch
                                                               * point (pressed while that stop waits: it plays on) */
         if (sq.tb_q[l] == TB_STOP) {
             sq.tb_q[l] = 0;
@@ -3174,7 +3705,7 @@ static void tb_launch_slot(uint32_t l, uint32_t s)
             tb_queue(l, TB_STOP);
             toast("LANE STOPS");
         }
-    } else if (set.tbl[l][s])
+    } else if (TBL(l, s))
         tb_queue(l, s + 1u);
     else if (sq.rec)
         tb_slot_rec(l, s);
@@ -3192,13 +3723,13 @@ static void tb_edit(void)
         toast("RECORDING: REC ENDS IT");
         return;
     }
-    if (!set.tbl[l][s]) {
+    if (!TBL(l, s)) {
         int c = clip_new(l, 1);
         if (c < 0) {
             toast("ALL 64 CLIPS USED");
             return;
         }
-        set.tbl[l][s] = (uint8_t)(c + 1);
+        TBL(l, s) = (uint8_t)(c + 1);
         dirty |= DIRTY_SET;
         model_gen++;
     }
@@ -3210,15 +3741,15 @@ static void tb_scene(uint32_t s)                 /* a row: every lane's slot in 
 {
     uint32_t l, any = 0;
     for (l = 0; l < NLANES; l++)
-        any |= set.tbl[l][s];
+        any |= TBL(l, s);
     if (!any) {
         toast("THIS ROW IS EMPTY");
         return;
     }
     for (l = 0; l < NLANES; l++)
-        tb_queue(l, set.tbl[l][s] ? s + 1u : TB_STOP);
+        tb_queue(l, TBL(l, s) ? s + 1u : TB_STOP);
     for (l = 0; l < NLANES; l++)                 /* (stopped: the stops are dropped, the slots start the song) */
-        if (!set.tbl[l][s] && !sq.playing)
+        if (!TBL(l, s) && !sq.playing)
             sq.tb_q[l] = TB_STOP;
     ui.tsel = (uint8_t)s;                        /* (no dialog: the cards turning over are the answer) */
 }
@@ -3229,7 +3760,7 @@ static void tb_capture(void)                     /* HOME+REC: the arrangement's 
     char b[32];
     for (l = 0; l < NLANES; l++) {
         int p = pl_at(l, set.cursor);
-        set.tbl[l][ui.tsel] = (uint8_t)(p >= 0 ? arr.pl[l][p].clip : 0u);
+        TBL(l, ui.tsel) = (uint8_t)(p >= 0 ? arr.pl[l][p].clip : 0u);
         n += p >= 0;
     }
     dirty |= DIRTY_SET;
@@ -3247,7 +3778,7 @@ static void tb_capture(void)                     /* HOME+REC: the arrangement's 
 
 static void tb_clear(void)                       /* HOME+SAVE twice: the cursor's slot empty (its clip stays if shown) */
 {
-    uint32_t l = set.lane, v = set.tbl[l][ui.tsel];
+    uint32_t l = set.lane, v = TBL(l, ui.tsel);
     if (!v) {
         toast("THIS SLOT IS EMPTY");
         return;
@@ -3262,7 +3793,7 @@ static void tb_clear(void)                       /* HOME+SAVE twice: the cursor'
     ui.tclr_armed = 0;
     if (tb_playing(l, ui.tsel))
         tb_queue(l, TB_STOP);
-    set.tbl[l][ui.tsel] = 0;
+    TBL(l, ui.tsel) = 0;
     if (!clip_users(v - 1u)) {                   /* only the slot held it */
         clips[v - 1u].n = 0;
         RING_PUBLISH();
@@ -3276,7 +3807,7 @@ static void tb_clear(void)                       /* HOME+SAVE twice: the cursor'
 
 static void tb_pick(int32_t d)                   /* KNOB 1: the cursor slot's clip, EMPTY then the lane's in order */
 {
-    uint32_t l = set.lane, v = set.tbl[l][ui.tsel];
+    uint32_t l = set.lane, v = TBL(l, ui.tsel);
     char b[24];
     if (v && clip_users(v - 1u) < 2) {
         toast("ONLY THIS SLOT HOLDS IT: HOME+SAVE x2");
@@ -3294,7 +3825,7 @@ static void tb_pick(int32_t d)                   /* KNOB 1: the cursor slot's cl
         if (!v)
             break;
     }
-    set.tbl[l][ui.tsel] = (uint8_t)v;
+    TBL(l, ui.tsel) = (uint8_t)v;
     dirty |= DIRTY_SET;
     model_gen++;
     str_cpy(b, "SLOT ", sizeof b);
@@ -3311,9 +3842,139 @@ static void tb_pick(int32_t d)                   /* KNOB 1: the cursor slot's cl
     }
 }
 
+/* ------------------------------------------------------------ the AUTO lane --- */
+/* Its targets' values as the knobs and faders have them: what a new lock starts from */
+static uint32_t auto_now(uint32_t k)
+{
+    return k < AT_LVL0 ? pfxv[k] : set.lvl[(k - AT_LVL0) % NSLN];
+}
+
+/* A target turned by hand (HOME + a knob, a lane's level in the Mixer or THE TABLE): the hand wins over the lane while
+ * it turns (auto_touch, let go 300 ms after: auto_follow), and with the AUTO lane selected, REC armed and the song
+ * playing, the move is written into the AUTO lane where the playhead is, as a take (rec_one: a clip there, or a new
+ * one that grows bar by bar). A value is written once a 1/32 (the same tick again updates it), and only when it
+ * changed. */
+static void auto_live(uint32_t k, uint32_t v)
+{
+    rec_t r;
+    if (k >= NAUTO)
+        return;
+    auto_touch = (uint16_t)(auto_touch | 1u << k);
+    auto_v[k] = 0xFFu;                           /* (the ISR leaves it alone while touched) */
+    ui.auto_t[k] = fm1_ms ? fm1_ms : 1u;
+    if (set.lane != L_AUTO || !sq.rec || !sq.playing || sq.count || ui.auto_last[k] == v + 1u)
+        return;
+    ui.auto_last[k] = (uint8_t)(v + 1u);
+    memset(&r, 0, sizeof r);
+    r.lane = L_AUTO;
+    r.key = (uint8_t)k;
+    r.vel = 127;
+    r.len = (uint16_t)(v + 1u);
+    r.abs = sq.pos;
+    r.mono = sq.mono;
+    rec_one(&r);
+}
+
+static void auto_follow(void)                    /* every frame: hands let go; a new pass writes every value again */
+{
+    uint32_t k;
+    for (k = 0; k < NAUTO; k++)
+        if (ui.auto_t[k] && fm1_ms - ui.auto_t[k] >= 300u) {
+            ui.auto_t[k] = 0;
+            auto_touch = (uint16_t)(auto_touch & ~(1u << k));
+        }
+    if (!(sq.rec && sq.playing))
+        memset(ui.auto_last, 0, sizeof ui.auto_last);
+}
+
+static int auto_clip_here(void)                  /* the AUTO clip under the cursor, made (one bar) if there is none */
+{
+    int c = cur_clip();
+    if (c >= 0)
+        return c;
+    c = clip_new(L_AUTO, 1);
+    if (c < 0) {
+        toast("ALL 64 CLIPS USED");
+        return -1;
+    }
+    if (ui.tb_ed) {
+        TBL(L_AUTO, ui.tsel % NSLOT) = (uint8_t)(c + 1);
+        dirty |= DIRTY_SET;
+    } else if (pl_new(L_AUTO, (uint32_t)c, set.cursor, 1) < 0) {
+        clips[c].used = 0;
+        toast("NO ROOM HERE");
+        return -1;
+    } else
+        ui.ccur = (uint16_t)(ui.ccur % TPB);
+    return c;
+}
+
+static void auto_show(uint32_t k, uint32_t v)    /* a value as the FX chips and the Mixer show it */
+{
+    char b[12];
+    if (k == AT_GLITCH)
+        str_cpy(b, v == 0u ? "OFF" : v == 1u ? "1/8" : v == 2u ? "1/16" : v == 3u ? "1/32" : "1/64", sizeof b);
+    else if (k == AT_FILTER)
+        str_cpy(b, v == 64u ? "OFF" : v < 64u ? "LP " : "HP ", sizeof b);
+    else
+        b[0] = 0;
+    if (k != AT_GLITCH && !(k == AT_FILTER && v == 64u))
+        fmt_int(b + str_len(b), (int32_t)(k == AT_FILTER ? (v < 64u ? 64u - v : v - 64u) : v));
+    popup(AUTO_NAME[k], b);
+}
+
+/* KNOB 2 in an AUTO clip: the target's lock at the cursor, made from the knob's or fader's value if there is none */
+static void auto_lock(int32_t d)
+{
+    int c, e;
+    uint32_t k = ui.atgt % NAUTO, v;
+    if (sq.playing)                              /* (playing: the clip is the take's, as the keys) */
+        return;
+    c = auto_clip_here();
+    if (c < 0)
+        return;
+    e = clip_find((uint32_t)c, ui.ccur, ui.ccur + grid_t(), (int)k);
+    v = e >= 0 ? clips[c].ev[e].len - 1u : auto_now(k);
+    v = (uint32_t)clampi((int)v + (k == AT_GLITCH ? (d > 0 ? 1 : -1) : d * 2), 0, AUTO_MAX[k]);
+    if (e >= 0) {
+        clips[c].ev[e].len = (uint16_t)(v + 1u);
+        dirty |= DIRTY_CLIP(c);
+        model_gen++;
+    } else
+        clip_add((uint32_t)c, ui.ccur, k, 127, v + 1u);
+    auto_show(k, v);
+}
+
+/* a key in an AUTO clip (stopped): the target's lock at the cursor goes, or one comes at the knob's or fader's value */
+static void auto_toggle(void)
+{
+    int c = auto_clip_here(), e;
+    uint32_t k = ui.atgt % NAUTO;
+    if (c < 0)
+        return;
+    e = clip_find((uint32_t)c, ui.ccur, ui.ccur + grid_t(), (int)k);
+    if (e >= 0) {
+        clips[c].ev[e].vel = 0;
+        dirty |= DIRTY_CLIP(c);
+        model_gen++;
+        toast("LOCK REMOVED");
+        return;
+    }
+    clip_add((uint32_t)c, ui.ccur, k, 127, auto_now(k) + 1u);
+    ui.anim_t0 = fm1_ms ? fm1_ms : 1u;
+    ui.anim_tick = ui.ccur;
+    ui.anim_key = (uint8_t)k;
+    ui.entry_pending = 1;
+    auto_show(k, auto_now(k));
+}
+
 static void enc_table(uint32_t k, int32_t d)
 {
     uint32_t l = set.lane;
+    if (k >= 2u && l >= NSLN) {                  /* the AUTO lane has no level or send */
+        popup("AUTO LANE", "NO LEVEL OR SEND");
+        return;
+    }
     if (k == 0u)
         tb_pick(d);
     else if (k == 1u) {
@@ -3321,6 +3982,7 @@ static void enc_table(uint32_t k, int32_t d)
         popup("LAUNCH", TQ_NAME[set.tq]);
     } else if (k == 2u) {
         set.lvl[l] = (uint8_t)clampi(set.lvl[l] + d, 0, 127);
+        auto_live(AT_LVL0 + l, set.lvl[l]);
         popup_num(LANE_NAME[l], set.lvl[l], 0, " LEVEL");
     } else {
         set.rsend[l] = (uint8_t)clampi(set.rsend[l] + d, 0, 127);
@@ -3385,8 +4047,8 @@ static void pf_event(const tbe_t *e)
     }
     ui.pf_pl[l] = -1;
     ui.pf_rest[l] = -1;
-    if (e->what >= 1u && e->what <= NSLOT && set.tbl[l][e->what - 1u])
-        pf_start(l, set.tbl[l][e->what - 1u] - 1u, bar);
+    if (e->what >= 1u && e->what <= NSLOT && TBL(l, e->what - 1u))
+        pf_start(l, TBL(l, e->what - 1u) - 1u, bar);
     else if (e->what == TB_STOP)
         ui.pf_rest[l] = (int16_t)bar;
 }
@@ -3462,6 +4124,11 @@ static uint32_t back_view(void) { return ui.home_v == V_TBL ? V_TBL : V_ARR; }  
 
 static void set_view(uint32_t v)
 {
+    ui.nfocus = 0;
+    if (set.lane >= NSLN && (v == V_SOUND || v == V_FX || v == V_SCL || v == V_ARP)) {
+        toast("AUTO LANE: NO SOUND OR FX");      /* (it moves the FX and levels: its clips are its pages) */
+        return;
+    }
     if (ui.view == V_TBL && v != V_TBL && ui.sr_on == 1u) {   /* leaving THE TABLE ends a slot's take */
         tb_slot_rec_end();
         sq.rec = 0;
@@ -3475,7 +4142,7 @@ static void set_view(uint32_t v)
         ui.ccur = p < 0 ? 0 : (uint16_t)((set.cursor - arr.pl[set.lane][p].start) % clips[c].bars * TPB);
         ui.entry_pending = 0;
         clip_view_reset();
-        if (c >= 0 && set.lane != L_DRUMS)       /* the roll on the clip's first note */
+        if (c >= 0 && !STEP_LANE())              /* the roll on the clip's first note */
             for (i = 0; i < (int)clips[c].n; i++)
                 if (clips[c].ev[i].vel) {
                     ui.roll_base = (uint8_t)clampi(clips[c].ev[i].key - 3, 0, 127 - (int)ROLL_ROWS + 1);
@@ -3519,7 +4186,7 @@ static void cursor_step(int32_t steps)           /* SELECT: by the grid, inside 
 static void entry_advance(void)                  /* after a step-recorded note: on by the entry length */
 {
     int c = cur_clip();
-    uint32_t t = ui.ccur + (set.lane == L_DRUMS ? grid_t() : entry_len());   /* a hit has no length: drums go one
+    uint32_t t = ui.ccur + (STEP_LANE() ? grid_t() : entry_len());   /* a hit has no length: drums go one
                                                                               * grid step (the step length is a synth
                                                                               * note's, shared by the lanes: a long one
                                                                               * threw the drum cursor to the end) */
@@ -3540,7 +4207,7 @@ static void step_enter_n(const uint8_t *key, uint32_t n)
             toast("ALL 64 CLIPS USED");
             return;
         }
-        set.tbl[set.lane][ui.tsel % NSLOT] = (uint8_t)(c + 1);
+        TBL(set.lane, ui.tsel % NSLOT) = (uint8_t)(c + 1);
         dirty |= DIRTY_SET;
     } else if (c < 0) {                          /* an empty bar: a new one-bar clip here */
         c = clip_new(set.lane, 1);
@@ -3626,11 +4293,74 @@ static void chord_learn(void)
     sparkle(b);
 }
 
+/* The notes that start at the cursor (the grid's width), highest first as the cards list them: their event indexes
+ * into ix (at most 8); returns how many. A chord is one card of several notes. */
+static uint32_t cursor_notes(int c, uint8_t *ix)
+{
+    uint32_t k, n = 0, j;
+    if (c < 0)
+        return 0;
+    for (k = 0; k < clips[c].n && n < 8u; k++) {
+        const ev_t *e = &clips[c].ev[k];
+        if (!e->vel || e->tick < ui.ccur || e->tick >= ui.ccur + grid_t())
+            continue;
+        for (j = n; j > 0 && clips[c].ev[ix[j - 1]].key < e->key; j--)
+            ix[j] = ix[j - 1];
+        ix[j] = (uint8_t)k;
+        n++;
+    }
+    return n;
+}
+/* the event the knobs edit alone, or -1 for every note at the cursor (nfocus 0, or the cursor has fewer notes) */
+static int focus_event(int c)
+{
+    uint8_t ix[8];
+    uint32_t n = cursor_notes(c, ix);
+    if (!ui.nfocus || n < 2u || set.lane == L_DRUMS || set.lane == L_AUTO)
+        return -1;
+    return ix[(ui.nfocus > n ? n : ui.nfocus) - 1u];
+}
+/* HOME+ALGO in the Clip view: which note of the chord at the cursor KNOB 1 (pitch), 2 (velocity) and 3 (length)
+ * change: ALL (the chord moves as one: its octave, its velocity) .. each note alone (a longer bass note under a
+ * chord, the top note up a third). */
+static void focus_step(int32_t d)
+{
+    uint8_t ix[8];
+    uint32_t n = cursor_notes(cur_clip(), ix);
+    char b[24], nb[8];
+    if (n < 2u || set.lane == L_DRUMS || set.lane == L_AUTO) {
+        popup("EDITING", n ? "THE NOTE" : "NO NOTES HERE");
+        return;
+    }
+    ui.nfocus = (uint8_t)clampi((int)(ui.nfocus > n ? n : ui.nfocus) + d, 0, (int)n);
+    if (!ui.nfocus) {
+        popup("EDITING", "ALL NOTES");
+        return;
+    }
+    note_name(nb, clips[cur_clip()].ev[ix[ui.nfocus - 1u]].key);
+    str_cpy(b, nb, sizeof b);
+    cat(b, "  ", sizeof b);
+    fmt_int(b + str_len(b), ui.nfocus);
+    cat(b, " OF ", sizeof b);
+    fmt_int(b + str_len(b), (int32_t)n);
+    popup("ONE NOTE", b);
+}
+
 static void enc_clip(uint32_t k, int32_t d)      /* KNOBS: the events at the cursor (the grid's width), the length */
 {
     int c = cur_clip();
     uint32_t i, t1 = ui.ccur + grid_t();
     char b[16];
+    if (set.lane == L_AUTO && k < 3u) {          /* the AUTO lane: the target, its lock at the cursor */
+        if (k == 0u) {
+            ui.atgt = (uint8_t)clampi(ui.atgt + d, 0, NAUTO - 1);
+            popup("AUTOMATE", AUTO_NAME[ui.atgt]);
+        } else if (k == 1u)
+            auto_lock(d);
+        else
+            popup("AUTO: STEP LENGTH", "1 STEP");
+        return;
+    }
     if (k == 2u && set.lane == L_DRUMS) {        /* KNOB 3 on drums: nothing (a hit has no length; one step each) */
         popup("DRUMS: STEP LENGTH", "1 STEP");
         return;
@@ -3657,10 +4387,11 @@ static void enc_clip(uint32_t k, int32_t d)      /* KNOBS: the events at the cur
         dirty |= DIRTY_ARR;
         bars_text(b, clips[c].bars);
         popup("CLIP LENGTH", b);
-    } else
+    } else {
+        int fo = focus_event(c);                 /* HOME+ALGO picked one note of the chord: only it, else all */
         for (i = 0; i < clips[c].n; i++) {
             ev_t *e = &clips[c].ev[i];
-            if (!e->vel || e->tick < ui.ccur || e->tick >= t1)
+            if (!e->vel || e->tick < ui.ccur || e->tick >= t1 || (fo >= 0 && (int)i != fo))
                 continue;
             if (k == 0u && set.lane != L_DRUMS) {   /* KNOB 1: transpose */
                 e->key = (uint8_t)clampi(e->key + d, 0, 127);
@@ -3673,6 +4404,7 @@ static void enc_clip(uint32_t k, int32_t d)      /* KNOBS: the events at the cur
             } else if (k == 2u && set.lane != L_DRUMS)
                 e->len = (uint16_t)clampi((int)entry_len(), 1, (int)(clip_ticks(c) - e->tick));
         }
+    }
     dirty |= DIRTY_CLIP(c);
     model_gen++;
 }
@@ -3735,6 +4467,17 @@ static void enc_sound(uint32_t k, int32_t d)     /* the Sound, FX and Scale view
     uint8_t *v = param_ptr(k, &pd);
     if (!v)
         return;
+    if (pd->kind == K_PSTYLE) {                  /* the filter only: the sound stays until SOUND or PRESETS moves it */
+        ui.pstyle = (uint8_t)clampi((int)*v + d, 0, NSTYLE);
+        popup("STYLE", pst_style_name(ui.pstyle));
+        app_redraw = 1;
+        return;
+    }
+    if (pd->kind == K_PSOUND) {                  /* the next sounds of the style (each one loaded as it is passed) */
+        for (; d; d += d > 0 ? -1 : 1)
+            pst_step(d);
+        return;
+    }
     *v = (uint8_t)clampi((int)*v + d, 0, pd->max);
     if (ui.view == V_SOUND && set.lane != L_DRUMS && v == &snd.syn[set.lane - 1u][SP_ENGINE]) {
         snd_engine(snd.syn[set.lane - 1u], *v);   /* another engine: its own parameters from their defaults */
@@ -3748,12 +4491,13 @@ static void enc_mix(uint32_t k, int32_t d)
 {
     char t[24], b[8];
     static const char *const WHAT[4] = {" LEVEL", " PAN", " MUTE", " SOLO"};
-    if (ui.msel < NLANES) {
+    if (ui.msel < NSLN) {
         uint32_t l = ui.msel;
         str_cpy(t, LANE_NAME[l], sizeof t);
-        if (k == 0u)
+        if (k == 0u) {
             set.lvl[l] = (uint8_t)clampi(set.lvl[l] + d * 2, 0, 127);
-        else if (k == 1u)
+            auto_live(AT_LVL0 + l, set.lvl[l]);
+        } else if (k == 1u)
             set.pan[l] = (uint8_t)clampi(set.pan[l] + d * 2, 0, 127);
         else if (k == 2u)
             set.mute[l] = d > 0;
@@ -3769,7 +4513,7 @@ static void enc_mix(uint32_t k, int32_t d)
             str_cpy(b, (k == 2u ? set.mute[l] : set.solo[l]) ? "ON" : "OFF", sizeof b);
         popup(t, b);
     } else {
-        uint32_t dr = ui.msel - NLANES;
+        uint32_t dr = ui.msel - NSLN;
         if (k > 1u)
             return;
         str_cpy(t, DRUM_NAME[dr], sizeof t);
@@ -3806,7 +4550,11 @@ static void enc_global(int32_t d)
     case 5: set.countin = d > 0; break;
     case 6: set.clock = (uint8_t)clampi(set.clock + d, 0, NCLK - 1); break;
     case 7: set.notes_out = d > 0; break;
-    default: set.key_vel = (uint8_t)clampi(set.key_vel + d * 2, 1, 127); break;
+    case 8: set.key_vel = (uint8_t)clampi(set.key_vel + d * 2, 1, 127); break;
+    case GR_BT: enc_bt(d); break;
+    case GR_BTDEV: enc_btdev(d); return;         /* (not a setting: nothing to save) */
+    case GR_UHOST: enc_uhost(d); break;
+    default: set.keyoff = d < 0; break;          /* KEY LIGHT: GLOW (the default) or LIT ONLY */
     }
     dirty |= DIRTY_SET;
 }
@@ -3861,8 +4609,15 @@ static void encoders(void)
             dirty |= DIRTY_SET;
         break;
     case V_CLIP:
-        if (sel)
+        if (sel) {
             cursor_step(sel);
+            ui.nfocus = 0;                       /* (a new card: all its notes again) */
+        }
+        if (alg && panel_held(B_HOME) && set.lane != L_AUTO && set.lane != L_DRUMS) {   /* HOME+ALGO: the note the knobs edit */
+            ui.combo_used = 1;
+            focus_step(alg);
+            alg = 0;
+        }
         if (alg) {                               /* the grid; the cursor onto it */
             ui.cgrid = (uint8_t)clampi(ui.cgrid + alg, 0, NGRID - 1);
             ui.ccur = (uint16_t)(ui.ccur / grid_t() * grid_t());
@@ -3871,9 +4626,9 @@ static void encoders(void)
         pre = zoom_step(pre);
         if (pre) {                               /* the zoom: (a synth's note cards,) 1 beat .. 8 bars, soft steps */
             int was_cards = cards_on();
-            int z = (set.lane != L_DRUMS ? (ui.roll ? ui.cspan + 1 : 0) : ui.cspan) + pre;
+            int z = (!STEP_LANE() ? (ui.roll ? ui.cspan + 1 : 0) : ui.cspan) + pre;
             clip_zoom_start();
-            if (set.lane != L_DRUMS) {
+            if (!STEP_LANE()) {
                 z = clampi(z, 0, NZC);
                 ui.roll = (uint8_t)(z > 0);
                 ui.cspan = (uint8_t)(z > 0 ? z - 1 : 0);
@@ -3906,24 +4661,28 @@ static void encoders(void)
         }
         if (alg) {
             if (ui.view == V_FX || ui.view == V_SCL)
-                set.lane = (uint8_t)clampi(set.lane + alg, 0, NLANES - 1);
+                set.lane = (uint8_t)clampi(set.lane + alg, 0, NSLN - 1);
             else if (ui.view == V_ARP)
-                set.lane = (uint8_t)clampi(set.lane + alg, 1, NLANES - 1);   /* the synth lanes */
+                set.lane = (uint8_t)clampi(set.lane + alg, 1, NSLN - 1);   /* the synth lanes */
             else if (set.lane == L_DRUMS)
                 set.drum = (uint8_t)clampi(set.drum + alg, 0, NDRUM - 1);
         }
         if (pre && ui.view == V_SCL && page_now() == 1u)
             chord_learn();                       /* the keys held: the MEMORY shape */
         if (pre && ui.view == V_SOUND) {
-            uint32_t n = set.lane == L_DRUMS ? NKIT : NSPRESET;
-            char t[24];                          /* "SOUND 14 / 128": where it is in the list */
-            snd_load_preset(set.lane, (snd.preset[set.lane] + n + (uint32_t)(pre > 0 ? 1 : -1)) % n);
-            str_cpy(t, set.lane == L_DRUMS ? "KIT " : "SOUND ", sizeof t);
-            fmt_int(t + str_len(t), (int32_t)snd.preset[set.lane] + 1);
-            cat(t, " / ", sizeof t);
-            fmt_int(t + str_len(t), (int32_t)n);
-            popup(t, set.lane == L_DRUMS ? KIT_NAME[snd.preset[set.lane]] : SPRESET_NAME[snd.preset[set.lane]]);
-            dirty |= DIRTY_SND;
+            if (set.lane != L_DRUMS) {           /* the synth lanes: on within the PRESET page's style */
+                pst_step(pre);
+            } else {
+                uint32_t n = NKIT;
+                char t[24];                      /* "KIT 3 / 10": where it is in the list */
+                snd_load_preset(set.lane, (snd.preset[set.lane] + n + (uint32_t)(pre > 0 ? 1 : -1)) % n);
+                str_cpy(t, "KIT ", sizeof t);
+                fmt_int(t + str_len(t), (int32_t)snd.preset[set.lane] + 1);
+                cat(t, " / ", sizeof t);
+                fmt_int(t + str_len(t), (int32_t)n);
+                popup(t, KIT_NAME[snd.preset[set.lane]]);
+                dirty |= DIRTY_SND;
+            }
         }
         for (k = 0; k < 4u; k++)
             if (kd[k]) {
@@ -3934,7 +4693,7 @@ static void encoders(void)
         break;
     default:
         if (sel)
-            ui.msel = (uint8_t)clampi(ui.msel + sel, 0, NLANES + NDRUM - 1);
+            ui.msel = (uint8_t)clampi(ui.msel + sel, 0, NSLN + NDRUM - 1);
         for (k = 0; k < 4u; k++)
             if (kd[k])
                 enc_mix(k, kd[k]);
@@ -4036,7 +4795,8 @@ static void songs_button(uint32_t b)             /* a button in the loader */
             if (songs_ask(1, "START A NEW SONG?", "EDIT AGAIN"))
                 return;
             sq.stop_req = 1;
-            song_clear();
+            song_new();
+            pfx_all_off();
             songs_loaded("NEW SONG");
         } else {
             song_name(t, (uint32_t)k);
@@ -4210,6 +4970,58 @@ static void dump_frame(void)                       /* the next window of the son
     ui.sx_pct = (uint8_t)(ui.sx_done * 100u / (ui.sx_total ? ui.sx_total : 1u));
 }
 
+/* HOME+SCL twice in the Clip view: the bar the cursor is in is emptied (every event that starts in it goes, and a
+ * note from before it that runs on into it ends where the bar starts), the rest of the clip stays. Asked first: it is
+ * the one edit here that takes many notes at once. */
+static void clip_clear_bar(void)
+{
+    int c = cur_clip();
+    uint32_t b, t0, t1, i, n = 0;
+    clip_t *k;
+    if (ui.view != V_CLIP || c < 0) {
+        toast("OPEN A CLIP FIRST");
+        return;
+    }
+    b = ui.ccur / TPB;
+    if (!ui.clr_armed || fm1_ms - ui.clr_t >= 3000u) {
+        char t[24];
+        ui.clr_armed = 1;
+        ui.clr_t = fm1_ms;
+        str_cpy(t, "CLEAR BAR ", sizeof t);
+        fmt_int(t + str_len(t), (int32_t)b + 1);
+        cat(t, "?", sizeof t);
+        popup(t, "HOME+SCL AGAIN");
+        ui.pop_until = fm1_ms + 3000u;
+        return;
+    }
+    ui.clr_armed = 0;
+    k = &clips[c];
+    t0 = b * TPB;
+    t1 = t0 + TPB;
+    undo_touch((uint32_t)c, 0);
+    for (i = 0; i < k->n; i++) {
+        ev_t *e = &k->ev[i];
+        if (!e->vel)
+            continue;
+        if (e->tick >= t0 && e->tick < t1) {
+            e->vel = 0;
+            n++;
+        } else if (k->lane != L_DRUMS && k->lane != L_AUTO && e->tick < t0 && (uint32_t)e->tick + e->len > t0) {
+            e->len = (uint16_t)(t0 - e->tick);   /* (cut where the bar starts) */
+            n++;
+        }
+    }
+    clip_compact((uint32_t)c);
+    undo.gen = model_gen;
+    dirty |= DIRTY_CLIP((uint32_t)c);
+    ui.entry_pending = 0;
+    app_redraw = 1;
+    if (n)
+        toast("BAR CLEARED");
+    else
+        toast("BAR WAS EMPTY");
+}
+
 static void combo(uint32_t b)                    /* HOME held + b */
 {
     int p = cur_pl();
@@ -4218,6 +5030,10 @@ static void combo(uint32_t b)                    /* HOME held + b */
         return;                                  /* (the loader is up: its own buttons only) */
     if (b == B_ENV) {                            /* the performance FX, all off (any view) */
         pfx_all_off();
+        return;
+    }
+    if (b == B_SCL) {                            /* the Clip view: clear the cursor's bar */
+        clip_clear_bar();
         return;
     }
     if (b == B_FX) {                             /* THE TABLE, open and close */
@@ -4280,18 +5096,32 @@ static void combo(uint32_t b)                    /* HOME held + b */
         model_gen++;
         dirty |= DIRTY_ARR;
         toast("MADE UNIQUE");
-    } else if (b == B_EDIT) {                    /* a new, empty song (asked first; the sounds stay) */
+    } else if (b == B_EDIT) {                    /* a new song (asked first); in the Mixer and FX views: their reset */
         uint32_t l;
+        int fx = ui.view == V_FX, mx = ui.view == V_MIX;
         if (!ui.new_armed || fm1_ms - ui.new_t >= 3000u) {
             ui.new_armed = 1;
             ui.new_t = fm1_ms;
-            popup("NEW SONG?", "HOME+EDIT AGAIN");
+            popup(mx ? "RESET MIXER?" : fx ? "RESET ALL FX?" : "NEW SONG?", "HOME+EDIT AGAIN");
             ui.pop_until = fm1_ms + 3000u;
             return;
         }
         ui.new_armed = 0;
+        if (mx || fx) {                          /* levels 100, centre, no mute or solo (and the performance FX
+                                                  * off) / the delay, reverb, lane FX and sends at their defaults */
+            if (mx) {
+                mix_reset();
+                pfx_all_off();
+            } else
+                fx_reset();
+            dirty |= DIRTY_SET;
+            app_redraw = 1;
+            sparkle(mx ? "MIXER RESET" : "FX RESET");
+            return;
+        }
         sq.stop_req = 1;
-        song_clear();
+        song_new();
+        pfx_all_off();
         ui.a0t = 0;
         ui.copy_clip = -1;
         for (l = 0; l < NLANES; l++)
@@ -4376,7 +5206,7 @@ static void buttons(void)
         if (panel_held(B_HOME) &&
             (b == B_SEQ || b == B_PLAY || b == B_REC || b == B_SAVE || b == B_OCTDN || b == B_OCTUP ||
              b == B_ARP || b == B_LFO || b == B_EDIT || b == B_FX ||
-             b == B_ENV)) {
+             b == B_ENV || b == B_SCL)) {
             if (ui.help) {
                 ui.help = 0;
                 app_redraw = 1;
@@ -4457,7 +5287,7 @@ static void buttons(void)
             songs_open_save();
             break;
         case B_ARP:
-            if (ui.view != V_ARP && set.lane == L_DRUMS) {
+            if (ui.view != V_ARP && (set.lane == L_DRUMS || set.lane == L_AUTO)) {
                 set.lane = 1;                    /* the arp is a synth lane's */
                 dirty |= DIRTY_SET;
             }
@@ -4483,9 +5313,11 @@ static void keys(void)
             k = (uint32_t)__builtin_ctz(pressed);
             pressed &= pressed - 1u;
             s = step_of_key(k);
-            if (s < 0 || s >= (int)NSLOT)
+            if (s < 0 || s >= (int)NSLOT_PG)
                 continue;
-            if (panel_held(B_HOME)) {            /* HOME + a white key 1..8: that row */
+            if (panel_held(B_HOME)) {            /* HOME + a white key 1..8: that row of the page shown (the
+                                                  * cursor's: rows 1..8 or 9..16) */
+                s += (int)tb_page0();
                 ui.combo_used = 1;
                 if (ui.help) {
                     ui.help = 0;
@@ -4506,6 +5338,11 @@ static void keys(void)
     while (pressed) {
         k = (uint32_t)__builtin_ctz(pressed);
         pressed &= pressed - 1u;
+        if (set.lane == L_AUTO) {                /* any key: the target's lock at the cursor, in or out */
+            if (entry)
+                auto_toggle();
+            continue;
+        }
         if (set.lane == L_DRUMS) {
             int d = pad_of_key(k);
             if (d < 0)
@@ -4546,12 +5383,12 @@ static void leds(void)
     LED(B_OCTUP, set.oct > 3u);
     LED(B_FX, ui.view == V_FX || ui.view == V_TBL);
     LED(B_SCL, ui.view == V_SCL || set.scale != SC_CHROM);
-    LED(B_ARP, ui.songs || ui.view == V_ARP || (set.lane != L_DRUMS && set.arp[set.lane][ARP_ON]));
+    LED(B_ARP, ui.songs || ui.view == V_ARP || (set.lane != L_DRUMS && set.lane < NSLN && set.arp[set.lane][ARP_ON]));
 #undef LED
     for (k = 0; k < NKEYS; k++) {
         int on = (int)(fm1_in.notes >> k & 1u);
         if (ui.view == V_CLIP && c >= 0) {       /* what is at the cursor lights its key */
-            int key = set.lane == L_DRUMS ? pad_of_key(k) : (int)key_map[k];
+            int key = set.lane == L_AUTO ? -1 : set.lane == L_DRUMS ? pad_of_key(k) : (int)key_map[k];
             if (key >= 0)
                 on |= clip_find((uint32_t)c, ui.ccur, ui.ccur + grid_t(), key) >= 0;
         } else if (ui.view == V_SCL && set.scale != SC_CHROM && set.smode == SM_SNAP)
@@ -4559,10 +5396,11 @@ static void leds(void)
         else if (ui.view == V_TBL && ui.sr_on != 1u) {   /* THE TABLE: keys 1..5 the cursor row's filled slots,
                                                           * lit steady (no blinking: the cards show what plays) */
             int l = step_of_key(k);
-            if (l >= 0 && l < (int)NLANES && set.tbl[l][ui.tsel % NSLOT])
+            if (l >= 0 && l < (int)NLANES && TBL(l, ui.tsel % NSLOT))
                 on = 1;
         }
         fm1_led_key(14u + k, on);
+        fm1_led_key_dim(14u + k, !set.keyoff);   /* every key glows under the lit ones (KEY LIGHT) */
     }
 }
 
@@ -4644,14 +5482,19 @@ static void app_frame(void)
     buttons();
     keys();
     encoders();
+    auto_follow();                               /* (the AUTO lane: hands let go) */
     take_follow();                               /* (first: a new pass starts new takes before its notes go in) */
     table_follow();                              /* (a slot's take starts before its notes go in) */
     rec_drain();
+    if (ui.take_end)
+        take_trim();                             /* (a pass ended: its takes' empty bars at the end go) */
     master_poll(0);
     batt_poll();
     short_stack();
     clock_follow();
     dump_frame();
+    bt_follow();
+    uhost_follow();
     key_map_build();                             /* the octave or the scale may have moved */
     sq.lane = set.lane;
     sq.keys_play = ui.view != V_TBL || ui.sr_on == 1u;   /* THE TABLE: the keys launch (but play a slot's take) */

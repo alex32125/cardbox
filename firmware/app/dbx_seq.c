@@ -110,6 +110,7 @@ static struct {
     volatile uint32_t mono;            /* ticks played since boot: never wraps with the loop (a slot's take) */
     uint8_t tb_clip[NLANES];           /* its clip + 1 */
     uint8_t tb_first;                  /* the transport has just started: what is queued fires on the first tick */
+    uint8_t auto_chase;                /* the AUTO lane takes its values at the next tick from its clip (a jump) */
 } sq;
 
 /* THE TABLE's launches, for the main loop (dbx_ui.c table_follow: the performance into the arrangement, a slot's
@@ -505,6 +506,8 @@ static void keys_block(void)
         uint32_t lane = sq.lane;
         k = (uint32_t)__builtin_ctz(pressed);
         pressed &= pressed - 1u;
+        if (lane >= NSLN)                        /* the AUTO lane: the keys play nothing (they edit its steps) */
+            continue;
         if (lane == L_DRUMS) {
             int d = pad_of_key(k);
             if (d >= 0)
@@ -574,6 +577,8 @@ static __attribute__((noinline)) void midi_in_one(uint32_t pkt, uint32_t src)
     }
     if (st == 0x90u && d2) {
         uint32_t lane = ch == set.ch[L_DRUMS] ? (uint32_t)L_DRUMS : sq.lane;
+        if (lane >= NSLN)                        /* the AUTO lane selected: a note plays nothing */
+            return;
         if (lane == L_DRUMS) {
             int d = drum_of_note(d1);
             if (d >= 0)
@@ -620,8 +625,11 @@ static __attribute__((noinline)) void seq_release(void)   /* the clips' synth no
 static __attribute__((noinline)) void seq_resolve(uint32_t bar)   /* the placement under the playhead, per lane */
 {
     uint32_t l;
+    int16_t a = sq.cur_pl[L_AUTO];
     for (l = 0; l < NLANES; l++)
         sq.cur_pl[l] = (int16_t)pl_at(l, bar);
+    if (sq.cur_pl[L_AUTO] != a || bar != sq.cur_bar + 1u || sq.gen != arr_gen)
+        sq.auto_chase = 1;                       /* (a jump, an edit, another placement: the AUTO lane chases) */
     sq.cur_bar = bar;
     sq.gen = arr_gen;
 }
@@ -630,9 +638,51 @@ static __attribute__((noinline)) void seq_resolve(uint32_t bar)   /* the placeme
  * event plays now if it sits on now and now is not a swung position, or it sits sw ticks before now on one */
 static uint32_t swing_ticks(void) { return set.swing > 50u ? ((uint32_t)set.swing - 50u) * 2u * T16 / 100u : 0u; }
 
+/* ------------------------------------------------------------ the AUTO lane --- */
+/* Its events set a target (the performance FX, the lane levels: AT_*) to a value, which holds until the next one for
+ * that target; the mix reads auto_v (dbx_dsp.c). Where the playhead jumps (the start, the loop going round, a new
+ * placement) the lane chases: each target takes the last value its clip set at or before that point, so a step
+ * lock holds through a loop as it would played straight. Where no AUTO clip plays, and at a stop, the knobs and
+ * faders have it again. A target turned by hand right now (auto_touch) is left alone. Rare paths: noinline. */
+static __attribute__((noinline)) void auto_release(void)
+{
+    uint32_t k;
+    for (k = 0; k < NAUTO; k++)
+        auto_v[k] = 0xFFu;
+}
+
+static void auto_event(const ev_t *e)
+{
+    uint32_t k = e->key, v = e->len - 1u;
+    if (k >= NAUTO || (auto_touch >> k & 1u))
+        return;
+    auto_v[k] = (uint8_t)(v > AUTO_MAX[k] ? AUTO_MAX[k] : v);
+}
+
+static __attribute__((noinline)) void auto_chase(const clip_t *c, uint32_t lt)
+{
+    uint16_t at[NAUTO];
+    uint32_t i, k, n = c->n;
+    for (k = 0; k < NAUTO; k++)
+        at[k] = 0xFFFFu;
+    auto_release();
+    for (i = 0; i < n && i < CLIPEV; i++) {
+        const ev_t *e = &c->ev[i];
+        k = e->key;
+        if (e->vel && k < NAUTO && e->tick <= lt && (at[k] == 0xFFFFu || e->tick >= at[k])) {
+            at[k] = e->tick;
+            auto_event(e);
+        }
+    }
+}
+
 static __attribute__((noinline)) void seq_event(uint32_t lane, const ev_t *e, uint32_t t)
 {
     uint32_t q = QUANT_TICKS[set.quant];
+    if (lane == L_AUTO) {
+        auto_event(e);
+        return;
+    }
     if (lane == L_DRUMS) {
         if (recording() && sq.lane == L_DRUMS && t - sq.live_tick[e->key] < q)
             return;                              /* just played live (and recorded): not twice */
@@ -703,7 +753,10 @@ static __attribute__((noinline)) void tb_fire(uint32_t l)
 {
     uint32_t v = sq.tb_q[l], c;
     sq.tb_q[l] = 0;
-    if (l != L_DRUMS)
+    if (l == L_AUTO) {
+        auto_release();                          /* (a slot's clip sets its own from its start) */
+        sq.auto_chase = 1;
+    } else if (l != L_DRUMS)
         seq_release_lane(l - 1u);                /* what it played: off (the arrangement's or the last slot's) */
     if (v == TB_HOME) {
         sq.tb_mode[l] = TBM_ARR;
@@ -712,7 +765,7 @@ static __attribute__((noinline)) void tb_fire(uint32_t l)
         sq.tb_mode[l] = TBM_STOP;
         sq.tb_slot[l] = 0;
     } else {
-        c = set.tbl[l][v - 1u];
+        c = TBL(l, v - 1u);
         if (!c || c > NCLIPS || !clips[c - 1u].used) {
             sq.tb_mode[l] = TBM_STOP;            /* (emptied since it was queued) */
             sq.tb_slot[l] = 0;
@@ -773,11 +826,45 @@ static __attribute__((noinline)) void tb_wrap_all(void)   /* the loop (or the so
 static void tb_reset(void)                       /* the transport stopped: every lane the arrangement's again */
 {
     uint32_t l;
+    auto_release();                              /* (and the AUTO lane's values: the knobs and faders have it) */
     for (l = 0; l < NLANES; l++) {
         sq.tb_mode[l] = TBM_ARR;
         sq.tb_slot[l] = 0;
         sq.tb_q[l] = 0;
     }
+}
+
+/* the AUTO lane's tick: THE TABLE's slot, or its placement here (chasing after a jump), or nothing (the knobs) */
+static __attribute__((noinline)) void auto_tick(uint32_t bar, uint32_t in_bar, uint32_t t)
+{
+    const place_t *p;
+    const clip_t *c;
+    uint32_t lt;
+    if (sq.tb_mode[L_AUTO]) {
+        if (sq.tb_mode[L_AUTO] == TBM_CLIP) {
+            if (sq.auto_chase) {                 /* (launched: its values from the clip's start) */
+                sq.auto_chase = 0;
+                auto_chase(&clips[(sq.tb_clip[L_AUTO] - 1u) % NCLIPS], sq.tb_lt[L_AUTO]);
+            }
+            tb_play(L_AUTO, t);
+        }
+        return;
+    }
+    p = sq.cur_pl[L_AUTO] >= 0 ? &arr.pl[L_AUTO][sq.cur_pl[L_AUTO]] : 0;
+    c = p && p->clip && bar >= p->start ? &clips[p->clip - 1u] : 0;
+    if (!c || !c->used || !c->bars || c->bars > MAXCLIPBARS) {
+        if (sq.auto_chase) {                     /* no AUTO clip here: the knobs and faders have it */
+            sq.auto_chase = 0;
+            auto_release();
+        }
+        return;
+    }
+    lt = ((bar - p->start) % c->bars) * TPB + in_bar;
+    if (sq.auto_chase) {
+        sq.auto_chase = 0;
+        auto_chase(c, lt);
+    }
+    clip_events(L_AUTO, c, lt, t);
 }
 
 static __attribute__((noinline)) void seq_tick(uint32_t t)
@@ -799,10 +886,11 @@ static __attribute__((noinline)) void seq_tick(uint32_t t)
             }
     if (bar != sq.cur_bar || sq.gen != arr_gen)
         seq_resolve(bar);
-    if (sq.tb_q[0] | sq.tb_q[1] | sq.tb_q[2] | sq.tb_q[3] | sq.tb_q[4])
+    if (sq.tb_q[0] | sq.tb_q[1] | sq.tb_q[2] | sq.tb_q[3] | sq.tb_q[4] | sq.tb_q[L_AUTO])
         tb_launch(t);
     sq.tb_first = 0;
-    for (l = 0; l < NLANES; l++) {
+    auto_tick(bar, in_bar, t);                   /* the AUTO lane (its own, so this loop stays the sound lanes') */
+    for (l = 0; l < NSLN; l++) {
         const place_t *p;
         const clip_t *c;
         if (sq.tb_mode[l]) {                     /* THE TABLE has the lane */
@@ -911,11 +999,13 @@ static void transport_block(uint32_t n)
             seq_release();
             sq.pos = t;
             tb_wrap_all();
+            sq.auto_chase = 1;                   /* (the AUTO lane takes its values for here) */
         } else if (t >= MAXBARS * TPB) {
             t = 0;
             seq_release();
             sq.pos = t;
             tb_wrap_all();
+            sq.auto_chase = 1;                   /* (the AUTO lane takes its values for here) */
         }
         sq.pos = t;
     }
@@ -956,9 +1046,9 @@ static void app_audio(int32_t *out, uint32_t n)
     }
     keys_block();
     arp_block(n);
-    for (l = 0; l < NLANES; l++)
+    for (l = 0; l < NSLN; l++)                   /* (the AUTO lane has no strip: never muted) */
         solo |= set.solo[l];
-    for (l = 0; l < NLANES; l++)
+    for (l = 0; l < NSLN; l++)
         if (set.mute[l] || (solo && !set.solo[l]))
             mask |= 1u << l;
     dsp_mute_mask = (uint8_t)mask;
