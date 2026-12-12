@@ -1,6 +1,9 @@
 # Target cost budget (tests/target_budget.py): instructions in the loops of each
 # function in build/firmware.dis, x4 per nesting level, divides x9. The check allows +10 %.
 # Rewritten by BUDGET_UPDATE=1.
+# pfx_run 308 -> 626 (v0.6): the power-on light show (main.c fm1_led_anim_start) keeps the sweep code live, and
+# the compiler laid pfx_run out anew: its source and its one per-sample loop are unchanged, cold paths now jump back
+# into the loop and count as nested loops (in-loop instructions 308 -> 338).
 fm1_alnk0_irq 2436
 fm1_timer5_irq 5146
 aud_fade_half 17
@@ -16,7 +19,7 @@ clip_events 14
 tb_play 0
 tb_launch 7
 chord_notes 1171
-pfx_run 308
+pfx_run 626
 dly_throw 107
 uh_poll 72
 auto_tick 0

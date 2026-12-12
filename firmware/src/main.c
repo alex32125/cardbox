@@ -89,12 +89,17 @@ static void fm1_fault(const fm1_crash_t *c)
     fm1_reboot();
 }
 
-/* the flash: the expected 1 MiB part, else the firmware stays RAM-only (flash_ok 0: st_* and the update refuse) */
+/* the flash: one of the two known 1 MiB parts, else the firmware stays RAM-only (flash_ok 0: st_* and the update
+ * refuse). 0x856014 the Puya P25Q80 of the first units; 0xB36014 the UC25HQ80 M-VAVE fits since late 2026 (Felucca
+ * 1.8.2 accepts it; same commands: 0x9F, 0x20 4 KiB erase, 0x02 page program, 0x05 status). Its erase and program
+ * can take longer than the Puya's: fl_wait_ready's limits (fm1_flash.h, 500 ms an erase, 10 ms a page) are generic
+ * NOR maximums with headroom, so they cover it. */
 static void flash_boot(void)
 {
 #if FELUCCA_FLASH
-    uint32_t f = irq_save();
-    flash_ok = FL_FAR(fl_jedec_ram)() == 0x856014u;
+    uint32_t f = irq_save(), id;
+    id = FL_FAR(fl_jedec_ram)();
+    flash_ok = id == 0x856014u || id == 0xB36014u;
     irq_restore(f);
     if (flash_ok)
         fl_plain_window_init();                 /* flash above 0x93000 reads as plaintext through XIP */
@@ -169,6 +174,9 @@ static void fm1_main(void)
     panel_init();
     bt_boot();                                  /* did the last run end in a crash with Bluetooth on (ble.c)? */
     app_init();
+    fm1_led_anim_start(1);                      /* the power-on light show (hal/fm1_led_anim.h, ~0.7 s): a light runs
+                                                   over the keys, the buttons swell and settle on the glow; the app's
+                                                   leds() waits for it (fm1_led_anim_on), then writes every LED */
     audio_init();
     usb_start();
 #if FELUCCA_UART

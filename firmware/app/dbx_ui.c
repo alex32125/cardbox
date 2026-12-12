@@ -5385,6 +5385,9 @@ static void leds(void)
     LED(B_SCL, ui.view == V_SCL || set.scale != SC_CHROM);
     LED(B_ARP, ui.songs || ui.view == V_ARP || (set.lane != L_DRUMS && set.lane < NSLN && set.arp[set.lane][ARP_ON]));
 #undef LED
+    for (k = 0; k < 14u; k++)                    /* the buttons glow too (KEY LIGHT), as the keys do: the whole
+                                                  * panel can be found in the dark, the lit ones still stand out */
+        fm1_led_key_dim(k, !set.keyoff);
     for (k = 0; k < NKEYS; k++) {
         int on = (int)(fm1_in.notes >> k & 1u);
         if (ui.view == V_CLIP && c >= 0) {       /* what is at the cursor lights its key */
@@ -5499,7 +5502,8 @@ static void app_frame(void)
     sq.lane = set.lane;
     sq.keys_play = ui.view != V_TBL || ui.sr_on == 1u;   /* THE TABLE: the keys launch (but play a slot's take) */
     sq.no_take = ui.view == V_TBL && !ui.sr_on;
-    leds();
+    if (!fm1_led_anim_on())                      /* the power-on show has the LEDs until it ends */
+        leds();
     if (ui.splash && ui.busted) {                /* the BUSTED card, then the opening from its start */
         if (fm1_ms - ui.splash_t0 < BUST_MS) {
             if (ui.busted == 1u) {

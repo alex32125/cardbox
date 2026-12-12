@@ -55,6 +55,9 @@ static __attribute__((unused)) uint8_t fm1_led[FM1_NCOL], fm1_led_dim[FM1_NCOL],
     fm1_led_mid[FM1_NCOL];
 static uint32_t host_dim_lo, host_edge_buttons, host_edge_notes;
 static void fm1_led_dim_level(uint32_t lo) { host_dim_lo = lo; }
+/* the power-on show (hal/fm1_led_anim.h, started by main.c, which the host does not run): never on here, so the UI
+ * writes the LEDs from the first frame, as the tests expect */
+static int fm1_led_anim_on(void) { return 0; }
 static uint32_t fm1_input_edges(uint32_t *released)  /* button presses (and releases) since the last call */
 {
     uint32_t now = fm1_in.buttons, p = now & ~host_edge_buttons;

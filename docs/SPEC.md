@@ -651,9 +651,16 @@ Added (2026-11-28), covered by tests/app_test.c (chord_test, table_test):
 
 - **PRESET page, envelope pictures:** under Sound, above.
 - **KEY LIGHT (Global, the last row; the unit's setting, kept across song loads):** GLOW (the default, and what every
-  older record means) lights every note key dimly (the hardware's dim glow, `fm1_led_key_dim`) so the keyboard can be
-  seen in the dark, the keys that matter (held, in the scale, a step at the cursor) stay fully lit; LIT ONLY is the
+  older record means) lights every note key and every button dimly (the
+  hardware's dim glow, `fm1_led_key_dim`) so the whole panel can be seen in the dark, the keys and buttons that matter (held, in the scale, a step at the cursor) stay fully lit; LIT ONLY is the
   old behaviour. The glow's strength is the platform's (MENU > LEDS DIM HI / LO).
+- **Power-on light show:** at every start the platform's sweep (`fm1_led_anim_start` from main.c after `app_init`,
+  hal/fm1_led_anim.h, ~0.7 s) runs a light over the keys from left to right, then the buttons swell and settle on the
+  glow; the app's LEDs (and KEY LIGHT) take over when it ends (`fm1_led_anim_on`). Started from main.c, not
+  `app_init`: there it moved the compiler's layout of `pfx_run` and doubled its loop cost estimate.
+- **Flash chips:** both 1 MiB parts M-VAVE has fitted are accepted at boot: the Puya P25Q80 (JEDEC 0x856014) and the
+  UC25HQ80 of units made since late 2026 (0xB36014). Any other part leaves the firmware RAM-only (no saving, no
+  update), as before.
 - **CLEAR BAR (Clip view, HOME+SCL twice):** the bar the cursor is in is emptied: every note or hit that starts in it
   goes, a note held in from the bar before is cut at the bar line. The rest of the clip stays; the first press asks
   ("CLEAR BAR 3?", HOME+SCL AGAIN).

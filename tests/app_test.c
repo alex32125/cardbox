@@ -2314,12 +2314,18 @@ static void songs_test(void)
     check("Global: thirteen rows, the list scrolls to the last (KEY LIGHT)", ui.gsel == NGROWS - 1u && NGROWS == 13u &&
                                                                           global_top() == 5u);
     lint("Global, scrolled", "build/shots/global_scrolled.png");
-    check("Global: KEY LIGHT is the last row, GLOW by default", str_eq(GROW_NAME[GR_KEYLIT], "KEY LIGHT") && !set.keyoff);
-    host_frame();
+    check("Global: KEY LIGHT is the last row, GLOW by default", str_eq(GROW_NAME[GR_KEYLIT], "KEY LIGHT") && !set.keyoff);    host_frame();
     check("KEY LIGHT GLOW: every key glows, a key not lit included", host_glow[14u] && host_glow[14u + 26u]);
+    {
+        uint32_t b, all = 1;
+        for (b = 0; b < 14u; b++)
+            all &= host_glow[b];
+        check("KEY LIGHT GLOW: every button glows too", all == 1u);
+    }
     host_turn(EN_K1, -1);
     host_frame();
     check("KEY LIGHT LIT ONLY: no key glows", set.keyoff == 1u && !host_glow[14u] && !host_glow[14u + 26u]);
+    check("KEY LIGHT LIT ONLY: no button glows", !host_glow[0] && !host_glow[panel.btn[B_PLAY]] && !host_glow[13u]);
     host_turn(EN_K1, 1);
     host_frame();
     check("KEY LIGHT back to GLOW", !set.keyoff && host_glow[14u]);
